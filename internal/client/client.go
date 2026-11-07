@@ -1,0 +1,90 @@
+// Package client liga-se a um servidor controller e envia pedidos.
+package client
+
+import (
+	"fmt"
+	"net"
+	"time"
+
+	"github.com/rafaellucena31/controller/internal/protocol"
+	"github.com/rafaellucena31/controller/internal/secure"
+)
+
+// Session é uma ligação autenticada. Os pedidos são síncronos: cada chamada
+// espera pela resposta antes de devolver. Não é segura para uso concorrente.
+type Session struct {
+	raw    net.Conn
+	sc     *secure.Conn
+	nextID uint64
+}
+
+// Dial liga-se a addr e autentica-se com a chave derivada da password.
+func Dial(addr string, psk []byte, connectTimeout time.Duration) (*Session, error) {
+	d := net.Dialer{Timeout: connectTimeout}
+	c, err := d.Dial("tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	c.SetDeadline(time.Now().Add(connectTimeout))
+	sc, err := secure.Client(c, psk)
+	if err != nil {
+		c.Close()
+		return nil, err
+	}
+	c.SetDeadline(time.Time{})
+	return &Session{raw: c, sc: sc}, nil
+}
+
+// Do envia req e espera pela resposta. wait = 0 espera indefinidamente.
+func (s *Session) Do(req protocol.Request, wait time.Duration) (*protocol.Response, error) {
+	s.nextID++
+	req.ID = s.nextID
+	if wait > 0 {
+		s.raw.SetDeadline(time.Now().Add(wait))
+	} else {
+		s.raw.SetDeadline(time.Time{})
+	}
+	if err := protocol.Send(s.sc, req); err != nil {
+		return nil, err
+	}
+	var resp protocol.Response
+	if err := protocol.Recv(s.sc, &resp); err != nil {
+		return nil, err
+	}
+	if resp.ID != req.ID {
+		return nil, fmt.Errorf("resposta fora de ordem: id %d, esperado %d", resp.ID, req.ID)
+	}
+	return &resp, nil
+}
+
+// Exec executa command na shell padrão do servidor. timeout = 0 usa o padrão do servidor.
+func (s *Session) Exec(command, cwd string, timeout time.Duration) (*protocol.Response, error) {
+	return s.Run(protocol.Request{Command: command, Cwd: cwd}, timeout)
+}
+
+// Run envia um pedido de execução completo, com Shell e Args se for o caso.
+// timeout = 0 usa o padrão do servidor.
+func (s *Session) Run(req protocol.Request, timeout time.Duration) (*protocol.Response, error) {
+	var wait time.Duration
+	if timeout > 0 {
+		wait = timeout + 30*time.Second
+	}
+	req.Type = protocol.TypeExec
+	req.TimeoutMs = timeout.Milliseconds()
+	return s.Do(req, wait)
+}
+
+// Info pede ao servidor o sistema operativo, a shell e a versão.
+func (s *Session) Info() (*protocol.Info, error) {
+	resp, err := s.Do(protocol.Request{Type: protocol.TypeInfo}, 30*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	if resp.Info == nil {
+		return nil, fmt.Errorf("servidor não devolveu info: %s", resp.Error)
+	}
+	return resp.Info, nil
+}
+
+// Close fecha a ligação.
+func (s *Session) Close() error { return s.raw.Close() }

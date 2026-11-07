@@ -1,0 +1,24 @@
+# Serviço systemd de utilizador para correr o controller-server no WSL ou Linux.
+#
+# Requer systemd ativo no WSL (/etc/wsl.conf: [boot] systemd=true).
+# Instalação:
+#   install -m 755 bin/linux/controller-server ~/.local/bin/
+#   mkdir -p ~/.config/controller
+#   printf '%s' 'a-sua-password-longa' > ~/.config/controller/password
+#   chmod 600 ~/.config/controller/password
+#   cp deploy/controller.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now controller
+# Ajuste --port e --allow na linha ExecStart.
+
+[Unit]
+Description=controller: servidor de comandos remoto
+After=network-online.target
+
+[Service]
+ExecStart=%h/.local/bin/controller-server --port 5599 --password-file %h/.config/controller/password --log -
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

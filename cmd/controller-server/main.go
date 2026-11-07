@@ -1,0 +1,139 @@
+// controller-server aceita ligações cifradas e executa os comandos recebidos.
+// No Windows fica no system tray; no Linux/WSL corre em primeiro plano ou com --daemon.
+package main
+
+import (
+	"flag"
+	"fmt"
+	"log"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/rafaellucena31/controller/internal/config"
+	"github.com/rafaellucena31/controller/internal/protocol"
+	"github.com/rafaellucena31/controller/internal/runner"
+	"github.com/rafaellucena31/controller/internal/secure"
+	"github.com/rafaellucena31/controller/internal/server"
+)
+
+func main() {
+	platformInit()
+
+	port := flag.Int("port", 0, "porta TCP a escutar (obrigatório)")
+	bind := flag.String("bind", "0.0.0.0", "endereço de escuta; 127.0.0.1 restringe a esta máquina")
+	allow := flag.String("allow", "", "IPs/CIDRs autorizados, separados por vírgula (ex.: 192.168.1.0/24)")
+	pwFile := flag.String("password-file", "", "ficheiro com a password (alternativa a "+config.EnvPassword+")")
+	maxConns := flag.Int("max-conns", 16, "ligações simultâneas máximas")
+	timeout := flag.Duration("timeout", 60*time.Second, "timeout padrão de cada comando")
+	maxTimeout := flag.Duration("max-timeout", time.Hour, "timeout máximo que um cliente pode pedir")
+	maxOutput := flag.Int("max-output", 10<<20, "bytes máximos de stdout e de stderr por comando")
+	shell := flag.String("shell", runner.DefaultShell(), "shell padrão: "+strings.Join(runner.Known(), ", "))
+	idle := flag.Duration("idle-timeout", 10*time.Minute, "fecha sessões sem pedidos durante este tempo")
+	logPath := flag.String("log", defaultLogPath(), "ficheiro de log; \"-\" escreve no stderr")
+	daemon := flag.Bool("daemon", false, "Linux/WSL: arranca em background e devolve o terminal")
+	noTray := flag.Bool("no-tray", false, "Windows: corre sem ícone no tray (para correr como SYSTEM ou serviço)")
+	version := flag.Bool("version", false, "mostra a versão e sai")
+	flag.Parse()
+
+	if *version {
+		fmt.Println("controller-server", protocol.Version)
+		return
+	}
+	if *port <= 0 || *port > 65535 {
+		fatal("indique a porta com --port (1-65535)")
+	}
+
+	password, err := config.LoadPassword(*pwFile, func(w string) { fmt.Fprintln(os.Stderr, "aviso:", w) })
+	if err != nil {
+		fatal(err.Error())
+	}
+	if len([]rune(password)) < config.MinPasswordLen {
+		fatal(fmt.Sprintf("a password tem de ter pelo menos %d caracteres", config.MinPasswordLen))
+	}
+	nets, err := server.ParseAllow(*allow)
+	if err != nil {
+		fatal(err.Error())
+	}
+	if err := runner.Check(*shell); err != nil {
+		fatal(err.Error())
+	}
+
+	if *daemon {
+		if err := daemonize(password, *logPath); err != nil {
+			fatal(err.Error())
+		}
+		return
+	}
+
+	logger, logFile, err := openLog(*logPath)
+	if err != nil {
+		fatal(err.Error())
+	}
+
+	cfg := server.Config{
+		Addr:           net.JoinHostPort(*bind, strconv.Itoa(*port)),
+		PSK:            secure.DeriveKey(password),
+		Allow:          nets,
+		MaxConns:       *maxConns,
+		DefaultShell:   *shell,
+		DefaultTimeout: *timeout,
+		MaxTimeout:     *maxTimeout,
+		MaxOutput:      *maxOutput,
+		IdleTimeout:    *idle,
+		Log:            logger,
+	}
+	password = ""
+
+	srv := server.New(cfg)
+	if err := srv.Listen(); err != nil {
+		fatal(fmt.Sprintf("não foi possível escutar em %s: %v", cfg.Addr, err))
+	}
+	logger.Printf("controller-server %s a escutar em %s (pid %d)", protocol.Version, srv.Addr(), os.Getpid())
+	logger.Printf("shell padrão: %s; disponíveis por pedido: %s", *shell, strings.Join(runner.Shells(), ", "))
+	if ip := net.ParseIP(*bind); ip == nil || !ip.IsLoopback() {
+		if len(nets) == 0 {
+			logger.Printf("AVISO: exposto à rede sem --allow; qualquer máquina que alcance a porta pode tentar autenticar-se")
+		} else {
+			logger.Printf("IPs autorizados: %s", *allow)
+		}
+	}
+
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- srv.Serve() }()
+	if *noTray {
+		logger.Printf("modo sem tray: a correr até receber um sinal de paragem")
+		runHeadless(serveErr)
+	} else {
+		runUI(srv, logFile, serveErr)
+	}
+
+	logger.Printf("a encerrar")
+	srv.Close()
+}
+
+// openLog abre o ficheiro de log, rodando-o quando passa de 10 MB.
+// Devolve também o caminho, vazio quando o log vai para o stderr.
+func openLog(path string) (*log.Logger, string, error) {
+	if path == "" || path == "-" {
+		return log.New(os.Stderr, "", log.LstdFlags), "", nil
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, "", err
+	}
+	if err := os.MkdirAll(filepath.Dir(abs), 0o700); err != nil {
+		return nil, "", err
+	}
+	if st, err := os.Stat(abs); err == nil && st.Size() > 10<<20 {
+		os.Rename(abs, abs+".1")
+	}
+	f, err := os.OpenFile(abs, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return nil, "", fmt.Errorf("abrir log: %w", err)
+	}
+	return log.New(f, "", log.LstdFlags), abs, nil
+}

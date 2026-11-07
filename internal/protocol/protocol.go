@@ -8,11 +8,14 @@ import (
 )
 
 // Version é a versão do controller.
-const Version = "0.2.0"
+const Version = "0.3.0"
 
 const (
-	TypeExec = "exec" // executar um comando (padrão)
-	TypeInfo = "info" // devolver informação sobre o servidor
+	TypeExec    = "exec"    // executar um comando (padrão)
+	TypeInfo    = "info"    // devolver informação sobre o servidor
+	TypeUpdate  = "update"  // substituir o executável do servidor e reiniciar
+	TypeGetFile = "getfile" // ler um ficheiro do servidor
+	TypePutFile = "putfile" // gravar um ficheiro no servidor
 )
 
 // Request é enviado pelo cliente. O cliente espera pela Response antes de
@@ -28,6 +31,12 @@ type Request struct {
 	Cwd       string   `json:"cwd,omitempty"`
 	// Shell escolhe a shell deste pedido. Vazio usa a shell padrão do servidor.
 	Shell string `json:"shell,omitempty"`
+	// Path é o caminho do ficheiro no servidor, nos pedidos TypeGetFile e TypePutFile.
+	Path string `json:"path,omitempty"`
+	// Blob e Sha256 transportam conteúdo binário e o seu SHA-256 em hexadecimal.
+	// TypeUpdate usa-os para o novo executável; TypePutFile para o ficheiro a gravar.
+	Blob   []byte `json:"blob,omitempty"`
+	Sha256 string `json:"sha256,omitempty"`
 }
 
 // Response é a resposta do servidor a um Request.
@@ -41,6 +50,10 @@ type Response struct {
 	Truncated  bool   `json:"truncated,omitempty"`
 	Error      string `json:"error,omitempty"`
 	Info       *Info  `json:"info,omitempty"`
+	Message    string `json:"message,omitempty"` // texto informativo, por exemplo a confirmação de um update
+	// Blob e Sha256 devolvem o conteúdo de um ficheiro no pedido TypeGetFile.
+	Blob   []byte `json:"blob,omitempty"`
+	Sha256 string `json:"sha256,omitempty"`
 }
 
 // Info descreve o servidor, para o cliente saber que shell usar.

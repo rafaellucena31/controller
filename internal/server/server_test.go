@@ -1,11 +1,15 @@
 package server
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
 	"net"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -32,10 +36,11 @@ func pick(windows, unix string) string {
 func start(t *testing.T, mod func(*Config)) string {
 	t.Helper()
 	cfg := Config{
-		Addr:      "127.0.0.1:0",
-		PSK:       testPSK,
-		FailDelay: -1,
-		Log:       log.New(os.Stderr, "[server] ", log.Ltime),
+		Addr:        "127.0.0.1:0",
+		PSK:         testPSK,
+		AllowUpdate: true,
+		FailDelay:   -1,
+		Log:         log.New(os.Stderr, "[server] ", log.Ltime),
 	}
 	if mod != nil {
 		mod(&cfg)
@@ -167,6 +172,83 @@ func TestDirectAndInvalidShell(t *testing.T) {
 	}
 	if r.ExitCode != -1 || !strings.Contains(r.Error, "não suportada") {
 		t.Fatalf("shell inválida devia dar erro, veio exit=%d err=%q", r.ExitCode, r.Error)
+	}
+}
+
+func TestFilePutGet(t *testing.T) {
+	sess := dial(t, start(t, nil))
+	dir := t.TempDir()
+	remote := filepath.Join(dir, "sub", "dados.bin") // a subpasta deve ser criada
+	payload := make([]byte, 200_000)
+	for i := range payload {
+		payload[i] = byte(i * 7)
+	}
+	sum := sha256.Sum256(payload)
+
+	// put
+	r, err := sess.PutFile(remote, payload, hex.EncodeToString(sum[:]), 30*time.Second)
+	if err != nil || r.Error != "" {
+		t.Fatalf("put: %v %s", err, r.Error)
+	}
+	onDisk, err := os.ReadFile(remote)
+	if err != nil || !bytes.Equal(onDisk, payload) {
+		t.Fatalf("ficheiro gravado difere: err=%v", err)
+	}
+
+	// get
+	r, err = sess.GetFile(remote, 30*time.Second)
+	if err != nil || r.Error != "" {
+		t.Fatalf("get: %v %s", err, r.Error)
+	}
+	if !bytes.Equal(r.Blob, payload) {
+		t.Fatal("conteúdo lido difere do gravado")
+	}
+	if r.Sha256 != hex.EncodeToString(sum[:]) {
+		t.Fatal("sha256 do get não confere")
+	}
+}
+
+func TestFileGetErrors(t *testing.T) {
+	sess := dial(t, start(t, func(c *Config) { c.MaxFile = 1000 }))
+	if r, _ := sess.GetFile(filepath.Join(t.TempDir(), "nao-existe"), 30*time.Second); r.Error == "" {
+		t.Fatal("ficheiro inexistente devia dar erro")
+	}
+	big := filepath.Join(t.TempDir(), "big")
+	os.WriteFile(big, make([]byte, 5000), 0o644)
+	if r, _ := sess.GetFile(big, 30*time.Second); r.Error == "" {
+		t.Fatal("ficheiro acima do limite devia dar erro")
+	}
+}
+
+func TestPutFileBadSha(t *testing.T) {
+	sess := dial(t, start(t, nil))
+	r, err := sess.PutFile(filepath.Join(t.TempDir(), "x"), []byte("abc"), strings.Repeat("0", 64), 30*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Error == "" || !strings.Contains(r.Error, "SHA-256") {
+		t.Fatalf("sha errado devia ser recusado, veio %q", r.Error)
+	}
+}
+
+func TestUpdateChecks(t *testing.T) {
+	// SHA errado é recusado antes de qualquer escrita.
+	sess := dial(t, start(t, nil))
+	r, err := sess.PushUpdate([]byte("binario falso"), strings.Repeat("a", 64), 30*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Error == "" || !strings.Contains(r.Error, "SHA-256") {
+		t.Fatalf("esperava erro de SHA, veio %q", r.Error)
+	}
+	// Desligado por configuração.
+	sess2 := dial(t, start(t, func(c *Config) { c.AllowUpdate = false }))
+	r, err = sess2.PushUpdate([]byte("x"), "", 30*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Error == "" || !strings.Contains(r.Error, "desativada") {
+		t.Fatalf("esperava 'desativada', veio %q", r.Error)
 	}
 }
 

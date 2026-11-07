@@ -74,6 +74,22 @@ func (s *Session) Run(req protocol.Request, timeout time.Duration) (*protocol.Re
 	return s.Do(req, wait)
 }
 
+// PushUpdate envia um executável novo para o servidor se substituir. O servidor
+// confirma o SHA-256, valida o binário e reinicia-se. wait cobre a transferência.
+func (s *Session) PushUpdate(blob []byte, sha256hex string, wait time.Duration) (*protocol.Response, error) {
+	return s.Do(protocol.Request{Type: protocol.TypeUpdate, Blob: blob, Sha256: sha256hex}, wait)
+}
+
+// GetFile lê um ficheiro do servidor e devolve o seu conteúdo.
+func (s *Session) GetFile(path string, wait time.Duration) (*protocol.Response, error) {
+	return s.Do(protocol.Request{Type: protocol.TypeGetFile, Path: path}, wait)
+}
+
+// PutFile grava um ficheiro no servidor.
+func (s *Session) PutFile(path string, blob []byte, sha256hex string, wait time.Duration) (*protocol.Response, error) {
+	return s.Do(protocol.Request{Type: protocol.TypePutFile, Path: path, Blob: blob, Sha256: sha256hex}, wait)
+}
+
 // Info pede ao servidor o sistema operativo, a shell e a versão.
 func (s *Session) Info() (*protocol.Info, error) {
 	resp, err := s.Do(protocol.Request{Type: protocol.TypeInfo}, 30*time.Second)

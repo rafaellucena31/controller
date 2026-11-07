@@ -31,16 +31,26 @@ func main() {
 	timeout := flag.Duration("timeout", 60*time.Second, "timeout padrão de cada comando")
 	maxTimeout := flag.Duration("max-timeout", time.Hour, "timeout máximo que um cliente pode pedir")
 	maxOutput := flag.Int("max-output", 10<<20, "bytes máximos de stdout e de stderr por comando")
+	maxFile := flag.Int("max-file", 40<<20, "bytes máximos numa transferência de ficheiro (--get/--put)")
 	shell := flag.String("shell", runner.DefaultShell(), "shell padrão: "+strings.Join(runner.Known(), ", "))
 	idle := flag.Duration("idle-timeout", 10*time.Minute, "fecha sessões sem pedidos durante este tempo")
 	logPath := flag.String("log", defaultLogPath(), "ficheiro de log; \"-\" escreve no stderr")
 	daemon := flag.Bool("daemon", false, "Linux/WSL: arranca em background e devolve o terminal")
 	noTray := flag.Bool("no-tray", false, "Windows: corre sem ícone no tray (para correr como SYSTEM ou serviço)")
+	allowUpdate := flag.Bool("allow-update", true, "aceita atualizações do executável enviadas por um cliente")
+	updateTask := flag.String("update-task", "controller-update", "nome da tarefa agendada que aplica a atualização")
+	applyUpdate := flag.Bool("apply-update", false, "modo interno: aplica um executável novo já preparado e reinicia o serviço")
+	applyTarget := flag.String("apply-target", "", "apply-update: caminho do executável a substituir")
+	applyServerTask := flag.String("apply-server-task", "controller-server", "apply-update: nome da tarefa do servidor a reiniciar")
 	version := flag.Bool("version", false, "mostra a versão e sai")
 	flag.Parse()
 
 	if *version {
 		fmt.Println("controller-server", protocol.Version)
+		return
+	}
+	if *applyUpdate {
+		runApplyUpdate(*applyTarget, *applyServerTask)
 		return
 	}
 	if *port <= 0 || *port > 65535 {
@@ -80,9 +90,12 @@ func main() {
 		Allow:          nets,
 		MaxConns:       *maxConns,
 		DefaultShell:   *shell,
+		AllowUpdate:    *allowUpdate,
+		UpdateTask:     *updateTask,
 		DefaultTimeout: *timeout,
 		MaxTimeout:     *maxTimeout,
 		MaxOutput:      *maxOutput,
+		MaxFile:        *maxFile,
 		IdleTimeout:    *idle,
 		Log:            logger,
 	}

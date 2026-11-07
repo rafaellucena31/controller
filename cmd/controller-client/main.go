@@ -6,6 +6,8 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -33,6 +35,8 @@ func main() {
 		fmt.Fprintf(os.Stderr, "uso: controller-client [opções] <comando...>\n"+
 			"     controller-client [opções] --stdin < script\n"+
 			"     controller-client [opções] --shell direct <programa> <argumentos...>\n"+
+			"     controller-client [opções] --get <remoto> --local <local>\n"+
+			"     controller-client [opções] --put <local> --remote <remoto>\n"+
 			"     controller-client [opções] --info\n\n"+
 			"A password vem de %s ou de --password-file.\n"+
 			"Shells: powershell, pwsh, cmd, bash (Git Bash no Windows), sh, direct.\n"+
@@ -48,6 +52,11 @@ func main() {
 	fromStdin := flag.Bool("stdin", false, "lê o comando/script do stdin (evita problemas de aspas)")
 	asJSON := flag.Bool("json", false, "imprime a resposta completa em JSON")
 	info := flag.Bool("info", false, "mostra SO, shell e versão do servidor")
+	getFile := flag.String("get", "", "lê um ficheiro do servidor; grava no caminho de --local")
+	putFile := flag.String("put", "", "envia um ficheiro local para o servidor, no caminho de --remote")
+	localPath := flag.String("local", "", "caminho local onde gravar (com --get)")
+	remotePath := flag.String("remote", "", "caminho no servidor onde gravar (com --put)")
+	pushUpdate := flag.String("push-update", "", "envia este executável novo e reinicia o servidor (só Windows)")
 	connectTimeout := flag.Duration("connect-timeout", 10*time.Second, "timeout de ligação e autenticação")
 	version := flag.Bool("version", false, "mostra a versão e sai")
 	flag.Parse()
@@ -62,7 +71,7 @@ func main() {
 
 	var command string
 	switch {
-	case *info:
+	case *info, *pushUpdate != "", *getFile != "", *putFile != "":
 	case *fromStdin && *shell == "direct":
 		usageErr("--stdin não se aplica a --shell direct: indique o programa e os argumentos")
 	case *fromStdin:
@@ -74,8 +83,14 @@ func main() {
 	default:
 		command = strings.Join(flag.Args(), " ")
 	}
-	if !*info && strings.TrimSpace(command) == "" {
+	if !*info && *pushUpdate == "" && *getFile == "" && *putFile == "" && strings.TrimSpace(command) == "" {
 		usageErr("nenhum comando indicado")
+	}
+	if *getFile != "" && *localPath == "" {
+		usageErr("--get precisa de --local <caminho> onde gravar o ficheiro")
+	}
+	if *putFile != "" && *remotePath == "" {
+		usageErr("--put precisa de --remote <caminho> no servidor")
 	}
 
 	password, err := config.LoadPassword(*pwFile, nil)
@@ -97,6 +112,60 @@ func main() {
 		}
 		out, _ := json.MarshalIndent(inf, "", "  ")
 		fmt.Println(string(out))
+		return
+	}
+
+	if *getFile != "" {
+		resp, err := sess.GetFile(*getFile, 2*time.Minute)
+		if err != nil {
+			fail(exitConn, "leitura falhou: %v", err)
+		}
+		if resp.Error != "" {
+			fail(exitServer, "%s", resp.Error)
+		}
+		sum := sha256.Sum256(resp.Blob)
+		if resp.Sha256 != "" && !strings.EqualFold(resp.Sha256, hex.EncodeToString(sum[:])) {
+			fail(exitConn, "o conteúdo recebido não confere com o SHA-256 do servidor")
+		}
+		if err := os.WriteFile(*localPath, resp.Blob, 0o644); err != nil {
+			fail(exitUsage, "gravar localmente: %v", err)
+		}
+		fmt.Fprintf(os.Stderr, "%d bytes gravados em %s\n", len(resp.Blob), *localPath)
+		return
+	}
+
+	if *putFile != "" {
+		blob, err := os.ReadFile(*putFile)
+		if err != nil {
+			fail(exitUsage, "ler o ficheiro local: %v", err)
+		}
+		sum := sha256.Sum256(blob)
+		resp, err := sess.PutFile(*remotePath, blob, hex.EncodeToString(sum[:]), 2*time.Minute)
+		if err != nil {
+			fail(exitConn, "envio falhou: %v", err)
+		}
+		if resp.Error != "" {
+			fail(exitServer, "%s", resp.Error)
+		}
+		fmt.Fprintln(os.Stderr, resp.Message)
+		return
+	}
+
+	if *pushUpdate != "" {
+		blob, err := os.ReadFile(*pushUpdate)
+		if err != nil {
+			fail(exitUsage, "ler o executável: %v", err)
+		}
+		sum := sha256.Sum256(blob)
+		fmt.Fprintf(os.Stderr, "a enviar %s (%d bytes, sha256=%s)...\n", *pushUpdate, len(blob), hex.EncodeToString(sum[:])[:12])
+		resp, err := sess.PushUpdate(blob, hex.EncodeToString(sum[:]), 2*time.Minute)
+		if err != nil {
+			fail(exitConn, "envio do update falhou: %v", err)
+		}
+		if resp.Error != "" {
+			fail(exitServer, "%s", resp.Error)
+		}
+		fmt.Println(resp.Message)
 		return
 	}
 

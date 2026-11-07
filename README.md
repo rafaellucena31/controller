@@ -110,6 +110,33 @@ O cliente escreve o stdout e o stderr remotos nos seus próprios canais e termin
 | 255 | Falha de ligação ou de autenticação |
 | 2 | Erro de utilização do cliente |
 
+## Transferir ficheiros
+
+A execução de comandos já permite ler e escrever ficheiros de texto. Para ficheiros binários ou grandes, use `--get` e `--put`, que passam pelo mesmo canal cifrado, confirmam o SHA-256 e não sofrem o limite de `--max-output`.
+
+```bash
+controller-client --get C:\dados\relatorio.pdf --local .\relatorio.pdf
+controller-client --put .\build\app.exe --remote C:\deploy\app.exe
+```
+
+O servidor cria as pastas em falta ao gravar. O limite por transferência é 40 MiB, definido por `--max-file`. Para ficheiros maiores, divida-os ou use um comando de shell.
+
+## Atualizar o servidor
+
+Com o servidor a correr no Windows como serviço, dá para o atualizar a partir do cliente, sem ir à máquina. O cliente envia o executável novo pelo canal, o servidor confirma o SHA-256, valida que arranca e dispara a troca. Se o novo não subir na porta, repõe a versão anterior sozinho.
+
+```bash
+controller-client --push-update .\bin\windows\controller-server.exe
+```
+
+A troca precisa da tarefa `controller-update`, criada pelo script de instalação em [deploy/relocate-and-harden.ps1](deploy/relocate-and-harden.ps1). Para desligar a atualização remota, arranque o servidor com `--allow-update=false`.
+
+## Instalar como serviço (SYSTEM) no Windows
+
+[deploy/relocate-and-harden.ps1](deploy/relocate-and-harden.ps1) instala o servidor em `C:\Program Files\controller`, a correr como SYSTEM no arranque (elevado, sem tray), move a password para uma pasta só de administradores e regista a tarefa de atualização. Corre-se uma vez, na máquina do servidor, com o `controller-server.new.exe` ao lado. Pede a elevação sozinho.
+
+A alternativa [deploy/setup-autostart-admin.ps1](deploy/setup-autostart-admin.ps1) corre na sessão do utilizador, com ícone no tray, mas só fica elevada se a política de UAC o permitir.
+
 ### Instruções para o Claude
 
 Para dar acesso ao Claude, defina as três variáveis `CONTROLLER_*` no ambiente onde ele corre e acrescente algo assim ao `CLAUDE.md` do projeto. `CONTROLLER_SHELL` é opcional e fixa a shell de todos os pedidos desse cliente.
@@ -119,6 +146,7 @@ Para executar comandos na máquina remota, usa `controller-client` via Bash.
 Corre primeiro `controller-client --info` para ver a shell padrão e as disponíveis.
 Usa `--shell <nome>` para escolher outra shell num comando.
 Para scripts com várias linhas ou muitas aspas, usa `--stdin` com um heredoc.
+Para ler ou escrever ficheiros binários, usa `--get`/`--local` e `--put`/`--remote`.
 Exit 124 é timeout, 125 é erro do servidor, 255 é falha de ligação ou password.
 ```
 

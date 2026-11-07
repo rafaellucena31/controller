@@ -27,9 +27,12 @@ type Config struct {
 	Allow            []*net.IPNet  // vazio = qualquer IP
 	MaxConns         int           // ligações simultâneas, incluindo as não autenticadas
 	DefaultShell     string        // shell quando o pedido não indica uma; vazio = padrão do SO
+	AllowUpdate      bool          // aceita pedidos de atualização do executável
+	UpdateTask       string        // nome da tarefa agendada que aplica a atualização
 	DefaultTimeout   time.Duration // timeout quando o pedido não indica um
 	MaxTimeout       time.Duration // teto para o timeout pedido pelo cliente
 	MaxOutput        int           // bytes máximos por stream (stdout e stderr)
+	MaxFile          int           // bytes máximos numa transferência de ficheiro (get/put)
 	IdleTimeout      time.Duration // fecha ligações sem pedidos durante este tempo
 	HandshakeTimeout time.Duration
 	FailDelay        time.Duration // espera antes de fechar após password errada
@@ -43,6 +46,9 @@ func (c *Config) setDefaults() {
 	if c.DefaultShell == "" {
 		c.DefaultShell = runner.DefaultShell()
 	}
+	if c.UpdateTask == "" {
+		c.UpdateTask = "controller-update"
+	}
 	if c.MaxConns <= 0 {
 		c.MaxConns = 16
 	}
@@ -54,6 +60,9 @@ func (c *Config) setDefaults() {
 	}
 	if c.MaxOutput <= 0 {
 		c.MaxOutput = 10 << 20
+	}
+	if c.MaxFile <= 0 {
+		c.MaxFile = 40 << 20 // margem sob o limite de 64 MiB da mensagem, com base64
 	}
 	if c.IdleTimeout <= 0 {
 		c.IdleTimeout = 10 * time.Minute
@@ -261,6 +270,12 @@ func (s *Server) process(req protocol.Request, host string) protocol.Response {
 			Shell: s.cfg.DefaultShell, Shells: runner.Shells(), Version: protocol.Version,
 		}
 		return resp
+	case protocol.TypeUpdate:
+		return s.handleUpdate(req, host)
+	case protocol.TypeGetFile:
+		return s.handleGetFile(req, host)
+	case protocol.TypePutFile:
+		return s.handlePutFile(req, host)
 	case "", protocol.TypeExec:
 	default:
 		resp.ExitCode = -1

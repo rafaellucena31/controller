@@ -6,6 +6,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -20,6 +21,7 @@ import (
 	"github.com/rafaellucena31/controller/internal/client"
 	"github.com/rafaellucena31/controller/internal/config"
 	"github.com/rafaellucena31/controller/internal/protocol"
+	"github.com/rafaellucena31/controller/internal/relay"
 	"github.com/rafaellucena31/controller/internal/secure"
 )
 
@@ -58,6 +60,10 @@ func main() {
 	remotePath := flag.String("remote", "", "caminho no servidor onde gravar (com --put)")
 	pushUpdate := flag.String("push-update", "", "envia este executável novo e reinicia o servidor (só Windows)")
 	connectTimeout := flag.Duration("connect-timeout", 10*time.Second, "timeout de ligação e autenticação")
+	relayURL := flag.String("relay", os.Getenv(relay.EnvURL), "liga pelo relay em vez de --host/--port, ex.: wss://203.0.113.10 (ou "+relay.EnvURL+")")
+	relayRoom := flag.String("relay-room", envOr(relay.EnvRoom, "admin"), "sala no relay (ou "+relay.EnvRoom+")")
+	relayTokenFile := flag.String("relay-token-file", "", "ficheiro com o token do relay (alternativa a "+relay.EnvToken+")")
+	relayPin := flag.String("relay-pin", os.Getenv(relay.EnvPin), "SHA-256 do certificado do relay, para certificados autoassinados (ou "+relay.EnvPin+")")
 	version := flag.Bool("version", false, "mostra a versão e sai")
 	flag.Parse()
 
@@ -65,7 +71,7 @@ func main() {
 		fmt.Println("controller-client", protocol.Version)
 		return
 	}
-	if *port == "" {
+	if *port == "" && *relayURL == "" {
 		usageErr("indique a porta com --port ou CONTROLLER_PORT")
 	}
 
@@ -98,10 +104,31 @@ func main() {
 		fail(exitUsage, "%v", err)
 	}
 
-	addr := net.JoinHostPort(*host, *port)
-	sess, err := client.Dial(addr, secure.DeriveKey(password), *connectTimeout)
-	if err != nil {
-		fail(exitConn, "ligação a %s falhou: %v", addr, err)
+	var sess *client.Session
+	if *relayURL != "" {
+		token, err := relay.LoadToken(*relayTokenFile)
+		if err != nil {
+			fail(exitUsage, "%v", err)
+		}
+		ro := relay.Options{URL: *relayURL, Room: *relayRoom, Token: token, Pin: *relayPin}
+		if err := ro.Validate(); err != nil {
+			fail(exitUsage, "%v", err)
+		}
+		// O emparelhamento pode demorar: o servidor religa-se ao relay entre sessões.
+		ctx, cancel := context.WithTimeout(context.Background(), *connectTimeout+20*time.Second)
+		c, err := relay.Dial(ctx, ro)
+		cancel()
+		if err != nil {
+			fail(exitConn, "%v", err)
+		}
+		if sess, err = client.NewSession(c, secure.DeriveKey(password), *connectTimeout); err != nil {
+			fail(exitConn, "autenticação pelo relay falhou: %v", err)
+		}
+	} else {
+		addr := net.JoinHostPort(*host, *port)
+		if sess, err = client.Dial(addr, secure.DeriveKey(password), *connectTimeout); err != nil {
+			fail(exitConn, "ligação a %s falhou: %v", addr, err)
+		}
 	}
 	defer sess.Close()
 

@@ -1,0 +1,1264 @@
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
+import { createRoot } from 'react-dom/client';
+import type { AgentState, CompilotApi, CopilotInfo, Executor, PublicSettings, SettingsPatch } from '../shared';
+import { AgentClient, type AdminStatus, type HistoryMessage, type LinkStatus, type Plan, type Project, type Session, type TurnResult } from './agent';
+import { Markdown } from './md';
+import { PlansView } from './plans';
+import './styles.css';
+
+declare global {
+  interface Window {
+    compilot: CompilotApi;
+  }
+}
+const api = window.compilot;
+
+const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+// ---------------------------------------------------------------- mensagens
+
+type Part = { kind: 'text'; text: string } | { kind: 'tool'; id: string; name: string; detail: string };
+
+/** Anexo de um pedido: o conteúdo vai em base64 até ao hub. */
+interface Att {
+  name: string;
+  mediaType: string;
+  data: string;
+  size: number;
+  url?: string; // pré-visualização, só para imagens
+}
+
+type Mode = 'bypassPermissions' | 'readonly' | 'plan';
+
+interface ChatOptions {
+  model: string; // '' = o modelo por omissão do Claude Code
+  effort: string; // '' = o esforço por omissão
+  mode: Mode;
+}
+
+const MODELS = ['fable', 'opus', 'sonnet', 'haiku'];
+const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+const MAX_ATTACHMENTS = 10;
+const MAX_ATTACH_BYTES = 12 * 1024 * 1024;
+
+function loadOptions(): ChatOptions {
+  const def: ChatOptions = { model: '', effort: '', mode: 'bypassPermissions' };
+  try {
+    const o = JSON.parse(localStorage.getItem('compilot.options') ?? '{}');
+    return {
+      model: typeof o.model === 'string' ? o.model : '',
+      effort: EFFORTS.includes(o.effort) ? o.effort : '',
+      mode: o.mode === 'plan' || o.mode === 'readonly' ? o.mode : 'bypassPermissions',
+    };
+  } catch {
+    return def;
+  }
+}
+
+/** Conversas em que o Copilot é o executor (id da conversa -> true). */
+function loadWorkflows(): Record<string, boolean> {
+  try {
+    const o = JSON.parse(localStorage.getItem('compilot.workflows') ?? '{}');
+    const out: Record<string, boolean> = {};
+    for (const k of Object.keys(o ?? {})) if (k && o[k] === true) out[k] = true;
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function saveWorkflows(w: Record<string, boolean>): Record<string, boolean> {
+  try {
+    const keep: Record<string, boolean> = {};
+    for (const k of Object.keys(w)) if (k && w[k]) keep[k] = true;
+    localStorage.setItem('compilot.workflows', JSON.stringify(keep));
+  } catch {
+    /* sem armazenamento: vale só nesta sessão */
+  }
+  return w;
+}
+
+function saveOptions(o: ChatOptions): void {
+  try {
+    localStorage.setItem('compilot.options', JSON.stringify(o));
+  } catch {
+    /* sem armazenamento: as opções valem só nesta sessão */
+  }
+}
+
+function toBase64(buf: ArrayBuffer): string {
+  const bytes = new Uint8Array(buf);
+  let s = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+
+const fmtSize = (n: number) => (n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
+
+interface Msg {
+  role: 'user' | 'assistant';
+  parts: Part[];
+  attachments?: { name: string; url?: string }[];
+  streaming?: boolean;
+  error?: string;
+}
+
+const textMsg = (role: Msg['role'], text: string): Msg => ({ role, parts: [{ kind: 'text', text }] });
+
+function appendText(m: Msg, text: string): Msg {
+  const parts = m.parts.slice();
+  const last = parts[parts.length - 1];
+  if (last?.kind === 'text') parts[parts.length - 1] = { kind: 'text', text: last.text + text };
+  else parts.push({ kind: 'text', text });
+  return { ...m, parts };
+}
+
+function upsertTool(m: Msg, id: string, name: string, detail: string): Msg {
+  const i = m.parts.findIndex((p) => p.kind === 'tool' && p.id === id);
+  const part: Part = { kind: 'tool', id, name, detail };
+  if (i < 0) return { ...m, parts: [...m.parts, part] };
+  const parts = m.parts.slice();
+  const old = parts[i] as Extract<Part, { kind: 'tool' }>;
+  parts[i] = { ...part, detail: detail || old.detail };
+  return { ...m, parts };
+}
+
+const toolName = (n: string) => String(n ?? '').replace(/^mcp__[^_]+(?:_[^_]+)*__/, '');
+
+function toolDetail(input: any): string {
+  if (!input || typeof input !== 'object') return '';
+  const bits: string[] = [];
+  if (Array.isArray(input.args)) bits.push(input.args.join(' '));
+  for (const k of ['name', 'pattern', 'path', 'glob']) {
+    if (typeof input[k] === 'string' && input[k]) bits.push(input[k]);
+  }
+  const s = bits.join(' · ');
+  return s.length > 140 ? s.slice(0, 140) + '…' : s;
+}
+
+function MessageView({ m }: { m: Msg }) {
+  if (m.role === 'user') {
+    return (
+      <div className="msg user">
+        <div className="bubble">
+          {m.attachments && m.attachments.length > 0 && (
+            <div className="sent-atts">
+              {m.attachments.map((a, i) => (a.url ? <img key={i} src={a.url} alt={a.name} title={a.name} /> : <span key={i} className="chip">{a.name}</span>))}
+            </div>
+          )}
+          {m.parts.map((p) => (p.kind === 'text' ? p.text : '')).join('')}
+        </div>
+      </div>
+    );
+  }
+  const empty = m.parts.length === 0;
+  return (
+    <div className="msg assistant">
+      <div className="who">COMPILOT</div>
+      {m.parts.map((p, i) =>
+        p.kind === 'text' ? (
+          <Markdown key={i} text={p.text} />
+        ) : (
+          <div key={i} className="tool" title="O COMPILOT usou isto nesta máquina">
+            <span className="tool-name">{p.name}</span>
+            {p.detail && <span className="tool-detail">{p.detail}</span>}
+          </div>
+        ),
+      )}
+      {m.streaming && <div className="typing">{empty ? 'A pensar…' : '▍'}</div>}
+      {m.error && <div className="msg-error">{m.error}</div>}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------- compositor
+
+const COMMANDS: { cmd: string; help: string }[] = [
+  { cmd: '/model', help: 'muda o modelo: /model sonnet (sem nome: o de omissão)' },
+  { cmd: '/effort', help: 'muda o esforço: /effort high (low, medium, high, xhigh, max)' },
+  { cmd: '/plan', help: 'modo de planeamento' },
+  { cmd: '/bypass', help: 'pode alterar ficheiros e correr comandos nas pastas autorizadas (omissão)' },
+  { cmd: '/readonly', help: 'só lê os ficheiros desta máquina' },
+  { cmd: '/copilot', help: 'liga ou desliga o Copilot como executor nesta conversa' },
+  { cmd: '/fork', help: 'continua esta conversa numa cópia nova' },
+  { cmd: '/new', help: 'começa uma conversa nova' },
+];
+
+function Composer(p: {
+  disabled: boolean;
+  placeholder: string;
+  busy: boolean;
+  options: ChatOptions;
+  setOptions: (o: ChatOptions) => void;
+  canFork: boolean;
+  onFork: () => void;
+  onNew: () => void;
+  workflow: boolean;
+  setWorkflow: (on: boolean) => void;
+  copilot: boolean;
+  onSend: (prompt: string, atts: Att[]) => void;
+  onCancel: () => void;
+}) {
+  const [draft, setDraft] = useState('');
+  const [atts, setAtts] = useState<Att[]>([]);
+  const [note, setNote] = useState('');
+  const [over, setOver] = useState(false);
+  const ta = useRef<HTMLTextAreaElement>(null);
+  const picker = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    const el = ta.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = Math.min(el.scrollHeight, 280) + 'px';
+  }, [draft]);
+
+  useEffect(() => {
+    if (!note) return;
+    const t = setTimeout(() => setNote(''), 6000);
+    return () => clearTimeout(t);
+  }, [note]);
+
+  async function addFiles(files: File[]) {
+    const next = atts.slice();
+    let total = next.reduce((n, a) => n + a.size, 0);
+    for (const f of files) {
+      if (next.length >= MAX_ATTACHMENTS) {
+        setNote(`No máximo ${MAX_ATTACHMENTS} anexos por pedido.`);
+        break;
+      }
+      if (total + f.size > MAX_ATTACH_BYTES) {
+        setNote(`${f.name} não cabe: o limite é ${fmtSize(MAX_ATTACH_BYTES)} por pedido.`);
+        continue;
+      }
+      if (f.size === 0) continue;
+      total += f.size;
+      const isImage = /^image\/(png|jpeg|gif|webp)$/.test(f.type);
+      next.push({
+        name: f.name || (isImage ? 'imagem.png' : 'anexo'),
+        mediaType: f.type,
+        data: toBase64(await f.arrayBuffer()),
+        size: f.size,
+        url: isImage ? URL.createObjectURL(f) : undefined,
+      });
+    }
+    setAtts(next);
+    ta.current?.focus();
+  }
+
+  /** Trata os comandos locais. Devolve false se o texto é para o Claude. */
+  function runCommand(text: string): boolean {
+    const [cmd, ...rest] = text.split(/\s+/);
+    const arg = rest.join(' ').trim();
+    const o = p.options;
+    switch (cmd.toLowerCase()) {
+      case '/model':
+        if (arg && !/^[A-Za-z0-9][A-Za-z0-9._\[\]-]{0,63}$/.test(arg)) {
+          setNote('Nome de modelo inválido.');
+          return true;
+        }
+        p.setOptions({ ...o, model: /^(default|omiss[aã]o)$/i.test(arg) ? '' : arg });
+        setNote(arg ? `Modelo: ${arg}` : 'Modelo: o de omissão');
+        return true;
+      case '/effort':
+        if (arg && !EFFORTS.includes(arg.toLowerCase())) {
+          setNote(`Esforço inválido. Usa: ${EFFORTS.join(', ')}.`);
+          return true;
+        }
+        p.setOptions({ ...o, effort: arg.toLowerCase() });
+        setNote(arg ? `Esforço: ${arg.toLowerCase()}` : 'Esforço: o de omissão');
+        return true;
+      case '/plan':
+        p.setOptions({ ...o, mode: 'plan' });
+        setNote('Modo: planear');
+        return true;
+      case '/bypass':
+        p.setOptions({ ...o, mode: 'bypassPermissions' });
+        setNote('Modo: bypass permissions');
+        return true;
+      case '/readonly':
+        p.setOptions({ ...o, mode: 'readonly' });
+        setNote('Modo: só leitura');
+        return true;
+      case '/copilot':
+        p.setWorkflow(!p.workflow);
+        setNote(p.workflow ? 'Copilot desligado nesta conversa' : 'Copilot como executor nesta conversa');
+        return true;
+      case '/fork':
+        if (p.canFork) p.onFork();
+        else setNote('Abre primeiro a conversa que queres bifurcar.');
+        return true;
+      case '/new':
+        p.onNew();
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  function submit() {
+    const text = draft.trim();
+    if (text.startsWith('/') && runCommand(text)) {
+      setDraft('');
+      return;
+    }
+    if (p.disabled || p.busy || (!text && atts.length === 0)) return;
+    p.onSend(text || 'Vê os anexos.', atts);
+    setDraft('');
+    setAtts([]);
+  }
+
+  function onKey(e: KeyboardEvent<HTMLTextAreaElement>) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+      e.preventDefault();
+      submit();
+    }
+  }
+
+  const suggestions = /^\/[a-z]*$/i.test(draft) ? COMMANDS.filter((c) => c.cmd.startsWith(draft.toLowerCase())) : [];
+  const customModel = p.options.model !== '' && !MODELS.includes(p.options.model);
+
+  return (
+    <div className="composer">
+      {suggestions.length > 0 && (
+        <div className="suggest">
+          {suggestions.map((c) => (
+            <button
+              key={c.cmd}
+              className="item"
+              onMouseDown={(e) => {
+                e.preventDefault();
+                setDraft(c.cmd + ' ');
+                ta.current?.focus();
+              }}
+            >
+              <span className="cmd">{c.cmd}</span>
+              <span className="muted">{c.help}</span>
+            </button>
+          ))}
+        </div>
+      )}
+      <div
+        className={'box' + (over ? ' over' : '') + (p.disabled ? ' disabled' : '')}
+        onDragOver={(e) => {
+          if (p.disabled) return;
+          e.preventDefault();
+          setOver(true);
+        }}
+        onDragLeave={() => setOver(false)}
+        onDrop={(e) => {
+          e.preventDefault();
+          setOver(false);
+          if (!p.disabled && e.dataTransfer.files.length) void addFiles([...e.dataTransfer.files]);
+        }}
+      >
+        {atts.length > 0 && (
+          <div className="atts">
+            {atts.map((a, i) => (
+              <div key={i} className="att" title={`${a.name} · ${fmtSize(a.size)}`}>
+                {a.url ? <img src={a.url} alt="" /> : <span className="att-icon">📄</span>}
+                <span className="att-name">{a.name}</span>
+                <button className="link" title="Remover" onClick={() => setAtts(atts.filter((_, j) => j !== i))}>
+                  ×
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+        <textarea
+          ref={ta}
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={onKey}
+          onPaste={(e) => {
+            const files = [...e.clipboardData.files];
+            if (files.length) {
+              e.preventDefault();
+              void addFiles(files);
+            }
+          }}
+          placeholder={p.placeholder}
+          disabled={p.disabled}
+          rows={1}
+        />
+        <div className="bar">
+          <button className="icon" title="Anexar ficheiros (também podes colar uma imagem ou arrastar ficheiros)" disabled={p.disabled} onClick={() => picker.current?.click()}>
+            +
+          </button>
+          <input
+            ref={picker}
+            type="file"
+            multiple
+            hidden
+            onChange={(e) => {
+              const files = [...(e.target.files ?? [])];
+              e.target.value = '';
+              if (files.length) void addFiles(files);
+            }}
+          />
+          <select className={p.options.mode === 'plan' ? 'plan' : ''} value={p.options.mode} onChange={(e) => p.setOptions({ ...p.options, mode: e.target.value as Mode })} title="Modo de permissões">
+            <option value="bypassPermissions">Bypass permissions</option>
+            <option value="readonly">Só leitura</option>
+            <option value="plan">Plan mode</option>
+          </select>
+          <select value={p.options.model} onChange={(e) => p.setOptions({ ...p.options, model: e.target.value })} title="Modelo (ou /model nome)">
+            <option value="">Modelo: omissão</option>
+            {MODELS.map((m) => (
+              <option key={m} value={m}>
+                {m}
+              </option>
+            ))}
+            {customModel && <option value={p.options.model}>{p.options.model}</option>}
+          </select>
+          <select value={p.options.effort} onChange={(e) => p.setOptions({ ...p.options, effort: e.target.value })} title="Esforço (ou /effort nível)">
+            <option value="">Esforço: omissão</option>
+            {EFFORTS.map((m) => (
+              <option key={m} value={m}>
+                {m}
+              </option>
+            ))}
+          </select>
+          <label className={'wf' + (p.workflow ? ' on' : '')} title={'Com isto ligado, o próximo pedido desta conversa vira um plano: o COMPILOT planeia e audita, o Copilot implementa.' + (p.copilot ? '' : ' O Copilot CLI não está instalado nesta máquina.')}>
+            <input type="checkbox" checked={p.workflow} onChange={(e) => p.setWorkflow(e.target.checked)} />
+            Copilot executa
+          </label>
+          <span className="note">{note}</span>
+          {p.busy ? (
+            <button className="send stop" title="Parar" onClick={p.onCancel}>
+              ■
+            </button>
+          ) : (
+            <button className="send" title="Enviar (Enter)" onClick={submit} disabled={p.disabled || (draft.trim() === '' && atts.length === 0)}>
+              ↑
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------- definições
+
+function SettingsModal(props: {
+  settings: PublicSettings;
+  copilot: CopilotInfo;
+  onSave: (p: SettingsPatch) => Promise<void>;
+  onClose: () => void;
+}) {
+  const s = props.settings;
+  const [relayUrl, setRelayUrl] = useState(s.relayUrl);
+  const [relayRoom, setRelayRoom] = useState(s.relayRoom);
+  const [relayToken, setRelayToken] = useState('');
+  const [linkPassword, setLinkPassword] = useState('');
+  const [roots, setRoots] = useState(s.roots);
+  const [adminRoom, setAdminRoom] = useState(s.adminRoom);
+  const [adminTarget, setAdminTarget] = useState(s.adminTarget);
+  const [adminMinutes, setAdminMinutes] = useState(String(s.adminMinutes));
+  const [instanceId, setInstanceId] = useState(s.instanceId);
+  const [executor, setExecutor] = useState<Executor>(s.executor === 'copilot' && !props.copilot.installed ? 'claude' : s.executor);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+
+  const urlOk = /^wss?:\/\/[^\s/]+/i.test(relayUrl.trim());
+  const instanceOk = /^[A-Za-z0-9-]{8,64}$/.test(instanceId.trim());
+
+  async function addRoot() {
+    const dir = await api.pickFolder();
+    if (dir && !roots.includes(dir)) setRoots([...roots, dir]);
+  }
+
+  async function fromFile(set: (v: string) => void) {
+    try {
+      const v = await api.readSecretFile();
+      if (v) set(v);
+    } catch (err) {
+      setError(errText(err).replace(/^Error invoking remote method '[^']+': (Error: )?/, ''));
+    }
+  }
+
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    if (!urlOk) {
+      setError('O endereço do relay tem de começar por wss:// (ou ws://).');
+      return;
+    }
+    if (!instanceOk) {
+      setError('O código da instância tem de ter 8 a 64 letras, dígitos ou hífenes.');
+      return;
+    }
+    setSaving(true);
+    setError('');
+    try {
+      await props.onSave({
+        instanceId: instanceId.trim(),
+        relayUrl,
+        relayRoom,
+        adminRoom,
+        adminTarget,
+        adminMinutes: Number(adminMinutes) || 30,
+        roots,
+        executor,
+        relayToken: relayToken || undefined,
+        linkPassword: linkPassword || undefined,
+      });
+      props.onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div className="overlay" onMouseDown={(e) => e.target === e.currentTarget && props.onClose()}>
+      <form className="modal" onSubmit={submit}>
+        <h2>Definições</h2>
+
+        <h3>Relay</h3>
+        <label>
+          Endereço
+          <input value={relayUrl} onChange={(e) => setRelayUrl(e.target.value)} placeholder="wss://relay.exemplo" spellCheck={false} autoFocus />
+        </label>
+        <div className="row">
+          <label>
+            Sala
+            <input value={relayRoom} onChange={(e) => setRelayRoom(e.target.value)} spellCheck={false} />
+          </label>
+          <label>
+            <span className="label-row">
+              Token do relay
+              <button type="button" className="link" onClick={() => fromFile(setRelayToken)}>
+                ler de ficheiro…
+              </button>
+            </span>
+            <input type="password" value={relayToken} onChange={(e) => setRelayToken(e.target.value)} placeholder={s.hasToken ? 'guardado (deixar vazio para manter)' : 'por definir'} />
+          </label>
+        </div>
+        <label>
+          <span className="label-row">
+            Password do link (a do hub em casa)
+            <button type="button" className="link" onClick={() => fromFile(setLinkPassword)}>
+              ler de ficheiro…
+            </button>
+          </span>
+          <input type="password" value={linkPassword} onChange={(e) => setLinkPassword(e.target.value)} placeholder={s.hasPassword ? 'guardada (deixar vazio para manter)' : 'por definir'} />
+        </label>
+        {!s.canEncrypt && <p className="warn">O Windows não disponibilizou cifra: não é possível guardar o token nem a password.</p>}
+
+        <h3>Instância</h3>
+        <p className="hint">Os projetos e as conversas pertencem a este código. Outra máquina só os vê se tiver o mesmo: para partilhar, copia-o daqui para as Definições de lá. Mudar o código troca os projetos que aparecem; os anteriores continuam no hub, no código antigo.</p>
+        <label>
+          Código da instância
+          <input value={instanceId} onChange={(e) => setInstanceId(e.target.value)} spellCheck={false} />
+        </label>
+
+        <h3>Pastas de projeto nesta máquina</h3>
+        <p className="hint">São pontos de partida, não limites: a primeira é a pasta por omissão de um projeto, e escolhes a de cada projeto no cabeçalho da conversa. A partir dela o COMPILOT pode ir a qualquer pasta desta máquina. Em «Bypass permissions» pode alterar ficheiros e correr comandos; em «Só leitura» e «Plan mode» só lê.</p>
+        <ul className="roots">
+          {roots.map((r) => (
+            <li key={r}>
+              <span>{r}</span>
+              <button type="button" className="link" onClick={() => setRoots(roots.filter((x) => x !== r))}>
+                remover
+              </button>
+            </li>
+          ))}
+          {roots.length === 0 && <li className="muted">Nenhuma pasta.</li>}
+        </ul>
+        <button type="button" className="secondary" onClick={addRoot}>
+          Adicionar pasta…
+        </button>
+
+        <h3>Quem escreve o código</h3>
+        <p className="hint">Omissão dos planos. O COMPILOT planeia e audita sempre; podes mudar o executor por projeto, por plano, por tarefa e por conversa.</p>
+        <label className="radio">
+          <input type="radio" checked={executor === 'claude'} onChange={() => setExecutor('claude')} />
+          COMPILOT (tudo com o COMPILOT, sem Copilot)
+        </label>
+        <label className={'radio' + (props.copilot.installed ? '' : ' disabled')}>
+          <input type="radio" checked={executor === 'copilot'} disabled={!props.copilot.installed} onChange={() => setExecutor('copilot')} />
+          Copilot {props.copilot.installed ? <span className="muted">({props.copilot.version})</span> : <span className="muted">(não instalado nesta máquina)</span>}
+        </label>
+
+        <h3>Modo administração</h3>
+        <p className="hint">Deixa o controller desta máquina alcançável pelo relay. Só liga quando carregares no botão, e desliga sozinho ao fim do prazo.</p>
+        <div className="row three">
+          <label>
+            Sala
+            <input value={adminRoom} onChange={(e) => setAdminRoom(e.target.value)} spellCheck={false} />
+          </label>
+          <label>
+            Controller local
+            <input value={adminTarget} onChange={(e) => setAdminTarget(e.target.value)} spellCheck={false} />
+          </label>
+          <label>
+            Prazo (min)
+            <input type="number" min={1} max={240} value={adminMinutes} onChange={(e) => setAdminMinutes(e.target.value)} />
+          </label>
+        </div>
+
+        {error && <p className="warn">{error}</p>}
+        <div className="actions">
+          <span className="hint">Guardar reinicia o agent e desliga do relay.</span>
+          <button type="button" className="secondary" onClick={props.onClose}>
+            Cancelar
+          </button>
+          <button type="submit" disabled={saving}>
+            {saving ? 'A guardar…' : 'Guardar'}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------- aplicação
+
+function fmtWhen(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const today = new Date();
+  const sameDay = d.toDateString() === today.toDateString();
+  return sameDay ? d.toLocaleTimeString('pt-PT', { hour: '2-digit', minute: '2-digit' }) : d.toLocaleDateString('pt-PT', { day: '2-digit', month: 'short' });
+}
+
+function App() {
+  const [settings, setSettings] = useState<PublicSettings | null>(null);
+  const [agent, setAgent] = useState<AgentState>({ running: false });
+  const [copilot, setCopilot] = useState<CopilotInfo>({ installed: false });
+  const [client, setClient] = useState<AgentClient | null>(null);
+  const [link, setLink] = useState<LinkStatus>({ connected: false, target: '' });
+  const [admin, setAdmin] = useState<AdminStatus>({ available: false, active: false });
+  const [connecting, setConnecting] = useState(false);
+  const [adminBusy, setAdminBusy] = useState(false);
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [projectId, setProjectId] = useState<string | null>(null);
+  const [sessions, setSessions] = useState<Session[]>([]);
+  const [sessionId, setSessionId] = useState<string | null>(null);
+  const [messages, setMessages] = useState<Msg[]>([]);
+  const [loadingHistory, setLoadingHistory] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [options, setOptionsState] = useState<ChatOptions>(loadOptions);
+  const [forkOf, setForkOf] = useState<string | null>(null); // conversa de origem do próximo pedido
+  const [newProject, setNewProject] = useState<string | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+  const [showSettings, setShowSettings] = useState(false);
+  const [showActivity, setShowActivity] = useState(false);
+  const [log, setLog] = useState<string[]>([]);
+  const [now, setNow] = useState(Date.now());
+  const [showPlans, setShowPlans] = useState(false);
+  const [folders, setFolders] = useState<Record<string, string>>(() => {
+    try {
+      const o = JSON.parse(localStorage.getItem('compilot.folders') ?? '{}');
+      return o && typeof o === 'object' ? o : {};
+    } catch {
+      return {};
+    }
+  });
+  const [focusPlan, setFocusPlan] =useState<{ root: string; id: string } | null>(null);
+  const [workflows, setWorkflows] = useState<Record<string, boolean>>(loadWorkflows); // conversas com o Copilot como executor
+  const planSubs = useRef(new Set<(name: string, data: any) => void>());
+  const subscribePlans = useCallback((fn: (name: string, data: any) => void) => {
+    planSubs.current.add(fn);
+    return () => void planSubs.current.delete(fn);
+  }, []);
+
+  const view = useRef(0); // muda sempre que o utilizador troca de conversa
+  const turnSession = useRef<string | null>(null);
+  const projectRef = useRef<string | null>(null);
+  const scroller = useRef<HTMLDivElement>(null);
+  const stick = useRef(true);
+  projectRef.current = projectId;
+
+  const fail = useCallback((e: unknown) => setToast(errText(e)), []);
+
+  // Estado inicial e eventos do processo principal.
+  useEffect(() => {
+    api.getSettings().then(setSettings).catch(fail);
+    api.getAgent().then(setAgent).catch(fail);
+    api.getCopilot().then(setCopilot).catch(() => {});
+    api.getLog().then(setLog).catch(() => {});
+    const offA = api.onAgent((a) => {
+      setAgent(a);
+      api.getSettings().then(setSettings).catch(() => {}); // o agent reinicia quando as definições mudam
+    });
+    const offL = api.onLog((line) => setLog((l) => (l.length >= 500 ? [...l.slice(-499), line] : [...l, line])));
+    const tick = setInterval(() => setNow(Date.now()), 20000);
+    return () => {
+      offA();
+      offL();
+      clearInterval(tick);
+    };
+  }, [fail]);
+
+  useEffect(() => {
+    if (!toast) return;
+    const t = setTimeout(() => setToast(null), 9000);
+    return () => clearTimeout(t);
+  }, [toast]);
+
+  // WebSocket local até ao agent (127.0.0.1). Isto não é a ligação ao relay.
+  useEffect(() => {
+    setLink({ connected: false, target: '' });
+    setAdmin({ available: false, active: false });
+    if (!agent.running || !agent.url || !agent.token) {
+      setClient(null);
+      return;
+    }
+    let cancelled = false;
+    let mine: AgentClient | null = null;
+    AgentClient.connect(agent.url, agent.token)
+      .then((c) => {
+        if (cancelled) return c.close();
+        mine = c;
+        c.onEvent = (name, data) => {
+          if (name === 'link.status') setLink(data);
+          else if (name === 'admin.status') setAdmin(data);
+          else for (const fn of planSubs.current) fn(name, data);
+        };
+        c.onClose = () => {
+          setClient(null);
+          setLink((l) => ({ ...l, connected: false }));
+        };
+        setClient(c);
+      })
+      .catch(fail);
+    return () => {
+      cancelled = true;
+      mine?.close();
+      setClient(null);
+    };
+  }, [agent.running, agent.url, agent.token, fail]);
+
+  const connected = !!client && link.connected;
+
+  // Projetos, quando a ligação ao hub fica de pé.
+  useEffect(() => {
+    if (!client || !link.connected) return;
+    client
+      .call<Project[]>('project.list')
+      .then((ps) => {
+        const list = ps ?? [];
+        setProjects(list);
+        setProjectId((cur) => (cur && list.some((p) => p.id === cur) ? cur : (list[0]?.id ?? null)));
+      })
+      .catch(fail);
+  }, [client, link.connected, fail]);
+
+  const loadSessions = useCallback(
+    (pid: string) => {
+      if (!client) return;
+      client
+        .call<Session[]>('session.list', { project: pid })
+        .then((ss) => {
+          if (projectRef.current === pid) setSessions(ss ?? []);
+        })
+        .catch(fail);
+    },
+    [client, fail],
+  );
+
+  useEffect(() => {
+    if (!connected || !projectId) return;
+    loadSessions(projectId);
+  }, [connected, projectId, loadSessions]);
+
+  // Acompanha o fim da conversa, a não ser que o utilizador tenha subido.
+  useEffect(() => {
+    const el = scroller.current;
+    if (el && stick.current) el.scrollTop = el.scrollHeight;
+  }, [messages]);
+
+  function onScroll() {
+    const el = scroller.current;
+    if (el) stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+  }
+
+  async function connect() {
+    if (!client) return;
+    setConnecting(true);
+    try {
+      await client.call('link.connect');
+    } catch (e) {
+      fail(e);
+    } finally {
+      setConnecting(false);
+    }
+  }
+
+  async function disconnect() {
+    if (!client) return;
+    try {
+      await client.call('link.disconnect');
+    } catch (e) {
+      fail(e);
+    }
+  }
+
+  async function toggleAdmin() {
+    if (!client) return;
+    setAdminBusy(true);
+    try {
+      if (admin.active) await client.call('admin.stop');
+      else await client.call('admin.start', { minutes: settings?.adminMinutes ?? 30 });
+    } catch (e) {
+      fail(e);
+    } finally {
+      setAdminBusy(false);
+    }
+  }
+
+  function openChat(pid: string, sid: string | null) {
+    view.current++;
+    stick.current = true;
+    const v = view.current;
+    if (pid !== projectId) {
+      setSessions([]);
+      setProjectId(pid);
+    }
+    setSessionId(sid);
+    setShowPlans(false);
+    if (!sid) setWorkflows((w) => (w[''] ? { ...w, '': false } : w));
+    setForkOf(null);
+    setMessages([]);
+    setLoadingHistory(false);
+    if (!sid || !client) return;
+    setLoadingHistory(true);
+    client
+      .call<HistoryMessage[]>('session.history', { session: sid })
+      .then((ms) => {
+        if (view.current !== v) return;
+        // Os ficheiros de texto anexados ficam na conversa por extenso: mostra só o nome.
+        const tidy = (t: string) => t.replace(/<file name="([^"]*)">\n[\s\S]*?\n<\/file>\s*/g, '[anexo: $1]\n');
+        setMessages((ms ?? []).filter((m) => m.text.trim() !== '').map((m) => textMsg(m.role, m.role === 'user' ? tidy(m.text) : m.text)));
+      })
+      .catch((e) => view.current === v && fail(e))
+      .finally(() => view.current === v && setLoadingHistory(false));
+  }
+
+  async function createProject(e: FormEvent) {
+    e.preventDefault();
+    const name = (newProject ?? '').trim();
+    if (!name || !client) return;
+    try {
+      const p = await client.call<Project>('project.create', { name });
+      setProjects((ps) => [...ps, p]);
+      setNewProject(null);
+      openChat(p.id, null);
+    } catch (err) {
+      fail(err);
+    }
+  }
+
+  // Pasta principal de cada projeto nesta máquina: o ponto de partida do
+  // COMPILOT. Por omissão é a primeira das definições; muda-se no cabeçalho.
+  const folder = (projectId && folders[projectId]) || settings?.roots[0] || '';
+  const folderChoices = [...new Set([folder, ...(settings?.roots ?? [])].filter(Boolean))];
+  function setFolder(dir: string) {
+    if (!projectId) return;
+    setFolders((f) => {
+      const next = { ...f, [projectId]: dir };
+      try {
+        localStorage.setItem('compilot.folders', JSON.stringify(next));
+        localStorage.setItem('compilot.planRoot', dir);
+      } catch {
+        /* sem armazenamento: vale só nesta sessão */
+      }
+      return next;
+    });
+  }
+
+  // O Copilot como executor é uma escolha de cada conversa; uma conversa nova
+  // começa sempre sem ele.
+  const workflow = !!workflows[sessionId ?? ''];
+  function setWorkflow(on: boolean) {
+    setWorkflows((w) => saveWorkflows({ ...w, [sessionId ?? '']: on }));
+  }
+
+  function setOptions(o: ChatOptions) {
+    setOptionsState(o);
+    saveOptions(o);
+  }
+
+  /** O próximo pedido continua esta conversa numa cópia nova; a original fica como está. */
+  function startFork() {
+    if (!sessionId || busy) return;
+    view.current++;
+    setForkOf(sessionId);
+    setSessionId(null);
+  }
+
+  async function send(prompt: string, atts: Att[]) {
+    if (!prompt || !client || !connected || !projectId || busy) return;
+    const fork = forkOf;
+    const from = fork ?? sessionId;
+    const v = view.current;
+    const pid = projectId;
+    const inView = () => view.current === v;
+    const update = (fn: (m: Msg) => Msg) => {
+      if (!inView()) return;
+      setMessages((ms) => {
+        const i = ms.length - 1;
+        if (i < 0 || ms[i].role !== 'assistant') return ms;
+        const copy = ms.slice();
+        copy[i] = fn(ms[i]);
+        return copy;
+      });
+    };
+
+    stick.current = true;
+    const shown: Msg = { ...textMsg('user', prompt), attachments: atts.map((a) => ({ name: a.name, url: a.url })) };
+    setMessages((ms) => [...ms, shown, { role: 'assistant', parts: [], streaming: true }]);
+    setBusy(true);
+    turnSession.current = from;
+
+    // Conversa com o Copilot como executor: o pedido vira um plano (o COMPILOT
+    // planeia nesta mesma conversa) e segue para o ecrã de planos, para aprovar.
+    if (workflow) {
+      const root = folder;
+      try {
+        if (!root) throw new Error('Para o Copilot executar, adiciona nas Definições a pasta do projeto.');
+        if (fork) throw new Error('Envia primeiro um pedido normal para criar a cópia; depois liga o Copilot.');
+        const plan = await client.call<Plan>(
+          'orch.plan.create',
+          { root, project: pid, session: from ?? undefined, request: prompt, model: options.model || undefined, effort: options.effort || undefined, executor: 'copilot' },
+          (ev) => {
+            if (ev?.type === 'compilot_session') turnSession.current = ev.session_id;
+            else if (ev?.type === 'assistant') {
+              for (const b of ev.message?.content ?? []) {
+                if (b?.type === 'tool_use') update((m) => upsertTool(m, b.id, toolName(b.name), toolDetail(b.input)));
+              }
+            }
+          },
+        );
+        const tasks = plan.tarefas.map((t, i) => `${i + 1}. **${t.id}** — ${t.descricao}`).join('\n');
+        update((m) => ({
+          ...appendText(m, `Plano **${plan.titulo}** (${plan.tarefas.length} tarefa${plan.tarefas.length === 1 ? '' : 's'}), para o Copilot executar e eu auditar:\n\n${tasks}\n\nEstá em **Planos**, à espera de aprovação. Nada foi alterado.`),
+          streaming: false,
+        }));
+        if (plan.sessao) {
+          setWorkflows((w) => saveWorkflows({ ...w, [plan.sessao!]: true, '': false }));
+          if (inView()) setSessionId(plan.sessao);
+        }
+        setFocusPlan({ root, id: plan.id });
+        setShowPlans(true);
+      } catch (e) {
+        update((m) => ({ ...m, streaming: false, error: errText(e) }));
+        if (!inView()) fail(e);
+      } finally {
+        setBusy(false);
+        turnSession.current = null;
+        if (projectRef.current === pid) loadSessions(pid);
+      }
+      return;
+    }
+
+    const req = {
+      project: pid,
+      session: from ?? undefined,
+      fork: fork ? true : undefined,
+      prompt,
+      model: options.model || undefined,
+      effort: options.effort || undefined,
+      mode: options.mode === 'plan' ? 'plan' : 'bypassPermissions',
+      write: options.mode === 'bypassPermissions' ? true : undefined,
+      root: folder || undefined,
+      attachments: atts.length ? atts.map((a) => ({ name: a.name, media_type: a.mediaType, data: a.data })) : undefined,
+    };
+    try {
+      const res = await client.call<TurnResult>('chat.send', req, (ev) => {
+        if (ev?.type === 'compilot_session') {
+          turnSession.current = ev.session_id; // num fork ainda é o id de origem; o novo vem no resultado
+          if (inView() && !fork) setSessionId(ev.session_id);
+        } else if (ev?.type === 'stream_event') {
+          const e = ev.event;
+          if (e?.type === 'content_block_delta' && e.delta?.type === 'text_delta') {
+            update((m) => appendText(m, e.delta.text));
+          } else if (e?.type === 'content_block_start' && e.content_block?.type === 'tool_use') {
+            update((m) => upsertTool(m, e.content_block.id, toolName(e.content_block.name), ''));
+          }
+        } else if (ev?.type === 'assistant') {
+          for (const b of ev.message?.content ?? []) {
+            if (b?.type === 'tool_use') update((m) => upsertTool(m, b.id, toolName(b.name), toolDetail(b.input)));
+          }
+        }
+      });
+      update((m) => {
+        const hasText = m.parts.some((p) => p.kind === 'text' && p.text.trim() !== '');
+        const withText = hasText || !res.text ? m : appendText(m, res.text);
+        return { ...withText, streaming: false, error: res.is_error ? 'O COMPILOT terminou este pedido com erro.' : undefined };
+      });
+      if (inView() && res.session_id) {
+        setWorkflows((w) => (w[''] ? saveWorkflows({ ...w, [res.session_id]: true, '': false }) : w));
+        setSessionId(res.session_id);
+        setForkOf(null);
+      }
+    } catch (e) {
+      update((m) => ({ ...m, streaming: false, error: errText(e) }));
+      if (!inView()) fail(e);
+    } finally {
+      setBusy(false);
+      turnSession.current = null;
+      if (projectRef.current === pid) loadSessions(pid);
+    }
+  }
+
+  function cancel() {
+    const sid = turnSession.current;
+    if (client && sid) client.call('chat.cancel', { session: sid }).catch(fail);
+  }
+
+  async function saveSettings(patch: SettingsPatch) {
+    setSettings(await api.setSettings(patch));
+    setAgent(await api.getAgent());
+  }
+
+  const project = projects.find((p) => p.id === projectId) ?? null;
+
+  async function pickFolder() {
+    const dir = await api.pickFolder();
+    if (!dir) return;
+    setFolder(dir);
+    const roots = settings?.roots ?? [];
+    if (!roots.includes(dir)) {
+      // Só a lista de pastas muda: o agent não reinicia nem se desliga do relay.
+      api
+        .setSettings({ roots: [...roots, dir] })
+        .then(setSettings)
+        .catch(fail);
+    }
+  }
+  const session = sessions.find((s) => s.id === sessionId) ?? null;
+  const adminLeft = admin.active && admin.until ? Math.max(0, Math.ceil((new Date(admin.until).getTime() - now) / 60000)) : 0;
+  const unconfigured = !!settings && (!settings.relayUrl || !settings.hasToken || !settings.hasPassword);
+
+  let statusClass = 'off';
+  let statusText = 'Desligado';
+  if (!agent.running) {
+    statusClass = 'bad';
+    statusText = unconfigured ? 'Por configurar' : 'Agent parado';
+  } else if (connecting) {
+    statusClass = 'wait';
+    statusText = 'A ligar…';
+  } else if (connected) {
+    statusClass = 'on';
+    statusText = 'Ligado';
+  }
+
+  return (
+    <div className="app">
+      <header className="top">
+        <div className="brand">COMPILOT</div>
+        <div className={'status ' + statusClass} title={link.target || agent.error || ''}>
+          <span className="dot" />
+          {statusText}
+          {connected && settings && <span className="muted target">{settings.relayUrl.replace(/^wss?:\/\//, '')}</span>}
+        </div>
+        {agent.running &&
+          (connected ? (
+            <button className="secondary" onClick={disconnect}>
+              Desligar
+            </button>
+          ) : (
+            <button onClick={connect} disabled={!client || connecting}>
+              Ligar ao relay
+            </button>
+          ))}
+        <div className="spacer" />
+        {admin.available && (
+          <button
+            className={admin.active ? 'danger' : 'secondary'}
+            onClick={toggleAdmin}
+            disabled={adminBusy}
+            title={admin.active ? 'Carrega para desligar já' : `Deixa o controller desta máquina (${admin.target}) alcançável pelo relay durante ${settings?.adminMinutes ?? 30} min`}
+          >
+            {admin.active ? `Administração ligada · ${adminLeft} min` : 'Modo administração'}
+          </button>
+        )}
+        <button className={'secondary' + (showPlans ? ' active' : '')} onClick={() => setShowPlans(!showPlans)} title="Planos: o COMPILOT planeia e audita, o executor escolhido implementa">
+          Planos
+        </button>
+        <button className={'secondary' + (showActivity ? ' active' : '')} onClick={() => setShowActivity(!showActivity)}>
+          Atividade
+        </button>
+        <button className="secondary" onClick={() => setShowSettings(true)} disabled={!settings}>
+          Definições
+        </button>
+      </header>
+
+      <div className="body">
+        <aside className="side">
+          <div className="side-head">
+            <span>Projetos</span>
+            <button className="link" disabled={!connected} onClick={() => setNewProject('')} title="Novo projeto">
+              + novo
+            </button>
+          </div>
+          {newProject !== null && (
+            <form className="new-project" onSubmit={createProject}>
+              <input autoFocus value={newProject} placeholder="Nome do projeto" onChange={(e) => setNewProject(e.target.value)} onKeyDown={(e) => e.key === 'Escape' && setNewProject(null)} />
+            </form>
+          )}
+          <div className="side-list">
+            {projects.map((p) => (
+              <div key={p.id} className="project">
+                <button className={'item project-name' + (p.id === projectId ? ' sel' : '')} onClick={() => openChat(p.id, null)}>
+                  {p.name}
+                </button>
+                {p.id === projectId && (
+                  <div className="sessions">
+                    <button className={'item new' + (sessionId === null ? ' sel' : '')} onClick={() => openChat(p.id, null)}>
+                      + Nova conversa
+                    </button>
+                    {sessions.map((s) => (
+                      <button key={s.id} className={'item session' + (s.id === sessionId ? ' sel' : '')} onClick={() => openChat(p.id, s.id)} title={s.title}>
+                        <span className="title">{s.title || 'Conversa'}</span>
+                        <span className="when">{fmtWhen(s.updated)}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ))}
+            {projects.length === 0 && <div className="muted pad">{connected ? 'Ainda não há projetos.' : 'Liga-te para ver os projetos.'}</div>}
+          </div>
+        </aside>
+
+        <main className="main">
+          {!connected && (
+            <div className="banner">
+              {!agent.running ? (
+                <>
+                  <span>{agent.error ?? 'O agent local não está a correr.'}</span>
+                  <button className="secondary" onClick={() => setShowSettings(true)}>
+                    Abrir definições
+                  </button>
+                </>
+              ) : (
+                <span>Desligado. O COMPILOT só se liga ao relay quando carregares em «Ligar ao relay».</span>
+              )}
+            </div>
+          )}
+
+          {showPlans ? (
+            <PlansView
+              client={client}
+              connected={connected}
+              roots={folderChoices}
+              projects={projects}
+              projectId={projectId}
+              sessionId={sessionId}
+              sessionTitle={session?.title ?? ''}
+              model={options.model}
+              effort={options.effort}
+              defaultExecutor={settings?.executor ?? 'claude'}
+              copilot={copilot.installed}
+              focus={focusPlan}
+              subscribe={subscribePlans}
+              fail={fail}
+            />
+          ) : (
+            <>
+          <div className="chat-head">
+            {project ? (
+              <>
+                <strong>{project.name}</strong>
+                <span className="muted">{forkOf ? `Fork de «${sessions.find((s) => s.id === forkOf)?.title ?? 'conversa'}» — o próximo pedido cria a cópia` : session ? session.title : 'Nova conversa'}</span>
+                {session && !forkOf && (
+                  <button className="link fork" onClick={startFork} disabled={busy} title="Continua esta conversa numa cópia nova; a original fica como está">
+                    fork
+                  </button>
+                )}
+              </>
+            ) : (
+              <span className="muted">Sem projeto escolhido</span>
+            )}
+            <div className="spacer" />
+            {settings && project && (
+              <span className="folder" title="Pasta principal do projeto nesta máquina: é o ponto de partida do COMPILOT (caminhos relativos, comandos, planos). Não é um limite: ele pode ir a outras pastas.">
+                <span className="muted">Pasta</span>
+                {folderChoices.length > 0 ? (
+                  <select value={folder} onChange={(e) => setFolder(e.target.value)} disabled={busy}>
+                    {folderChoices.map((r) => (
+                      <option key={r} value={r}>
+                        {r}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <span className="muted">nenhuma: o COMPILOT não vê ficheiros</span>
+                )}
+                <button className="link" onClick={() => void pickFolder()} disabled={busy}>
+                  {folderChoices.length > 0 ? 'outra…' : 'escolher…'}
+                </button>
+              </span>
+            )}
+          </div>
+
+          <div className="messages" ref={scroller} onScroll={onScroll}>
+            {loadingHistory && <div className="muted center">A carregar a conversa…</div>}
+            {!loadingHistory && messages.length === 0 && (
+              <div className="empty">
+                {project ? (
+                  <>
+                    <h1>{session ? session.title : 'Nova conversa'}</h1>
+                    <p>O pedido segue cifrado até à tua máquina de casa. A conversa fica guardada lá, neste projeto.</p>
+                  </>
+                ) : (
+                  <p>{connected ? 'Cria ou escolhe um projeto à esquerda.' : 'Liga-te ao relay para começar.'}</p>
+                )}
+              </div>
+            )}
+            {messages.map((m, i) => (
+              <MessageView key={i} m={m} />
+            ))}
+          </div>
+
+          <Composer
+            disabled={!connected || !project}
+            placeholder={!connected ? 'Desligado' : !project ? 'Escolhe um projeto' : 'Escreve ao COMPILOT…  ( / para comandos, Shift+Enter muda de linha )'}
+            busy={busy}
+            options={options}
+            setOptions={setOptions}
+            canFork={!!sessionId && !forkOf && !busy}
+            workflow={workflow}
+            setWorkflow={setWorkflow}
+            copilot={copilot.installed}
+            onFork={startFork}
+            onNew={() => project && openChat(project.id, null)}
+            onSend={(prompt, atts) => void send(prompt, atts)}
+            onCancel={cancel}
+          />
+            </>
+          )}
+        </main>
+
+        {showActivity && (
+          <aside className="activity">
+            <div className="side-head">
+              <span>Atividade do agent</span>
+              <button className="link" onClick={() => setShowActivity(false)}>
+                fechar
+              </button>
+            </div>
+            <div className="log">
+              {log.length === 0 && <div className="muted pad">Sem registos. Aqui aparece cada ferramenta que o COMPILOT usa nesta máquina.</div>}
+              {log.map((l, i) => (
+                <div key={i}>{l}</div>
+              ))}
+            </div>
+          </aside>
+        )}
+      </div>
+
+      {toast && (
+        <div className="toast" onClick={() => setToast(null)}>
+          {toast}
+        </div>
+      )}
+      {showSettings && settings && <SettingsModal settings={settings} copilot={copilot} onSave={saveSettings} onClose={() => setShowSettings(false)} />}
+    </div>
+  );
+}
+
+createRoot(document.getElementById('root')!).render(<App />);

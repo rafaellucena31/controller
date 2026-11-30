@@ -1,0 +1,191 @@
+// controller-hub é o lado "casa" do COMPILOT: corre o Claude Code a pedido do
+// controller-agent e guarda o índice de projetos e conversas. Liga-se para fora
+// a um relay (e/ou escuta numa porta local) e exige a password do link.
+package main
+
+import (
+	"flag"
+	"fmt"
+	"log"
+	"net"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+
+	"github.com/rafaellucena31/controller/internal/config"
+	"github.com/rafaellucena31/controller/internal/hub"
+	"github.com/rafaellucena31/controller/internal/protocol"
+	"github.com/rafaellucena31/controller/internal/relay"
+	"github.com/rafaellucena31/controller/internal/secure"
+)
+
+func main() {
+	pwFile := flag.String("password-file", "", "ficheiro com a password do link (alternativa a "+config.EnvPassword+"); use uma diferente da do controller")
+	stateDir := flag.String("state-dir", defaultStateDir(), "pasta do índice e dos projetos criados pelo agent")
+	listen := flag.String("listen", "", "também escuta neste endereço TCP, ex.: 127.0.0.1:5600 (para uso na rede local)")
+	relayURL := flag.String("relay", os.Getenv(relay.EnvURL), "aceita ligações por este relay, ex.: wss://relay.exemplo (ou "+relay.EnvURL+")")
+	relayRoom := flag.String("relay-room", envOr(relay.EnvRoom, "compilot"), "sala no relay (ou "+relay.EnvRoom+")")
+	relayTokenFile := flag.String("relay-token-file", "", "ficheiro com o token do relay (alternativa a "+relay.EnvToken+")")
+	relayPin := flag.String("relay-pin", os.Getenv(relay.EnvPin), "SHA-256 do certificado do relay, só com certificado autoassinado")
+	claudeBin := flag.String("claude-bin", "claude", "executável do Claude Code")
+	claudeTools := flag.String("claude-tools", "", "ferramentas embutidas do Claude (--tools); vazio desliga todas, \"default\" liga todas")
+	model := flag.String("model", "", "modelo a usar (vazio = o padrão do Claude Code)")
+	addProject := flag.String("add-project", "", "regista uma pasta existente como projeto e sai: nome=caminho")
+	instance := flag.String("instance", "", "com --add-project e --import-session: código da instância do COMPILOT dona do projeto")
+	importSession := flag.String("import-session", "", "copia uma conversa local do Claude Code (ficheiro .jsonl ou id da sessão) para um projeto e sai; precisa de --project e --instance")
+	importProject := flag.String("project", "", "com --import-session: projeto de destino (id ou nome)")
+	importTitle := flag.String("title", "", "com --import-session: título da conversa (omissão: o primeiro pedido)")
+	assignLegacy := flag.String("assign-legacy", "", "entrega a esta instância os projetos sem instância (anteriores às instâncias) e sai; correr com o hub parado")
+	logPath := flag.String("log", "-", "ficheiro de log; \"-\" escreve no stderr")
+	mcpBridge := flag.String("mcp-bridge", "", "modo interno: liga stdin/stdout ao servidor MCP do hub neste endereço")
+	version := flag.Bool("version", false, "mostra a versão e sai")
+	flag.Parse()
+
+	if *mcpBridge != "" {
+		if err := hub.RunMCPBridge(*mcpBridge); err != nil {
+			fmt.Fprintln(os.Stderr, "mcp-bridge:", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	if *version {
+		fmt.Println("controller-hub", protocol.Version)
+		return
+	}
+	logger := log.New(os.Stderr, "", log.LstdFlags)
+	if *logPath != "-" && *logPath != "" {
+		if err := os.MkdirAll(filepath.Dir(*logPath), 0o700); err != nil {
+			logger.Fatal(err)
+		}
+		f, err := os.OpenFile(*logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			logger.Fatalf("abrir log: %v", err)
+		}
+		logger = log.New(f, "", log.LstdFlags)
+	}
+
+	store, err := hub.OpenStore(*stateDir)
+	if err != nil {
+		logger.Fatal(err)
+	}
+	if *addProject != "" {
+		name, dir, ok := strings.Cut(*addProject, "=")
+		if !ok || dir == "" {
+			logger.Fatal("--add-project espera nome=caminho")
+		}
+		if *instance != "" && !hub.ValidInstance(*instance) {
+			logger.Fatal("--instance inválida (8 a 64 letras, dígitos ou hífenes)")
+		}
+		p, err := store.CreateProject(name, dir, *instance)
+		if err != nil {
+			logger.Fatal(err)
+		}
+		fmt.Printf("projeto %q registado (id %s) em %s\n", p.Name, p.ID, p.Dir)
+		return
+	}
+	if *importSession != "" {
+		if *importProject == "" {
+			logger.Fatal("--import-session precisa de --project")
+		}
+		s, err := hub.ImportSession(store, *importSession, *importProject, *instance, *importTitle)
+		if err != nil {
+			logger.Fatal(err)
+		}
+		fmt.Printf("conversa importada: %s  %s\n", s.ID, s.Title)
+		return
+	}
+	if *assignLegacy != "" {
+		moved, skipped, err := store.AssignLegacy(*assignLegacy)
+		if err != nil {
+			logger.Fatal(err)
+		}
+		fmt.Printf("%d projeto(s) entregue(s) à instância %s", moved, *assignLegacy)
+		if skipped > 0 {
+			fmt.Printf("; %d ficaram sem instância por já existir lá um com o mesmo nome", skipped)
+		}
+		fmt.Println()
+		return
+	}
+
+	password, err := config.LoadPassword(*pwFile, nil)
+	if err != nil {
+		logger.Fatal(err)
+	}
+	if len([]rune(password)) < config.MinPasswordLen {
+		logger.Fatalf("a password tem de ter pelo menos %d caracteres", config.MinPasswordLen)
+	}
+	var ro relay.Options
+	if *relayURL != "" {
+		token, err := relay.LoadToken(*relayTokenFile)
+		if err != nil {
+			logger.Fatal(err)
+		}
+		ro = relay.Options{URL: *relayURL, Room: *relayRoom, Token: token, Pin: *relayPin}
+		if err := ro.Validate(); err != nil {
+			logger.Fatal(err)
+		}
+	} else {
+		os.Unsetenv(relay.EnvToken)
+	}
+	if !ro.Enabled() && *listen == "" {
+		logger.Fatal("indique --relay e/ou --listen")
+	}
+
+	be := hub.ClaudeCLI{Bin: *claudeBin, Tools: *claudeTools}
+	if *model != "" {
+		be.ExtraArgs = append(be.ExtraArgs, "--model", *model)
+	}
+	h := hub.New(hub.Config{PSK: secure.DeriveKey(password), Store: store, Backend: be, Log: logger})
+	password = ""
+
+	logger.Printf("controller-hub %s (pid %d), estado em %s", protocol.Version, os.Getpid(), *stateDir)
+	if *claudeTools == "" {
+		logger.Printf("ferramentas embutidas do Claude desligadas (--claude-tools vazio)")
+	} else {
+		logger.Printf("AVISO: ferramentas embutidas do Claude ligadas (%s): quem tiver a password do link pode agir nesta máquina", *claudeTools)
+	}
+
+	errc := make(chan error, 2)
+	if *listen != "" {
+		ln, err := net.Listen("tcp", *listen)
+		if err != nil {
+			logger.Fatalf("não foi possível escutar em %s: %v", *listen, err)
+		}
+		logger.Printf("a escutar em %s", ln.Addr())
+		go func() { errc <- h.Serve(ln) }()
+	}
+	if ro.Enabled() {
+		rl, err := relay.Listen(ro, logger.Printf)
+		if err != nil {
+			logger.Fatal(err)
+		}
+		logger.Printf("relay: %s, sala %q", ro.URL, ro.Room)
+		go func() { errc <- h.Serve(rl) }()
+	}
+
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+	select {
+	case <-sig:
+		logger.Printf("a encerrar")
+	case err := <-errc:
+		logger.Printf("parou: %v", err)
+	}
+}
+
+func defaultStateDir() string {
+	if d, err := os.UserConfigDir(); err == nil {
+		return filepath.Join(d, "controller-hub")
+	}
+	return "controller-hub"
+}
+
+func envOr(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
+}

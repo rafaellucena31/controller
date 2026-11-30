@@ -22,6 +22,16 @@ $cc  = @('--host','192.168.68.119','--port','3000','--password-file','C:\git\con
 
 Depois, todos os exemplos abaixo são `& $cli @cc ...`.
 
+### Fora da rede local (relay)
+
+Se a .119 não estiver na mesma rede (viagem), a ligação direta falha com 255. Nesse caso usa o relay: troca `--host` e `--port` por `--relay`. Tudo o resto (comandos, ficheiros, códigos de saída) é igual.
+
+```powershell
+$cc = @('--relay','<endereço wss:// do relay>','--relay-token-file','<ficheiro do token>','--relay-pin','<sha256>','--password-file','C:\git\controller\controller.txt')
+```
+
+O endereço, o token e o pin dependem de onde o relay foi instalado; pergunta ao utilizador se não os souberes. Nunca imprimas o ficheiro do token. `relay: ninguém à escuta nessa sala` quer dizer que o servidor da .119 não está ligado ao relay (desligada, sem rede, ou arrancada sem `--relay`).
+
 ## Primeiro passo: confirmar o servidor
 
 ```powershell

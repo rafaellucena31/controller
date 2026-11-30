@@ -8,7 +8,7 @@ import (
 )
 
 // Version é a versão do controller.
-const Version = "0.3.0"
+const Version = "0.4.0"
 
 const (
 	TypeExec    = "exec"    // executar um comando (padrão)

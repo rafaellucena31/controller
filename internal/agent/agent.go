@@ -1,0 +1,622 @@
+// Package agent é o lado local do COMPILOT: liga-se ao hub (diretamente ou
+// pelo relay) e expõe um WebSocket em 127.0.0.1 para a interface.
+//
+// A ligação ao hub nunca é automática: só existe depois de a interface pedir
+// "link.connect", e fecha com "link.disconnect".
+package agent
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"github.com/rafaellucena31/controller/internal/hub"
+	"github.com/rafaellucena31/controller/internal/link"
+	"github.com/rafaellucena31/controller/internal/orchestrator"
+	"github.com/rafaellucena31/controller/internal/relay"
+	"github.com/rafaellucena31/controller/internal/secure"
+	"github.com/rafaellucena31/controller/internal/tools"
+)
+
+// Target diz como chegar ao hub. HubAddr (host:porta) tem prioridade sobre o relay.
+type Target struct {
+	HubAddr string
+	Relay   relay.Options
+	PSK     []byte
+	// Instance é o código desta instância do COMPILOT. O hub só mostra os
+	// projetos e conversas da mesma instância; duas máquinas com o mesmo
+	// código partilham-nos. Vazio = sem instância (o comportamento antigo).
+	Instance string
+	// Tools são as ferramentas de leitura que o Claude pode usar nesta máquina.
+	// nil, ou sem pastas autorizadas, não oferece nenhuma.
+	Tools *tools.Set
+	// Logf regista cada ferramenta usada pelo Claude; pode ser nil.
+	Logf func(format string, a ...any)
+	// Scopes guarda os bilhetes que dão a um pedido ferramentas diferentes das
+	// normais (outra pasta, ou escrita). nil = só as ferramentas de Tools.
+	Scopes *Scopes
+}
+
+// Scopes são os bilhetes em vigor. Um bilhete é emitido nesta máquina para um
+// pedido, viaja com ele até ao hub e volta em cada chamada de ferramenta; o
+// que ele permite fica decidido aqui, não no hub.
+type Scopes struct {
+	mu sync.Mutex
+	m  map[string]*tools.Set
+}
+
+// Grant emite um bilhete para set, válido até release.
+func (s *Scopes) Grant(set *tools.Set) (scope string, release func()) {
+	var b [24]byte
+	rand.Read(b[:])
+	scope = hex.EncodeToString(b[:])
+	s.mu.Lock()
+	if s.m == nil {
+		s.m = map[string]*tools.Set{}
+	}
+	s.m[scope] = set
+	s.mu.Unlock()
+	return scope, func() {
+		s.mu.Lock()
+		delete(s.m, scope)
+		s.mu.Unlock()
+	}
+}
+
+func (s *Scopes) lookup(scope string) *tools.Set {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.m[scope]
+}
+
+// toolSet escolhe as ferramentas de um pedido: as normais sem bilhete, as do
+// bilhete se ele ainda valer, e nenhumas se já não valer.
+func (t Target) toolSet(scope string) *tools.Set {
+	if scope == "" {
+		return t.Tools
+	}
+	return t.Scopes.lookup(scope)
+}
+
+// Describe devolve o destino sem segredos, para mostrar na interface.
+func (t Target) Describe() string {
+	if t.HubAddr != "" {
+		return "direto " + t.HubAddr
+	}
+	return fmt.Sprintf("relay %s (sala %s)", t.Relay.URL, t.Relay.Room)
+}
+
+// Dial abre o canal cifrado até ao hub e devolve a ligação de RPC, já a servir.
+func Dial(ctx context.Context, t Target) (*link.Conn, error) {
+	var c net.Conn
+	var err error
+	switch {
+	case t.HubAddr != "":
+		d := net.Dialer{}
+		c, err = d.DialContext(ctx, "tcp", t.HubAddr)
+	case t.Relay.Enabled():
+		if err = t.Relay.Validate(); err == nil {
+			c, err = relay.Dial(ctx, t.Relay)
+		}
+	default:
+		err = errors.New("sem destino: configure o endereço do hub ou o relay")
+	}
+	if err != nil {
+		return nil, err
+	}
+	c.SetDeadline(time.Now().Add(15 * time.Second))
+	sc, err := secure.Client(c, t.PSK)
+	if err != nil {
+		c.Close()
+		return nil, fmt.Errorf("autenticação no hub falhou: %w", err)
+	}
+	c.SetDeadline(time.Time{})
+	lc := link.New(sc)
+	t.registerTools(lc)
+	go lc.Serve()
+	if t.Instance != "" {
+		// Antes de qualquer outro pedido: sem isto o hub tratava esta ligação
+		// como sem instância e mostrava os projetos errados.
+		hctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		ask, _ := json.Marshal(map[string]string{"instance": t.Instance})
+		if _, err := lc.Call(hctx, "hub.hello", ask, nil); err != nil {
+			lc.Close()
+			return nil, fmt.Errorf("o hub não aceitou a instância (hub desatualizado?): %w", err)
+		}
+	}
+	return lc, nil
+}
+
+// registerTools deixa o hub listar e chamar as ferramentas locais.
+func (t Target) registerTools(lc *link.Conn) {
+	lc.Handle("tool.list", func(_ context.Context, data []byte, _ func([]byte) error) ([]byte, error) {
+		var ask struct {
+			Scope string `json:"scope"`
+		}
+		json.Unmarshal(data, &ask)
+		specs := []tools.Spec{}
+		if set := t.toolSet(ask.Scope); set != nil {
+			specs = append(specs, set.List()...)
+		}
+		return json.Marshal(specs)
+	})
+	lc.Handle("tool.invoke", func(ctx context.Context, data []byte, _ func([]byte) error) ([]byte, error) {
+		var call hub.ToolCall
+		if err := json.Unmarshal(data, &call); err != nil {
+			return nil, errors.New("pedido de ferramenta mal formado")
+		}
+		res := hub.ToolResult{Text: "no tools are available on this machine", IsError: true}
+		if set := t.toolSet(call.Scope); set != nil {
+			res.Text, res.IsError = set.Invoke(ctx, call.Name, call.Arguments)
+		} else if call.Scope != "" {
+			res.Text = "the permission for this request has ended"
+		}
+		if t.Logf != nil {
+			args := string(call.Arguments)
+			if r := []rune(args); len(r) > 200 {
+				args = string(r[:200]) + "…"
+			}
+			t.Logf("ferramenta %s %s -> erro=%v, %d bytes", call.Name, args, res.IsError, len(res.Text))
+		}
+		return json.Marshal(res)
+	})
+}
+
+// Server é o WebSocket local para a interface.
+type Server struct {
+	Target Target
+	Log    *log.Logger
+	// AdminRelay e AdminTarget definem o modo administração (ver admin.go):
+	// a sala do relay onde esperar e o controller-server local a servir.
+	AdminRelay  relay.Options
+	AdminTarget string
+	// DefaultExecutor e CopilotCmd configuram o orquestrador de planos.
+	DefaultExecutor string
+	CopilotCmd      []string
+	// Unrestricted: as pastas deixam de ser um limite. A interface escolhe a
+	// pasta do projeto em cada pedido ("root") e ela é só o ponto de partida.
+	Unrestricted bool
+	token        string
+	orch         *orchestrator.Manager
+
+	mu    sync.Mutex
+	lc    *link.Conn
+	admin *adminBridge
+	subs  map[*uiConn]struct{}
+}
+
+func event(name string, v any) uiOut {
+	b, _ := json.Marshal(v)
+	return uiOut{Event: name, Data: b}
+}
+
+func (s *Server) broadcast(ev uiOut) {
+	s.mu.Lock()
+	subs := make([]*uiConn, 0, len(s.subs))
+	for u := range s.subs {
+		subs = append(subs, u)
+	}
+	s.mu.Unlock()
+	for _, u := range subs {
+		u.send(ev)
+	}
+}
+
+// uiMsg é o que a interface envia.
+type uiMsg struct {
+	ID     uint64          `json:"id"`
+	Method string          `json:"method"`
+	Params json.RawMessage `json:"params,omitempty"`
+}
+
+// uiOut é o que a interface recebe: pedaços e resultado de um pedido (com id),
+// ou um evento avulso (com event).
+type uiOut struct {
+	ID     uint64          `json:"id,omitempty"`
+	Chunk  json.RawMessage `json:"chunk,omitempty"`
+	Result json.RawMessage `json:"result,omitempty"`
+	Error  string          `json:"error,omitempty"`
+	Done   bool            `json:"done,omitempty"`
+	Event  string          `json:"event,omitempty"`
+	Data   json.RawMessage `json:"data,omitempty"`
+}
+
+type uiConn struct {
+	ws  *websocket.Conn
+	ctx context.Context
+	wmu sync.Mutex
+}
+
+func (u *uiConn) send(o uiOut) {
+	b, _ := json.Marshal(o)
+	u.wmu.Lock()
+	defer u.wmu.Unlock()
+	wctx, cancel := context.WithTimeout(u.ctx, 30*time.Second)
+	defer cancel()
+	u.ws.Write(wctx, websocket.MessageText, b)
+}
+
+// Status é o estado da ligação ao hub.
+type Status struct {
+	Connected bool   `json:"connected"`
+	Target    string `json:"target"`
+}
+
+// Listen abre o WebSocket local numa porta livre e devolve o endereço e o token
+// que a interface tem de apresentar. Serve até ctx ser cancelado.
+func (s *Server) Listen(ctx context.Context) (addr, token string, err error) {
+	if s.Log == nil {
+		s.Log = log.New(nopWriter{}, "", 0)
+	}
+	var b [24]byte
+	rand.Read(b[:])
+	s.token = hex.EncodeToString(b[:])
+	s.subs = map[*uiConn]struct{}{}
+	if s.Target.Scopes == nil {
+		s.Target.Scopes = &Scopes{}
+	}
+	s.orch = orchestrator.New(orchestrator.Env{
+		Chat:            s.chat,
+		Grant:           s.Target.Scopes.Grant,
+		Emit:            func(name string, v any) { s.broadcast(event(name, v)) },
+		Roots:           s.roots,
+		DefaultExecutor: s.DefaultExecutor,
+		Unrestricted:    s.Unrestricted,
+		CopilotCmd:      s.CopilotCmd,
+		Logf:            s.Log.Printf,
+	})
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return "", "", err
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(s.serveHTTP), ReadHeaderTimeout: 10 * time.Second}
+	go srv.Serve(ln)
+	go func() {
+		<-ctx.Done()
+		srv.Close()
+		s.orch.StopAll()
+		s.disconnect()
+		s.adminStopIf(nil)
+	}()
+	return ln.Addr().String(), s.token, nil
+}
+
+type nopWriter struct{}
+
+func (nopWriter) Write(p []byte) (int, error) { return len(p), nil }
+
+func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/ui" {
+		http.NotFound(w, r)
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(r.URL.Query().Get("token")), []byte(s.token)) != 1 {
+		http.Error(w, "não autorizado", http.StatusUnauthorized)
+		return
+	}
+	// O token é a autenticação; a origem de uma app Electron (file://) não
+	// coincide com o host, por isso a verificação de origem fica desligada.
+	ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+	if err != nil {
+		return
+	}
+	defer ws.CloseNow()
+	ws.SetReadLimit(24 << 20) // um pedido pode levar anexos (até 12 MB, em base64)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	u := &uiConn{ws: ws, ctx: ctx}
+
+	s.mu.Lock()
+	s.subs[u] = struct{}{}
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.subs, u)
+		s.mu.Unlock()
+	}()
+	u.send(s.statusEvent())
+	u.send(s.adminEvent())
+
+	for {
+		_, data, err := ws.Read(ctx)
+		if err != nil {
+			return
+		}
+		var m uiMsg
+		if json.Unmarshal(data, &m) != nil || m.Method == "" {
+			continue
+		}
+		go s.handle(u, m)
+	}
+}
+
+func (s *Server) status() Status {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return Status{Connected: s.lc != nil, Target: s.Target.Describe()}
+}
+
+func (s *Server) statusEvent() uiOut { return event("link.status", s.status()) }
+
+func (s *Server) broadcastStatus() { s.broadcast(s.statusEvent()) }
+
+func (s *Server) connect(ctx context.Context) error {
+	s.mu.Lock()
+	if s.lc != nil {
+		s.mu.Unlock()
+		return nil
+	}
+	s.mu.Unlock()
+
+	dctx, cancel := context.WithTimeout(ctx, 40*time.Second)
+	defer cancel()
+	lc, err := Dial(dctx, s.Target)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	if s.lc != nil { // outro pedido ligou entretanto
+		s.mu.Unlock()
+		lc.Close()
+		return nil
+	}
+	s.lc = lc
+	s.mu.Unlock()
+	s.Log.Printf("ligado ao hub: %s", s.Target.Describe())
+	s.broadcastStatus()
+
+	// Vigia a ligação: se cair, a interface fica a saber.
+	go func() {
+		for {
+			time.Sleep(20 * time.Second)
+			s.mu.Lock()
+			cur := s.lc
+			s.mu.Unlock()
+			if cur != lc {
+				return
+			}
+			pctx, c := context.WithTimeout(context.Background(), 20*time.Second)
+			_, err := lc.Call(pctx, "hub.ping", nil, nil)
+			c()
+			if err != nil {
+				s.Log.Printf("ligação ao hub caiu: %v", err)
+				s.drop(lc)
+				return
+			}
+		}
+	}()
+	return nil
+}
+
+func (s *Server) drop(lc *link.Conn) {
+	s.mu.Lock()
+	if s.lc != lc {
+		s.mu.Unlock()
+		return
+	}
+	s.lc = nil
+	s.mu.Unlock()
+	lc.Close()
+	s.broadcastStatus()
+}
+
+func (s *Server) disconnect() {
+	s.mu.Lock()
+	lc := s.lc
+	s.mu.Unlock()
+	if lc != nil {
+		s.drop(lc)
+		s.Log.Printf("desligado do hub")
+	}
+}
+
+func (s *Server) handle(u *uiConn, m uiMsg) {
+	fail := func(err error) { u.send(uiOut{ID: m.ID, Error: err.Error(), Done: true}) }
+	ok := func(v any) {
+		b, _ := json.Marshal(v)
+		u.send(uiOut{ID: m.ID, Result: b, Done: true})
+	}
+	switch m.Method {
+	case "link.status":
+		ok(s.status())
+		return
+	case "link.connect":
+		if err := s.connect(u.ctx); err != nil {
+			fail(err)
+			return
+		}
+		ok(s.status())
+		return
+	case "link.disconnect":
+		s.disconnect()
+		ok(s.status())
+		return
+	case "admin.status":
+		ok(s.adminStatus())
+		return
+	case "admin.start":
+		var p struct {
+			Minutes int `json:"minutes"`
+		}
+		json.Unmarshal(m.Params, &p)
+		if err := s.adminStart(p.Minutes); err != nil {
+			fail(err)
+			return
+		}
+		ok(s.adminStatus())
+		return
+	case "admin.stop":
+		s.adminStopIf(nil)
+		ok(s.adminStatus())
+		return
+	case "tool.roots":
+		ok(s.roots())
+		return
+	}
+	if orchestrator.Handles(m.Method) {
+		res, err := s.orch.Handle(u.ctx, m.Method, m.Params, func(v any) {
+			if b, err := json.Marshal(v); err == nil {
+				u.send(uiOut{ID: m.ID, Chunk: b})
+			}
+		})
+		if err != nil {
+			fail(err)
+			return
+		}
+		ok(res)
+		return
+	}
+	if m.Method == "chat.send" {
+		params, release, err := s.scopeChat(m.Params)
+		if err != nil {
+			fail(err)
+			return
+		}
+		defer release()
+		m.Params = params
+	}
+
+	// Tudo o resto é um método do hub, reencaminhado tal como está.
+	s.mu.Lock()
+	lc := s.lc
+	s.mu.Unlock()
+	if lc == nil {
+		fail(errors.New("sem ligação ao hub: ligue primeiro"))
+		return
+	}
+	out, err := lc.Call(u.ctx, m.Method, m.Params, func(chunk []byte) {
+		if json.Valid(chunk) {
+			u.send(uiOut{ID: m.ID, Chunk: chunk})
+		}
+	})
+	if err != nil {
+		fail(err)
+		return
+	}
+	if !json.Valid(out) {
+		out = []byte("null")
+	}
+	u.send(uiOut{ID: m.ID, Result: out, Done: true})
+}
+
+func (s *Server) roots() []string {
+	roots := []string{}
+	if s.Target.Tools != nil {
+		roots = append(roots, s.Target.Tools.Roots...)
+	}
+	return roots
+}
+
+// chat envia um pedido ao Claude pela ligação atual ao hub (para o orquestrador).
+func (s *Server) chat(ctx context.Context, req hub.ChatRequest, onEvent func([]byte)) (hub.TurnResult, error) {
+	s.mu.Lock()
+	lc := s.lc
+	s.mu.Unlock()
+	if lc == nil {
+		return hub.TurnResult{}, errors.New("sem ligação ao hub: liga-te ao relay e retoma o plano")
+	}
+	data, err := json.Marshal(req)
+	if err != nil {
+		return hub.TurnResult{}, err
+	}
+	// Se o pedido for cancelado, o turno em curso no hub também tem de parar.
+	session := req.Session
+	out, err := lc.Call(ctx, "chat.send", data, func(ev []byte) {
+		var first struct {
+			Type      string `json:"type"`
+			SessionID string `json:"session_id"`
+		}
+		if session == "" && json.Unmarshal(ev, &first) == nil && first.Type == "compilot_session" {
+			session = first.SessionID
+		}
+		if onEvent != nil {
+			onEvent(ev)
+		}
+	})
+	if err != nil {
+		if ctx.Err() != nil && session != "" {
+			stop, _ := json.Marshal(map[string]string{"session": session})
+			cctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			lc.Call(cctx, "chat.cancel", stop, nil)
+			cancel()
+		}
+		return hub.TurnResult{}, err
+	}
+	var res hub.TurnResult
+	if err := json.Unmarshal(out, &res); err != nil {
+		return hub.TurnResult{}, errors.New("resposta ilegível do hub")
+	}
+	return res, nil
+}
+
+// scopeChat trata as opções locais de um chat.send da interface: "write"
+// (o Claude pode alterar ficheiros e correr comandos) e "root" (limita o
+// pedido a uma das pastas autorizadas). Tira-as do pedido e, se for preciso,
+// junta-lhe um bilhete com as ferramentas certas.
+func (s *Server) scopeChat(params json.RawMessage) (json.RawMessage, func(), error) {
+	nop := func() {}
+	var req map[string]json.RawMessage
+	if err := json.Unmarshal(params, &req); err != nil {
+		return params, nop, nil // o hub dirá o que está mal
+	}
+	var write bool
+	var root string
+	json.Unmarshal(req["write"], &write)
+	json.Unmarshal(req["root"], &root)
+	delete(req, "write")
+	delete(req, "root")
+	delete(req, "scope") // os bilhetes são emitidos aqui, não pela interface
+
+	base := s.Target.Tools
+	if base == nil {
+		base = &tools.Set{}
+	}
+	if (len(base.Roots) > 0 || (s.Unrestricted && root != "")) && (write || root != "") {
+		set := &tools.Set{Roots: base.Roots, Checks: base.Checks, Write: write, Unrestricted: s.Unrestricted}
+		if root != "" {
+			found := false
+			for _, r := range base.Roots {
+				if strings.EqualFold(filepath.Clean(r), filepath.Clean(root)) {
+					set.Roots, found = []string{r}, true
+				}
+			}
+			if !found && s.Unrestricted {
+				picked, err := tools.New([]string{root}, nil)
+				if err != nil {
+					return nil, nop, err
+				}
+				set.Roots, found = picked.Roots, true
+			}
+			if !found {
+				return nil, nop, fmt.Errorf("%s não é uma das pastas autorizadas nas definições", root)
+			}
+		}
+		if cfg := orchestrator.LoadConfig(set.Roots[0]); len(cfg.Checks) > 0 {
+			set.Checks = cfg.Checks
+		}
+		scope, release := s.Target.Scopes.Grant(set)
+		req["scope"], _ = json.Marshal(scope)
+		out, _ := json.Marshal(req)
+		return out, release, nil
+	}
+	out, _ := json.Marshal(req)
+	return out, nop, nil
+}

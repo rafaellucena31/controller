@@ -26,7 +26,7 @@ $logDir  = 'C:\ProgramData\controller'
 $log     = Join-Path $logDir 'controller.log'
 $task    = 'controller-server'
 $upTask  = 'controller-update'
-$arg     = "--port 3000 --password-file `"$pwF`" --allow 192.168.68.0/24 --shell bash --no-tray --log `"$log`""
+$arg     = "--port 3000 --password-file `"$pwF`" --allow 127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16 --shell bash --no-tray --log `"$log`""
 
 # Fonte do executavel a instalar: o .new.exe ao lado deste script, senao o que ja estava.
 $srcExe = Join-Path $PSScriptRoot 'controller-server.new.exe'

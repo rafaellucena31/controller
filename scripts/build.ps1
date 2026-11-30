@@ -20,6 +20,14 @@ try {
     Build 'windows' 'bin/windows/controller-client.exe' './cmd/controller-client' '-s -w'
     Build 'linux'   'bin/linux/controller-server'       './cmd/controller-server' '-s -w'
     Build 'linux'   'bin/linux/controller-client'       './cmd/controller-client' '-s -w'
+    # O relay corre numa máquina Linux com endereço público; o .exe serve para testes locais.
+    Build 'linux'   'bin/linux/controller-relay'        './cmd/controller-relay'  '-s -w'
+    Build 'windows' 'bin/windows/controller-relay.exe'  './cmd/controller-relay'  '-s -w'
+    # COMPILOT: o hub corre na máquina onde está o Claude Code; o agent corre ao lado da interface.
+    Build 'windows' 'bin/windows/controller-hub.exe'    './cmd/controller-hub'    '-s -w'
+    Build 'windows' 'bin/windows/controller-agent.exe'  './cmd/controller-agent'  '-s -w'
+    Build 'linux'   'bin/linux/controller-hub'          './cmd/controller-hub'    '-s -w'
+    Build 'linux'   'bin/linux/controller-agent'        './cmd/controller-agent'  '-s -w'
 } finally {
     Remove-Item Env:GOOS, Env:GOARCH, Env:CGO_ENABLED -ErrorAction SilentlyContinue
 }

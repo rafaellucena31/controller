@@ -1,0 +1,165 @@
+// Cliente do WebSocket local do controller-agent.
+//
+// Pedido:   {id, method, params}
+// Resposta: {id, chunk}* seguido de {id, result | error, done: true}
+// Evento:   {event, data}
+
+interface Pending {
+  resolve: (v: unknown) => void;
+  reject: (e: Error) => void;
+  onChunk?: (chunk: any) => void;
+}
+
+export class AgentClient {
+  private nextId = 1;
+  private pending = new Map<number, Pending>();
+  private closed = false;
+  onEvent: (name: string, data: any) => void = () => {};
+  onClose: () => void = () => {};
+
+  private constructor(private ws: WebSocket) {
+    ws.onmessage = (ev) => this.receive(String(ev.data));
+    ws.onclose = () => this.shutdown();
+  }
+
+  static connect(url: string, token: string): Promise<AgentClient> {
+    return new Promise((resolve, reject) => {
+      const ws = new WebSocket(`${url}?token=${encodeURIComponent(token)}`);
+      ws.onopen = () => resolve(new AgentClient(ws));
+      ws.onerror = () => reject(new Error('Não consegui falar com o agent local.'));
+    });
+  }
+
+  private receive(raw: string): void {
+    let m: any;
+    try {
+      m = JSON.parse(raw);
+    } catch {
+      return;
+    }
+    if (m.event) {
+      this.onEvent(m.event, m.data);
+      return;
+    }
+    const p = this.pending.get(m.id);
+    if (!p) return;
+    if (!m.done) {
+      if (m.chunk !== undefined) p.onChunk?.(m.chunk);
+      return;
+    }
+    this.pending.delete(m.id);
+    if (m.error) p.reject(new Error(m.error));
+    else p.resolve(m.result);
+  }
+
+  private shutdown(): void {
+    if (this.closed) return;
+    this.closed = true;
+    for (const p of this.pending.values()) p.reject(new Error('A ligação ao agent local fechou.'));
+    this.pending.clear();
+    this.onClose();
+  }
+
+  call<T = unknown>(method: string, params?: unknown, onChunk?: (chunk: any) => void): Promise<T> {
+    if (this.closed) return Promise.reject(new Error('Sem ligação ao agent local.'));
+    const id = this.nextId++;
+    return new Promise<T>((resolve, reject) => {
+      this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject, onChunk });
+      this.ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+
+  close(): void {
+    this.onClose = () => {};
+    this.onEvent = () => {};
+    this.ws.close();
+    this.shutdown();
+  }
+}
+
+export interface LinkStatus {
+  connected: boolean;
+  target: string;
+}
+
+export interface AdminStatus {
+  available: boolean;
+  active: boolean;
+  until?: string;
+  room?: string;
+  target?: string;
+}
+
+export interface Project {
+  id: string;
+  name: string;
+  dir: string;
+  created: string;
+}
+
+export interface Session {
+  id: string;
+  project: string;
+  title: string;
+  created: string;
+  updated: string;
+}
+
+export interface HistoryMessage {
+  role: 'user' | 'assistant';
+  text: string;
+}
+
+export interface TurnResult {
+  session_id: string;
+  text: string;
+  is_error: boolean;
+}
+
+export interface PlanTask {
+  id: string;
+  descricao: string;
+  ficheiros?: string[];
+  criterios_de_aceitacao?: string[];
+  checks?: string[];
+  depende_de?: string[];
+  executor?: string;
+  estado?: string;
+  tentativas?: number;
+  branch?: string;
+  base?: string;
+  commit?: string;
+  resumo?: string;
+  nota?: string;
+}
+
+export interface Plan {
+  id: string;
+  titulo: string;
+  resumo?: string;
+  pedido?: string;
+  project: string;
+  root: string;
+  executor?: string;
+  sessao?: string;
+  estado: string;
+  erro?: string;
+  worktree?: string;
+  base_branch?: string;
+  base_commit?: string;
+  relatorio?: string;
+  criado: string;
+  atualizado: string;
+  tarefas: PlanTask[];
+}
+
+export interface ProjectConfig {
+  executor?: string;
+  checks: Record<string, string>;
+}
+
+export interface PlanDiff {
+  task: string;
+  branch: string;
+  text: string;
+}

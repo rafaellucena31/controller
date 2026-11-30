@@ -131,6 +131,130 @@ controller-client --push-update .\bin\windows\controller-server.exe
 
 A troca precisa da tarefa `controller-update`, criada pelo script de instalação em [deploy/relocate-and-harden.ps1](deploy/relocate-and-harden.ps1). Para desligar a atualização remota, arranque o servidor com `--allow-update=false`.
 
+## Ligar pelo relay (fora da rede local)
+
+Quando as duas máquinas não estão na mesma rede e nenhuma pode abrir portas, ambas ligam para fora a um `controller-relay` numa máquina com endereço público. O relay emparelha as duas ligações e copia bytes. O canal cifrado do controller vai por dentro, por isso o relay não tem a password nem vê os comandos.
+
+```
+controller-client ── wss:443 ──▶ controller-relay ◀── wss:443 ── controller-server
+```
+
+**No relay (Linux):** ver [deploy/controller-relay.service](deploy/controller-relay.service). A única porta de entrada necessária é TCP 443; [deploy/prompt-instalar-relay.md](deploy/prompt-instalar-relay.md) tem o pedido pronto, com a instalação do serviço e a abertura da porta, para quem administra essa máquina.
+
+```bash
+controller-relay --listen :443 --token-file /etc/controller-relay/token --tls selfsigned --names 203.0.113.10
+```
+
+| `--tls` | Quando usar | Nos clientes |
+|---|---|---|
+| `selfsigned` (padrão) | O relay só tem IP. Cria um certificado próprio e mostra o seu SHA-256 no log | `--relay-pin <sha256>` |
+| `acme --acme-host <nome>` | Há um nome DNS, por exemplo `203-0-113-10.sslip.io`. Let's Encrypt; exige a porta 443 | nada |
+| `files --tls-cert --tls-key` | Certificado obtido por outra ferramenta | nada |
+| `off` | Atrás de um proxy que termina o TLS | nada |
+
+**No servidor e no cliente:** o endereço, a sala e o token são sempre configuráveis, por opção ou por variável de ambiente.
+
+| Opção | Variável | Função |
+|---|---|---|
+| `--relay` | `CONTROLLER_RELAY` | Endereço do relay, ex.: `wss://203.0.113.10` |
+| `--relay-room` | `CONTROLLER_RELAY_ROOM` | Sala, igual nas duas pontas. Padrão `admin` |
+| `--relay-token-file` | `CONTROLLER_RELAY_TOKEN` | Token de acesso ao relay |
+| `--relay-pin` | `CONTROLLER_RELAY_PIN` | SHA-256 do certificado, com `--tls selfsigned` |
+
+```powershell
+# servidor: continua a escutar na porta local e passa também a aceitar pelo relay
+controller-server.exe --port 5599 --password-file pw.txt --relay wss://203.0.113.10 --relay-token-file relay-token.txt --relay-pin <sha256>
+
+# cliente: --relay substitui --host e --port; o resto é igual
+controller-client --relay wss://203.0.113.10 --relay-token-file relay-token.txt --relay-pin <sha256> --info
+```
+
+Notas:
+
+- O token do relay não substitui a password: quem tiver o token só consegue chegar ao handshake, onde a password continua a ser exigida. Use valores diferentes.
+- Pelo relay não há IP de origem, por isso `--allow` não se aplica e o bloqueio por password errada conta para o caminho do relay como um todo.
+- Com `--relay-pin`, uma rede com inspeção TLS (que troca o certificado) faz a ligação falhar com uma mensagem a dizê-lo. Nesse caso use `--tls acme` no relay.
+- `GET /healthz` no relay responde `ok` sem token, para testar se a porta está alcançável.
+
+## COMPILOT: conversar com o Claude a partir de outra máquina
+
+Dois binários permitem usar o Claude Code de uma máquina (onde ele está instalado e autenticado) a partir de outra, onde está o código:
+
+- **`controller-hub`** corre na máquina do Claude Code. Lança o Claude em modo headless a cada pedido e guarda o índice de projetos e conversas. As conversas ficam no armazenamento normal do Claude Code, por isso também aparecem em `claude --resume` na pasta do projeto.
+- **`controller-agent`** corre na máquina do código. Fala com o hub por um canal cifrado (o mesmo Noise do controller, com uma password própria), diretamente ou pelo relay.
+
+```powershell
+# máquina do Claude Code
+controller-hub --relay wss://relay.exemplo --relay-token-file relay-token.txt --password-file link-password.txt
+
+# máquina do código
+$a = '--relay','wss://relay.exemplo','--relay-token-file','relay-token.txt','--password-file','link-password.txt'
+controller-agent @a --info
+controller-agent @a --new-project "Reporting"
+controller-agent @a --root C:\Projects\Reporting --project Reporting --chat "Onde é configurado o Bootstrapper?"
+controller-agent @a --project Reporting --session <id> --chat "E os consumers?"   # continua a conversa
+controller-agent @a --sessions Reporting
+controller-agent @a --history <id>
+```
+
+Na rede local dispensa-se o relay: `controller-hub --listen 0.0.0.0:5600` e `controller-agent --hub <ip>:5600`.
+
+**Instâncias.** Os projetos e as conversas pertencem a um código de instância (`--instance`, ou `CONTROLLER_INSTANCE`): um agent só vê e só alcança os que foram criados com o mesmo código. Duas máquinas com o mesmo código partilham tudo; com códigos diferentes não veem nada uma da outra, e podem ter projetos com o mesmo nome. A aplicação gera um código (GUID) na primeira execução e mostra-o nas Definições, onde pode ser trocado pelo de outra máquina.
+
+- Sem `--instance`, o agent fica no grupo «sem instância», que é onde estão os projetos criados antes de haver instâncias.
+- `controller-hub --assign-legacy <código>` entrega esses projetos antigos a uma instância e sai. Corre-se com o hub parado.
+- `controller-hub --add-project nome=caminho --instance <código>` regista uma pasta existente para uma instância.
+- `controller-hub --import-session <id ou ficheiro .jsonl> --project <nome> --instance <código>` copia uma conversa local do Claude Code (de `~/.claude/projects`) para um projeto, onde aparece como mais uma conversa e pode ser continuada; a original não muda. Pode correr com o hub ligado. Para uma conversa da nuvem, traga-a primeiro com `claude --teleport <id>` num terminal (é interativo e exige o repositório dessa conversa) e importe depois a sessão local.
+- É separação, não é controlo de acesso: a password do link é a mesma para todos, por isso quem a tiver e souber o código de outra instância entra nela.
+
+**O que o Claude pode fazer.** Por omissão, nada além de conversar:
+
+- No hub, as ferramentas embutidas do Claude (Bash, Read, Write…) estão desligadas (`--claude-tools` vazio). O hub aborta o turno se o Claude arrancar com alguma. Quem tem a password do link não consegue, por isso, agir na máquina do hub.
+- No agent, o Claude só vê as pastas dadas em `--root` (repetível), através de ferramentas que, por omissão, são só de leitura: `list_dir`, `read_file`, `grep`, `find_files` e `git` (apenas `status`, `diff`, `log`, `show`, `blame` e semelhantes). Caminhos fora dessas pastas são recusados, incluindo através de ligações simbólicas. Sem `--root`, o Claude não vê ficheiros.
+- `--check nome=comando` (repetível) define comandos de build ou teste que o Claude pode correr pelo nome, com `run_check`. Não aceita comandos livres.
+- `--tool-log` mostra cada ferramenta usada.
+
+**Modo interface.** `controller-agent --serve` abre um WebSocket em `127.0.0.1` (porta livre) e escreve no stdout uma linha JSON com o URL e um token. Não se liga ao hub até a interface enviar `link.connect`, e desliga com `link.disconnect`. Os restantes métodos (`project.list`, `chat.send`, …) são reencaminhados para o hub.
+
+**Modo administração.** Com `--serve` e relay, a interface pode pedir `admin.start` (`{"minutes": 30}`): o agent passa a esperar na sala `--admin-room` (omissão `admin`) e copia cada ligação para o controller-server local (`--admin-target`, omissão `127.0.0.1:3000`). É o que permite usar `controller-client --relay` contra essa máquina sem o servidor ter `--relay`. Nunca liga sozinho e desliga ao fim do prazo ou com `admin.stop`. A ponte só copia bytes: o canal cifrado do controller continua ponta a ponta.
+
+**Opções de um pedido.** `chat.send` aceita `model`, `effort` (`low`…`max`), `mode` (`bypassPermissions`, a omissão, ou `plan`), `fork` (continua a conversa `session` numa cópia nova) e `attachments` (`{name, media_type, data}` em base64: imagens PNG/JPEG/GIF/WebP, PDF, ou texto até 400 KB; 10 anexos e 12 MB por pedido).
+
+**Escrita.** Com `--serve`, um `chat.send` da interface com `"write": true` dá ao Claude, só nesse pedido, `write_file`, `edit_file` e `run_command` dentro das pastas autorizadas (`"root"` limita o pedido a uma delas). O agent emite um bilhete (`scope`) que viaja com o pedido e volta em cada chamada de ferramenta; o que o bilhete permite fica decidido no agent, não no hub, e deixa de valer quando o pedido acaba. `.git` e `.controller` nunca são escritos por `write_file`/`edit_file`.
+
+**Planos (orquestrador).** O Claude planeia e audita; quem escreve o código é o executor: `claude` (o próprio, com as ferramentas de escrita) ou `copilot` (o GitHub Copilot CLI local, `--copilot-cmd`). Métodos `orch.*` do agent, por pasta autorizada (`root`):
+
+- `orch.plan.create` pede um plano ao Claude (`request`, e opcionalmente `session` para continuar uma conversa e `executor`). Fica em rascunho em `<pasta>/.controller/plans/<id>.json`; `.controller/` é acrescentado a `.git/info/exclude`.
+- `orch.plan.start` aprova (ou retoma). O plano corre numa worktree à parte (`%LOCALAPPDATA%\compilot\worktrees`), a partir do último commit; a pasta de trabalho do utilizador não é tocada. Por tarefa: ramo `ctl/<plano>/<tarefa>` (encadeados), implementação, verificações da tarefa, auditoria numa conversa nova só de leitura (`aprovado` ou `corrigir`), commit. Até 3 tentativas; depois o plano fica em pausa. No fim há um relatório; a fusão é sempre manual.
+- `orch.plan.stop`, `orch.plan.cancel`, `orch.plan.delete` (remove a worktree, mantém os ramos), `orch.plan.diff`, `orch.plan.log`, `orch.plan.save` (editar o rascunho, ou mudar executores).
+- `orch.config.get`/`set`: `<pasta>/.controller/project.json` com o executor do projeto e as verificações (`nome` → comando) que as tarefas podem referir.
+
+O executor é escolhido, do mais geral para o mais específico: `--executor` (definições), projeto, plano, tarefa. A pasta tem de ser um repositório git com pelo menos um commit.
+
+**Sem limite de pastas.** Com `--unrestricted`, as pastas de `--root` deixam de ser um limite: a pasta do pedido (`"root"` em `chat.send`, qualquer pasta existente) é só o ponto de partida dos caminhos relativos e dos comandos, e o Claude pode ler e, com escrita, alterar ficheiros noutras pastas (nunca dentro de `.git` ou `.controller`). Os planos aceitam qualquer pasta e podem ler fora da worktree, mas só escrevem dentro dela. A aplicação Electron usa sempre este modo e mostra a pasta do projeto no cabeçalho da conversa, onde pode ser trocada sem reiniciar o agent.
+
+A password do link deve ser diferente da do controller e do token do relay.
+
+### A aplicação (Electron)
+
+`app/` é a interface do COMPILOT. Lança o `controller-agent --serve` e fala com ele; o token do relay e a password do link ficam cifrados pelo Windows (DPAPI) nas definições do utilizador.
+
+```powershell
+scripts\build.ps1          # o agent tem de existir em bin\windows
+cd app
+npm install
+npm start                  # desenvolvimento
+npm run package            # app\dist\COMPILOT-win32-x64\COMPILOT.exe
+```
+
+- **Ligar ao relay** é sempre um clique: a aplicação nunca se liga sozinha, nem ao arrancar.
+- **Definições**: endereço, sala e token do relay, password do link, código da instância, pastas que o Claude pode usar, executor por omissão, modo administração. Guardar reinicia o agent.
+- **Compositor**: anexar ficheiros (botão `+`, arrastar, ou colar uma imagem), modo, modelo e esforço. Modos: «Bypass permissions» (omissão; pode alterar ficheiros e correr comandos nas pastas autorizadas), «Só leitura» e «Plan mode». Comandos: `/model`, `/effort`, `/plan`, `/bypass`, `/readonly`, `/copilot`, `/fork`, `/new`.
+- **Copilot executa** (caixa no compositor, por conversa, desligada nas conversas novas): com ela ligada, o pedido seguinte vira um plano com o Copilot como executor, a aprovar no ecrã de planos.
+- **Planos**: pedir um plano, rever ou editar, aprovar, acompanhar tarefas, registo e alterações, e escolher o executor por projeto, plano e tarefa. Na interface o Claude aparece como «COMPILOT».
+- **Atividade** mostra cada ferramenta que o Claude usou nesta máquina.
+- Num terminal lançado pelo VS Code, apague `ELECTRON_RUN_AS_NODE` antes de `npm start`.
+
 ## Instalar como serviço (SYSTEM) no Windows
 
 [deploy/relocate-and-harden.ps1](deploy/relocate-and-harden.ps1) instala o servidor em `C:\Program Files\controller`, a correr como SYSTEM no arranque (elevado, sem tray), move a password para uma pasta só de administradores e regista a tarefa de atualização. Corre-se uma vez, na máquina do servidor, com o `controller-server.new.exe` ao lado. Pede a elevação sozinho.

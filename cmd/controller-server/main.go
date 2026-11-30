@@ -15,6 +15,7 @@ import (
 
 	"github.com/rafaellucena31/controller/internal/config"
 	"github.com/rafaellucena31/controller/internal/protocol"
+	"github.com/rafaellucena31/controller/internal/relay"
 	"github.com/rafaellucena31/controller/internal/runner"
 	"github.com/rafaellucena31/controller/internal/secure"
 	"github.com/rafaellucena31/controller/internal/server"
@@ -42,6 +43,10 @@ func main() {
 	applyUpdate := flag.Bool("apply-update", false, "modo interno: aplica um executável novo já preparado e reinicia o serviço")
 	applyTarget := flag.String("apply-target", "", "apply-update: caminho do executável a substituir")
 	applyServerTask := flag.String("apply-server-task", "controller-server", "apply-update: nome da tarefa do servidor a reiniciar")
+	relayURL := flag.String("relay", os.Getenv(relay.EnvURL), "também aceita ligações por este relay, ex.: wss://203.0.113.10 (ou "+relay.EnvURL+")")
+	relayRoom := flag.String("relay-room", envOr(relay.EnvRoom, "admin"), "sala no relay (ou "+relay.EnvRoom+")")
+	relayTokenFile := flag.String("relay-token-file", "", "ficheiro com o token do relay (alternativa a "+relay.EnvToken+")")
+	relayPin := flag.String("relay-pin", os.Getenv(relay.EnvPin), "SHA-256 do certificado do relay, para certificados autoassinados (ou "+relay.EnvPin+")")
 	version := flag.Bool("version", false, "mostra a versão e sai")
 	flag.Parse()
 
@@ -77,6 +82,21 @@ func main() {
 			fatal(err.Error())
 		}
 		return
+	}
+
+	// Depois do --daemon: o processo filho ainda precisa de herdar o token do ambiente.
+	var relayOpts relay.Options
+	if *relayURL != "" {
+		token, err := relay.LoadToken(*relayTokenFile)
+		if err != nil {
+			fatal(err.Error())
+		}
+		relayOpts = relay.Options{URL: *relayURL, Room: *relayRoom, Token: token, Pin: *relayPin}
+		if err := relayOpts.Validate(); err != nil {
+			fatal(err.Error())
+		}
+	} else {
+		os.Unsetenv(relay.EnvToken)
 	}
 
 	logger, logFile, err := openLog(*logPath)
@@ -117,6 +137,14 @@ func main() {
 
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.Serve() }()
+	if relayOpts.Enabled() {
+		rl, err := relay.Listen(relayOpts, logger.Printf)
+		if err != nil {
+			fatal(err.Error())
+		}
+		logger.Printf("relay ativo: %s, sala %q (ligações de saída; a password continua a ser exigida)", relayOpts.URL, relayOpts.Room)
+		go srv.ServeRelay(rl)
+	}
 	if *noTray {
 		logger.Printf("modo sem tray: a correr até receber um sinal de paragem")
 		runHeadless(serveErr)
@@ -126,6 +154,13 @@ func main() {
 
 	logger.Printf("a encerrar")
 	srv.Close()
+}
+
+func envOr(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
 }
 
 // openLog abre o ficheiro de log, rodando-o quando passa de 10 MB.

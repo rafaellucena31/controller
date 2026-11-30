@@ -101,6 +101,7 @@ type Server struct {
 
 	mu    sync.Mutex
 	conns map[net.Conn]struct{}
+	extra []net.Listener // listeners de relay, fechados em Close
 	wg    sync.WaitGroup
 }
 
@@ -158,6 +159,9 @@ func (s *Server) Close() {
 		s.ln.Close()
 	}
 	s.mu.Lock()
+	for _, ln := range s.extra {
+		ln.Close()
+	}
 	for c := range s.conns {
 		c.Close()
 	}
@@ -214,6 +218,53 @@ func (s *Server) handle(c net.Conn) {
 		lg.Printf("recusado %s: limite de %d ligações atingido", host, s.cfg.MaxConns)
 		return
 	}
+	s.session(c, host)
+}
+
+// relayHost é a chave usada no log e no bloqueio por password errada para as
+// ligações que chegam pelo relay, onde não há IP de origem.
+const relayHost = "relay"
+
+// ServeRelay aceita ligações vindas de um relay (ver internal/relay) até Close
+// ser chamado. A lista --allow não se aplica: o acesso ao relay é controlado
+// pelo token, e a password continua a ser exigida no handshake.
+func (s *Server) ServeRelay(ln net.Listener) error {
+	s.mu.Lock()
+	s.extra = append(s.extra, ln)
+	s.mu.Unlock()
+	for {
+		c, err := ln.Accept()
+		if err != nil {
+			if s.ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+				return nil
+			}
+			s.cfg.Log.Printf("erro no accept do relay: %v", err)
+			time.Sleep(time.Second)
+			continue
+		}
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			defer c.Close()
+			if until, locked := s.guard.locked(relayHost); locked {
+				s.cfg.Log.Printf("recusado relay: bloqueado até %s", until.Format(time.TimeOnly))
+				return
+			}
+			select {
+			case s.sem <- struct{}{}:
+				defer func() { <-s.sem }()
+			default:
+				s.cfg.Log.Printf("recusado relay: limite de %d ligações atingido", s.cfg.MaxConns)
+				return
+			}
+			s.session(c, relayHost)
+		}()
+	}
+}
+
+// session autentica a ligação e serve os pedidos até ela fechar.
+func (s *Server) session(c net.Conn, host string) {
+	lg := s.cfg.Log
 	s.track(c, true)
 	defer s.track(c, false)
 

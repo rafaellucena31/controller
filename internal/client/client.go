@@ -25,6 +25,12 @@ func Dial(addr string, psk []byte, connectTimeout time.Duration) (*Session, erro
 	if err != nil {
 		return nil, err
 	}
+	return NewSession(c, psk, connectTimeout)
+}
+
+// NewSession autentica-se sobre uma ligação já aberta, por exemplo uma que
+// passa por um relay. Fecha c se o handshake falhar.
+func NewSession(c net.Conn, psk []byte, connectTimeout time.Duration) (*Session, error) {
 	c.SetDeadline(time.Now().Add(connectTimeout))
 	sc, err := secure.Client(c, psk)
 	if err != nil {

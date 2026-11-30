@@ -1,3 +1,10 @@
 bin/
 *.log
 controller.txt
+controller-*.txt
+relay-token
+relay-token.txt
+link-password.txt
+app/node_modules/
+app/build/
+app/dist/

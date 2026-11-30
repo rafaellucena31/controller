@@ -1,0 +1,279 @@
+// controller-agent é o lado local do COMPILOT. Tem dois modos:
+//
+//   - --serve: abre um WebSocket em 127.0.0.1 para a interface (Electron) e só
+//     se liga ao hub quando a interface o pedir;
+//   - linha de comandos: --info, --projects, --new-project, --sessions,
+//     --history e --chat, para usar e testar sem interface.
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"log"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/rafaellucena31/controller/internal/agent"
+	"github.com/rafaellucena31/controller/internal/config"
+	"github.com/rafaellucena31/controller/internal/hub"
+	"github.com/rafaellucena31/controller/internal/link"
+	"github.com/rafaellucena31/controller/internal/protocol"
+	"github.com/rafaellucena31/controller/internal/relay"
+	"github.com/rafaellucena31/controller/internal/secure"
+	"github.com/rafaellucena31/controller/internal/tools"
+)
+
+func main() {
+	pwFile := flag.String("password-file", "", "ficheiro com a password do link (alternativa a "+config.EnvPassword+")")
+	hubAddr := flag.String("hub", os.Getenv("CONTROLLER_HUB"), "liga diretamente ao hub em host:porta, sem relay (ou CONTROLLER_HUB)")
+	relayURL := flag.String("relay", os.Getenv(relay.EnvURL), "endereço do relay, ex.: wss://relay.exemplo (ou "+relay.EnvURL+")")
+	relayRoom := flag.String("relay-room", envOr(relay.EnvRoom, "compilot"), "sala no relay (ou "+relay.EnvRoom+")")
+	relayTokenFile := flag.String("relay-token-file", "", "ficheiro com o token do relay (alternativa a "+relay.EnvToken+")")
+	relayPin := flag.String("relay-pin", os.Getenv(relay.EnvPin), "SHA-256 do certificado do relay, só com certificado autoassinado")
+
+	instance := flag.String("instance", os.Getenv("CONTROLLER_INSTANCE"), "código da instância: só vê os projetos e conversas criados com o mesmo código (ou CONTROLLER_INSTANCE)")
+
+	var roots, checks multi
+	flag.Var(&roots, "root", "pasta que o Claude pode ler nesta máquina (repetível); sem nenhuma, o Claude não vê ficheiros")
+	flag.Var(&checks, "check", "comando de build/teste que o Claude pode correr, como nome=comando (repetível)")
+	unrestricted := flag.Bool("unrestricted", false, "as pastas de --root deixam de ser um limite: a primeira é só o ponto de partida, e com --serve a interface escolhe a pasta em cada pedido")
+	toolLog := flag.Bool("tool-log", false, "mostra no stderr cada ferramenta que o Claude usa")
+
+	adminRoom := flag.String("admin-room", "admin", "com --serve: sala do relay usada pelo modo administração")
+	adminTarget := flag.String("admin-target", "127.0.0.1:3000", "com --serve: controller-server local servido pelo modo administração")
+
+	executor := flag.String("executor", "claude", "com --serve: quem escreve o código nos planos, claude ou copilot (omissão dos projetos)")
+	copilotCmd := flag.String("copilot-cmd", "", "com --serve: comando do GitHub Copilot CLI com os argumentos fixos (omissão: \"copilot --allow-all-tools\")")
+
+	serve := flag.Bool("serve", false, "abre o WebSocket local para a interface e fica a correr")
+	info := flag.Bool("info", false, "mostra a versão do hub e do Claude")
+	projects := flag.Bool("projects", false, "lista os projetos")
+	newProject := flag.String("new-project", "", "cria um projeto com este nome")
+	sessions := flag.String("sessions", "", "lista as conversas do projeto (id ou nome)")
+	history := flag.String("history", "", "mostra as mensagens da conversa com este id")
+	chat := flag.String("chat", "", "envia este pedido ao Claude; \"-\" lê do stdin")
+	project := flag.String("project", "", "com --chat: projeto (id ou nome)")
+	session := flag.String("session", "", "com --chat: continua a conversa com este id")
+	raw := flag.Bool("raw", false, "com --chat: imprime os eventos tal como chegam (JSON por linha)")
+	version := flag.Bool("version", false, "mostra a versão e sai")
+	flag.Parse()
+
+	if *version {
+		fmt.Println("controller-agent", protocol.Version)
+		return
+	}
+	password, err := config.LoadPassword(*pwFile, nil)
+	if err != nil {
+		fail("%v", err)
+	}
+	if *instance != "" && !hub.ValidInstance(*instance) {
+		fail("--instance inválida: 8 a 64 letras, dígitos ou hífenes")
+	}
+	t := agent.Target{HubAddr: *hubAddr, PSK: secure.DeriveKey(password), Instance: *instance}
+	password = ""
+	if *relayURL != "" {
+		token, err := relay.LoadToken(*relayTokenFile)
+		if err != nil {
+			fail("%v", err)
+		}
+		t.Relay = relay.Options{URL: *relayURL, Room: *relayRoom, Token: token, Pin: *relayPin}
+	} else {
+		os.Unsetenv(relay.EnvToken)
+	}
+	if t.HubAddr == "" && !t.Relay.Enabled() {
+		fail("indique --hub ou --relay")
+	}
+	checkMap := map[string]string{}
+	for _, c := range checks {
+		name, command, ok := strings.Cut(c, "=")
+		if !ok || strings.TrimSpace(name) == "" || strings.TrimSpace(command) == "" {
+			fail("--check espera nome=comando, recebeu %q", c)
+		}
+		checkMap[strings.TrimSpace(name)] = command
+	}
+	if t.Tools, err = tools.New(roots, checkMap); err != nil {
+		fail("%v", err)
+	}
+	t.Tools.Unrestricted = *unrestricted
+	if *toolLog || *serve {
+		tl := log.New(os.Stderr, "", log.LstdFlags)
+		t.Logf = tl.Printf
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if *serve {
+		if *executor != "claude" && *executor != "copilot" {
+			fail("--executor tem de ser claude ou copilot")
+		}
+		s := &agent.Server{Target: t, Log: log.New(os.Stderr, "", log.LstdFlags), DefaultExecutor: *executor, CopilotCmd: strings.Fields(*copilotCmd), Unrestricted: *unrestricted}
+		if t.Relay.Enabled() {
+			s.AdminRelay = t.Relay
+			s.AdminRelay.Room = *adminRoom
+			s.AdminTarget = *adminTarget
+		}
+		addr, token, err := s.Listen(ctx)
+		if err != nil {
+			fail("%v", err)
+		}
+		// Uma linha de JSON no stdout: é assim que a interface descobre a porta e o token.
+		out, _ := json.Marshal(map[string]string{"url": "ws://" + addr + "/ui", "token": token, "version": protocol.Version})
+		fmt.Println(string(out))
+		<-ctx.Done()
+		return
+	}
+
+	dctx, cancel := context.WithTimeout(ctx, 40*time.Second)
+	lc, err := agent.Dial(dctx, t)
+	cancel()
+	if err != nil {
+		fail("%v", err)
+	}
+	defer lc.Close()
+
+	switch {
+	case *info:
+		var inf hub.Info
+		call(ctx, lc, "hub.info", nil, &inf, nil)
+		fmt.Printf("hub %s em %s\nClaude Code: %s\n", inf.Version, inf.Hostname, inf.Claude)
+	case *projects:
+		var ps []hub.Project
+		call(ctx, lc, "project.list", nil, &ps, nil)
+		for _, p := range ps {
+			fmt.Printf("%s  %s\n", p.ID, p.Name)
+		}
+	case *newProject != "":
+		var p hub.Project
+		call(ctx, lc, "project.create", map[string]string{"name": *newProject}, &p, nil)
+		fmt.Printf("%s  %s\n", p.ID, p.Name)
+	case *sessions != "":
+		var ss []hub.Session
+		call(ctx, lc, "session.list", map[string]string{"project": resolveProject(ctx, lc, *sessions)}, &ss, nil)
+		for _, s := range ss {
+			fmt.Printf("%s  %s  %s\n", s.ID, s.Updated.Local().Format("2006-01-02 15:04"), s.Title)
+		}
+	case *history != "":
+		var ms []hub.Message
+		call(ctx, lc, "session.history", map[string]string{"session": *history}, &ms, nil)
+		for _, m := range ms {
+			fmt.Printf("[%s]\n%s\n\n", m.Role, m.Text)
+		}
+	case *chat != "":
+		prompt := *chat
+		if prompt == "-" {
+			b, err := readAll(os.Stdin)
+			if err != nil {
+				fail("ler stdin: %v", err)
+			}
+			prompt = b
+		}
+		if *project == "" {
+			fail("--chat precisa de --project")
+		}
+		req := hub.ChatRequest{Project: resolveProject(ctx, lc, *project), Session: *session, Prompt: prompt}
+		var res hub.TurnResult
+		printed := false
+		call(ctx, lc, "chat.send", req, &res, func(ev []byte) {
+			if *raw {
+				fmt.Println(string(ev))
+				return
+			}
+			if txt := textDelta(ev); txt != "" {
+				fmt.Print(txt)
+				printed = true
+			}
+		})
+		if !*raw {
+			if !printed {
+				fmt.Print(res.Text) // sem eventos parciais: mostra o resultado final
+			}
+			fmt.Println()
+		}
+		fmt.Fprintf(os.Stderr, "[sessão %s]\n", res.SessionID)
+		if res.IsError {
+			os.Exit(1)
+		}
+	default:
+		fail("nada a fazer: use --serve, --info, --projects, --new-project, --sessions, --history ou --chat")
+	}
+}
+
+// call faz um pedido ao hub e termina o programa se falhar.
+func call(ctx context.Context, lc *link.Conn, method string, req, resp any, onChunk func([]byte)) {
+	var data []byte
+	if req != nil {
+		data, _ = json.Marshal(req)
+	}
+	out, err := lc.Call(ctx, method, data, onChunk)
+	if err != nil {
+		fail("%v", err)
+	}
+	if resp != nil {
+		if err := json.Unmarshal(out, resp); err != nil {
+			fail("resposta ilegível do hub: %v", err)
+		}
+	}
+}
+
+// resolveProject aceita o id ou o nome de um projeto e devolve o id.
+func resolveProject(ctx context.Context, lc *link.Conn, ref string) string {
+	var ps []hub.Project
+	call(ctx, lc, "project.list", nil, &ps, nil)
+	for _, p := range ps {
+		if p.ID == ref || strings.EqualFold(p.Name, ref) {
+			return p.ID
+		}
+	}
+	fail("projeto %q não existe (use --projects para ver a lista)", ref)
+	return ""
+}
+
+// textDelta extrai o texto de um evento parcial do Claude Code (stream-json).
+func textDelta(ev []byte) string {
+	var e struct {
+		Type  string `json:"type"`
+		Event struct {
+			Type  string `json:"type"`
+			Delta struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"delta"`
+		} `json:"event"`
+	}
+	if json.Unmarshal(ev, &e) != nil || e.Type != "stream_event" || e.Event.Delta.Type != "text_delta" {
+		return ""
+	}
+	return e.Event.Delta.Text
+}
+
+func readAll(f *os.File) (string, error) {
+	var sb strings.Builder
+	r := bufio.NewReader(f)
+	_, err := r.WriteTo(&sb)
+	return sb.String(), err
+}
+
+// multi é uma opção que pode ser repetida.
+type multi []string
+
+func (m *multi) String() string     { return strings.Join(*m, ", ") }
+func (m *multi) Set(v string) error { *m = append(*m, v); return nil }
+
+func envOr(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
+}
+
+func fail(format string, a ...any) {
+	fmt.Fprintf(os.Stderr, "erro: "+format+"\n", a...)
+	os.Exit(1)
+}

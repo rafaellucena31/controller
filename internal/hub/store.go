@@ -298,6 +298,52 @@ func (s *Store) FindProject(ref, instance string) (Project, bool) {
 	return Project{}, false
 }
 
+// DeleteSession tira uma sessão do índice.
+func (s *Store) DeleteSession(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.refresh()
+	for i, x := range s.data.Sessions {
+		if x.ID == id {
+			s.data.Sessions = append(s.data.Sessions[:i], s.data.Sessions[i+1:]...)
+			return s.save()
+		}
+	}
+	return errors.New("sessão desconhecida")
+}
+
+// DeleteProject tira do índice um projeto da instância e as suas sessões, e
+// devolve-os. Managed diz se a pasta do projeto foi criada pelo hub (dentro
+// do seu estado) e pode, por isso, ser apagada por quem chama.
+func (s *Store) DeleteProject(id, instance string) (p Project, sessions []Session, managed bool, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.refresh()
+	at := -1
+	for i, x := range s.data.Projects {
+		if x.ID == id && x.Instance == instance {
+			at = i
+			break
+		}
+	}
+	if at < 0 {
+		return Project{}, nil, false, errors.New("projeto desconhecido")
+	}
+	p = s.data.Projects[at]
+	s.data.Projects = append(s.data.Projects[:at], s.data.Projects[at+1:]...)
+	keep := s.data.Sessions[:0:0]
+	for _, x := range s.data.Sessions {
+		if x.Project == id {
+			sessions = append(sessions, x)
+		} else {
+			keep = append(keep, x)
+		}
+	}
+	s.data.Sessions = keep
+	managed = filepath.Clean(p.Dir) == filepath.Join(s.dir, "projects", p.ID)
+	return p, sessions, managed, s.save()
+}
+
 // TouchSession cria a sessão no índice, ou atualiza a data se já existir.
 func (s *Store) TouchSession(id, project, firstPrompt string) error {
 	s.mu.Lock()

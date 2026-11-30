@@ -195,6 +195,8 @@ controller-agent @a --root C:\Projects\Reporting --project Reporting --chat "Ond
 controller-agent @a --project Reporting --session <id> --chat "E os consumers?"   # continua a conversa
 controller-agent @a --sessions Reporting
 controller-agent @a --history <id>
+controller-agent @a --delete-session <id>          # remove a conversa (não tem volta)
+controller-agent @a --delete-project "Reporting"   # remove o projeto e as suas conversas
 ```
 
 Na rede local dispensa-se o relay: `controller-hub --listen 0.0.0.0:5600` e `controller-agent --hub <ip>:5600`.
@@ -252,6 +254,7 @@ npm run package            # app\dist\COMPILOT-win32-x64\COMPILOT.exe
 - **Compositor**: anexar ficheiros (botão `+`, arrastar, ou colar uma imagem), modo, modelo e esforço. Modos: «Bypass permissions» (omissão; pode alterar ficheiros e correr comandos nas pastas autorizadas), «Só leitura» e «Plan mode». Comandos: `/model`, `/effort`, `/plan`, `/bypass`, `/readonly`, `/copilot`, `/fork`, `/new`.
 - **Copilot executa** (caixa no compositor, por conversa, desligada nas conversas novas): com ela ligada, o pedido seguinte vira um plano com o Copilot como executor, a aprovar no ecrã de planos.
 - **Planos**: pedir um plano, rever ou editar, aprovar, acompanhar tarefas, registo e alterações, e escolher o executor por projeto, plano e tarefa. Na interface o Claude aparece como «COMPILOT».
+- **Remover**: o «×» ao lado de uma conversa ou de um projeto, na lista da esquerda, remove-o do hub depois de confirmar. Remover um projeto apaga todas as suas conversas; as pastas desta máquina não são tocadas.
 - **Atividade** mostra cada ferramenta que o Claude usou nesta máquina.
 - Num terminal lançado pelo VS Code, apague `ELECTRON_RUN_AS_NODE` antes de `npm start`.
 

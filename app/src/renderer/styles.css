@@ -237,6 +237,38 @@ textarea:focus {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* Linha da lista com o botão de remover, que só aparece ao passar o rato ou com o foco. */
+.row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.row .item {
+  flex: 1;
+  min-width: 0;
+}
+.row .del {
+  flex-shrink: 0;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: 5px;
+  background: none;
+  color: var(--muted);
+  font-size: 15px;
+  line-height: 1;
+  opacity: 0;
+}
+.row:hover .del,
+.row .del:focus-visible {
+  opacity: 1;
+}
+.row .del:hover:not(:disabled) {
+  background: var(--panel-2);
+  color: var(--bad, #d9534f);
+  filter: none;
+}
 .item.session .when {
   color: var(--muted);
   font-size: 12px;

@@ -354,6 +354,103 @@ func TestImportSession(t *testing.T) {
 	}
 }
 
+func TestDeleteSessionAndProject(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HOME", home)
+	st, _ := OpenStore(t.TempDir())
+	h := New(Config{PSK: testPSK, Store: st, Backend: &fakeBackend{}})
+	a, b := dialHub(t, h, "instancia-a-0001"), dialHub(t, h, "instancia-b-0002")
+
+	var p Project
+	if err := call(t, a, "project.create", map[string]string{"name": "P"}, &p, nil); err != nil {
+		t.Fatal(err)
+	}
+	var r1, r2 TurnResult
+	call(t, a, "chat.send", ChatRequest{Project: p.ID, Prompt: "um"}, &r1, nil)
+	call(t, a, "chat.send", ChatRequest{Project: p.ID, Prompt: "dois"}, &r2, nil)
+	tdir := filepath.Join(home, ".claude", "projects", encodeDir(p.Dir))
+	os.MkdirAll(tdir, 0o700)
+	f1, f2 := filepath.Join(tdir, r1.SessionID+".jsonl"), filepath.Join(tdir, r2.SessionID+".jsonl")
+	os.WriteFile(f1, []byte("{}\n"), 0o600)
+	os.WriteFile(f2, []byte("{}\n"), 0o600)
+
+	// Outra instância não remove nada.
+	if err := call(t, b, "session.delete", map[string]string{"session": r1.SessionID}, nil, nil); err == nil {
+		t.Fatal("remover conversa alheia devia falhar")
+	}
+	if err := call(t, b, "project.delete", map[string]string{"project": p.ID}, nil, nil); err == nil {
+		t.Fatal("remover projeto alheio devia falhar")
+	}
+
+	if err := call(t, a, "session.delete", map[string]string{"session": r1.SessionID}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	var ss []Session
+	if err := call(t, a, "session.list", map[string]string{"project": p.ID}, &ss, nil); err != nil || len(ss) != 1 || ss[0].ID != r2.SessionID {
+		t.Fatalf("depois de remover uma conversa: %+v %v", ss, err)
+	}
+	if _, err := os.Stat(f1); err == nil {
+		t.Fatal("o registo da conversa removida devia ter sido apagado")
+	}
+	if _, err := os.Stat(f2); err != nil {
+		t.Fatal("a outra conversa não devia ser tocada")
+	}
+
+	if err := call(t, a, "project.delete", map[string]string{"project": p.ID}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	var ps []Project
+	if err := call(t, a, "project.list", nil, &ps, nil); err != nil || len(ps) != 0 {
+		t.Fatalf("depois de remover o projeto: %+v %v", ps, err)
+	}
+	for _, gone := range []string{f2, p.Dir, tdir} {
+		if _, err := os.Stat(gone); err == nil {
+			t.Fatalf("%s devia ter sido apagado", gone)
+		}
+	}
+	if _, ok := st.Session(r2.SessionID); ok {
+		t.Fatal("as conversas do projeto removido deviam sair do índice")
+	}
+
+	// Uma pasta registada de fora (--add-project) nunca é apagada.
+	ext := t.TempDir()
+	os.WriteFile(filepath.Join(ext, "codigo.txt"), []byte("x"), 0o600)
+	pe, _ := st.CreateProject("Externo", ext, "instancia-a-0001")
+	if err := call(t, a, "project.delete", map[string]string{"project": pe.ID}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(ext, "codigo.txt")); err != nil {
+		t.Fatal("a pasta externa não devia ser apagada")
+	}
+}
+
+func TestDeleteRefusedWhileRunning(t *testing.T) {
+	st, _ := OpenStore(t.TempDir())
+	h := New(Config{PSK: testPSK, Store: st, Backend: &fakeBackend{block: true}})
+	a := dialHub(t, h, "instancia-a-0001")
+	var p Project
+	call(t, a, "project.create", map[string]string{"name": "P"}, &p, nil)
+	sid := make(chan string, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- call(t, a, "chat.send", ChatRequest{Project: p.ID, Prompt: "demora"}, nil, func(c []byte) {
+			var ev struct {
+				SessionID string `json:"session_id"`
+			}
+			if json.Unmarshal(c, &ev) == nil && ev.SessionID != "" {
+				sid <- ev.SessionID
+			}
+		})
+	}()
+	id := <-sid
+	if err := call(t, a, "project.delete", map[string]string{"project": p.ID}, nil, nil); err == nil {
+		t.Fatal("remover um projeto com um pedido em curso devia falhar")
+	}
+	call(t, a, "chat.cancel", map[string]string{"session": id}, nil, nil)
+	<-done
+}
+
 func TestCancel(t *testing.T) {
 	lc, _ := startHub(t, &fakeBackend{block: true})
 	var p Project

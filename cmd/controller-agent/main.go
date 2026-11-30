@@ -57,6 +57,8 @@ func main() {
 	newProject := flag.String("new-project", "", "cria um projeto com este nome")
 	sessions := flag.String("sessions", "", "lista as conversas do projeto (id ou nome)")
 	history := flag.String("history", "", "mostra as mensagens da conversa com este id")
+	deleteSession := flag.String("delete-session", "", "remove a conversa com este id (não tem volta)")
+	deleteProject := flag.String("delete-project", "", "remove o projeto (id ou nome) e todas as suas conversas (não tem volta)")
 	chat := flag.String("chat", "", "envia este pedido ao Claude; \"-\" lê do stdin")
 	project := flag.String("project", "", "com --chat: projeto (id ou nome)")
 	session := flag.String("session", "", "com --chat: continua a conversa com este id")
@@ -165,6 +167,15 @@ func main() {
 		for _, m := range ms {
 			fmt.Printf("[%s]\n%s\n\n", m.Role, m.Text)
 		}
+	case *deleteSession != "":
+		call(ctx, lc, "session.delete", map[string]string{"session": *deleteSession}, nil, nil)
+		fmt.Println("conversa removida")
+	case *deleteProject != "":
+		var res struct {
+			Sessions int `json:"sessions"`
+		}
+		call(ctx, lc, "project.delete", map[string]string{"project": resolveProject(ctx, lc, *deleteProject)}, &res, nil)
+		fmt.Printf("projeto removido, com %d conversa(s)\n", res.Sessions)
 	case *chat != "":
 		prompt := *chat
 		if prompt == "-" {
@@ -201,7 +212,7 @@ func main() {
 			os.Exit(1)
 		}
 	default:
-		fail("nada a fazer: use --serve, --info, --projects, --new-project, --sessions, --history ou --chat")
+		fail("nada a fazer: use --serve, --info, --projects, --new-project, --sessions, --history, --delete-session, --delete-project ou --chat")
 	}
 }
 

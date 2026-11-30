@@ -850,6 +850,40 @@ function App() {
     }
   }
 
+  async function deleteSession(s: Session) {
+    if (!client || !projectId) return;
+    if (!window.confirm(`Remover a conversa «${s.title || 'Conversa'}»?\n\nÉ apagada do hub e não pode ser recuperada.`)) return;
+    try {
+      await client.call('session.delete', { session: s.id });
+      setSessions((ss) => ss.filter((x) => x.id !== s.id));
+      if (s.id === sessionId) openChat(projectId, null);
+    } catch (err) {
+      fail(err);
+    }
+  }
+
+  async function deleteProject(p: Project) {
+    if (!client) return;
+    if (!window.confirm(`Remover o projeto «${p.name}» e todas as suas conversas?\n\nSão apagados do hub e não podem ser recuperados. As pastas e os ficheiros desta máquina não são tocados.`)) return;
+    try {
+      await client.call('project.delete', { project: p.id });
+      const rest = projects.filter((x) => x.id !== p.id);
+      setProjects(rest);
+      if (p.id === projectId) {
+        if (rest[0]) openChat(rest[0].id, null);
+        else {
+          view.current++;
+          setProjectId(null);
+          setSessions([]);
+          setSessionId(null);
+          setMessages([]);
+        }
+      }
+    } catch (err) {
+      fail(err);
+    }
+  }
+
   // Pasta principal de cada projeto nesta máquina: o ponto de partida do
   // COMPILOT. Por omissão é a primeira das definições; muda-se no cabeçalho.
   const folder = (projectId && folders[projectId]) || settings?.roots[0] || '';
@@ -1102,19 +1136,29 @@ function App() {
           <div className="side-list">
             {projects.map((p) => (
               <div key={p.id} className="project">
-                <button className={'item project-name' + (p.id === projectId ? ' sel' : '')} onClick={() => openChat(p.id, null)}>
-                  {p.name}
-                </button>
+                <div className="row">
+                  <button className={'item project-name' + (p.id === projectId ? ' sel' : '')} onClick={() => openChat(p.id, null)}>
+                    {p.name}
+                  </button>
+                  <button className="del" disabled={!connected || (busy && p.id === projectId)} onClick={() => deleteProject(p)} title="Remover o projeto e as suas conversas" aria-label={`Remover o projeto ${p.name}`}>
+                    ×
+                  </button>
+                </div>
                 {p.id === projectId && (
                   <div className="sessions">
                     <button className={'item new' + (sessionId === null ? ' sel' : '')} onClick={() => openChat(p.id, null)}>
                       + Nova conversa
                     </button>
                     {sessions.map((s) => (
-                      <button key={s.id} className={'item session' + (s.id === sessionId ? ' sel' : '')} onClick={() => openChat(p.id, s.id)} title={s.title}>
-                        <span className="title">{s.title || 'Conversa'}</span>
-                        <span className="when">{fmtWhen(s.updated)}</span>
-                      </button>
+                      <div key={s.id} className="row">
+                        <button className={'item session' + (s.id === sessionId ? ' sel' : '')} onClick={() => openChat(p.id, s.id)} title={s.title}>
+                          <span className="title">{s.title || 'Conversa'}</span>
+                          <span className="when">{fmtWhen(s.updated)}</span>
+                        </button>
+                        <button className="del" disabled={!connected || (busy && s.id === sessionId)} onClick={() => deleteSession(s)} title="Remover a conversa" aria-label={`Remover a conversa ${s.title || ''}`}>
+                          ×
+                        </button>
+                      </div>
                     ))}
                   </div>
                 )}

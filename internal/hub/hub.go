@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -53,6 +54,7 @@ type Hub struct {
 type runningTurn struct {
 	cancel   context.CancelFunc
 	instance string
+	project  string
 }
 
 // peer é o que o hub sabe de uma ligação. A instância é dita uma vez, em
@@ -171,6 +173,8 @@ func (h *Hub) ServeConn(c net.Conn) {
 	lc.Handle("project.create", with(h.projectCreate))
 	lc.Handle("session.list", with(h.sessionList))
 	lc.Handle("session.history", with(h.sessionHistory))
+	lc.Handle("session.delete", with(h.sessionDelete))
+	lc.Handle("project.delete", with(h.projectDelete))
 	lc.Handle("chat.send", func(ctx context.Context, data []byte, stream func([]byte) error) ([]byte, error) {
 		return h.chatSend(ctx, lc, pr.Instance(), data, stream)
 	})
@@ -283,6 +287,85 @@ func (h *Hub) sessionHistory(inst string, data []byte) ([]byte, error) {
 		return nil, err
 	}
 	return reply(msgs)
+}
+
+// sessionDelete remove uma conversa: sai do índice e o registo no armazenamento
+// do Claude Code é apagado. Não tem volta.
+func (h *Hub) sessionDelete(inst string, data []byte) ([]byte, error) {
+	var req struct {
+		Session string `json:"session"`
+	}
+	if err := decode(data, &req); err != nil {
+		return nil, err
+	}
+	s, ok := h.cfg.Store.Session(req.Session)
+	if !ok {
+		return nil, errors.New("sessão desconhecida")
+	}
+	p, ok := h.cfg.Store.Project(s.Project, inst)
+	if !ok {
+		return nil, errors.New("sessão desconhecida")
+	}
+	h.mu.Lock()
+	_, busy := h.running[s.ID]
+	h.mu.Unlock()
+	if busy {
+		return nil, errors.New("esta conversa tem um pedido em curso: cancela-o primeiro")
+	}
+	if err := h.cfg.Store.DeleteSession(s.ID); err != nil {
+		return nil, err
+	}
+	removeTranscript(p.Dir, s.ID)
+	h.cfg.Log.Printf("conversa removida: projeto=%s sessão=%s", p.Name, s.ID)
+	return reply(map[string]bool{"deleted": true})
+}
+
+// projectDelete remove um projeto com todas as suas conversas. A pasta do
+// projeto só é apagada se tiver sido criada pelo hub; uma pasta registada com
+// --add-project fica como está, e só as conversas do índice são apagadas.
+func (h *Hub) projectDelete(inst string, data []byte) ([]byte, error) {
+	var req struct {
+		Project string `json:"project"`
+	}
+	if err := decode(data, &req); err != nil {
+		return nil, err
+	}
+	if _, ok := h.cfg.Store.Project(req.Project, inst); !ok {
+		return nil, errors.New("projeto desconhecido")
+	}
+	h.mu.Lock()
+	busy := false
+	for _, rt := range h.running {
+		if rt.project == req.Project {
+			busy = true
+		}
+	}
+	h.mu.Unlock()
+	if busy {
+		return nil, errors.New("este projeto tem um pedido em curso: cancela-o primeiro")
+	}
+	p, sessions, managed, err := h.cfg.Store.DeleteProject(req.Project, inst)
+	if err != nil {
+		return nil, err
+	}
+	for _, s := range sessions {
+		removeTranscript(p.Dir, s.ID)
+	}
+	if managed {
+		os.RemoveAll(p.Dir)
+		if home, err := os.UserHomeDir(); err == nil {
+			os.Remove(filepath.Join(home, ".claude", "projects", encodeDir(p.Dir))) // só sai se ficou vazia
+		}
+	}
+	h.cfg.Log.Printf("projeto removido: %s (%s), %d conversa(s)", p.Name, p.ID, len(sessions))
+	return reply(map[string]any{"deleted": true, "sessions": len(sessions)})
+}
+
+// removeTranscript apaga o registo de uma conversa no armazenamento do Claude Code.
+func removeTranscript(projectDir, sessionID string) {
+	if home, err := os.UserHomeDir(); err == nil {
+		os.Remove(filepath.Join(home, ".claude", "projects", encodeDir(projectDir), sessionID+".jsonl"))
+	}
 }
 
 // ChatRequest é o pedido de chat.send. Session vazio começa uma conversa nova.
@@ -399,7 +482,7 @@ func (h *Hub) chatSend(ctx context.Context, lc *link.Conn, inst string, data []b
 		h.mu.Unlock()
 		return nil, errors.New("esta sessão já tem um pedido em curso")
 	}
-	h.running[t.SessionID] = runningTurn{cancel: cancel, instance: inst}
+	h.running[t.SessionID] = runningTurn{cancel: cancel, instance: inst, project: p.ID}
 	h.mu.Unlock()
 	defer func() {
 		h.mu.Lock()

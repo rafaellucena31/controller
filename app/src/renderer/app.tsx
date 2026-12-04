@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
-import type { AgentState, ArtifactNotes, CompilotApi, CopilotInfo, Executor, PublicSettings, SettingsPatch } from '../shared';
+import type { AgentState, CompilotApi, CopilotInfo, Executor, PublicSettings, SettingsPatch } from '../shared';
 import { AgentClient, type AdminStatus, type HistoryMessage, type LinkStatus, type Plan, type Project, type Session, type TurnResult } from './agent';
 import { Markdown } from './md';
 import { PlansView } from './plans';
@@ -202,8 +202,6 @@ function Composer(p: {
   onSend: (prompt: string, atts: Att[]) => void;
   onCancel: () => void;
   onArtifact: (url: string) => void;
-  /** Texto posto na caixa de fora (ex.: anotações de um artefacto); seq muda a cada vez. */
-  inject: { text: string; seq: number } | null;
   /** Pedidos desta conversa à espera da resposta atual. */
   queue: { id: number; prompt: string; files: number }[];
   onUnqueue: (id: number) => void;
@@ -221,12 +219,6 @@ function Composer(p: {
     el.style.height = 'auto';
     el.style.height = Math.min(el.scrollHeight, 280) + 'px';
   }, [draft]);
-
-  useEffect(() => {
-    if (!p.inject) return;
-    setDraft((d) => (d.trim() ? d.trimEnd() + '\n\n' : '') + p.inject!.text);
-    setTimeout(() => ta.current?.focus(), 0);
-  }, [p.inject?.seq]);
 
   useEffect(() => {
     if (!note) return;
@@ -505,6 +497,7 @@ function SettingsModal(props: {
   const [adminTarget, setAdminTarget] = useState(s.adminTarget);
   const [adminMinutes, setAdminMinutes] = useState(String(s.adminMinutes));
   const [instanceId, setInstanceId] = useState(s.instanceId);
+  const [sessionPrefix, setSessionPrefix] = useState(s.sessionPrefix ?? '');
   const [executor, setExecutor] = useState<Executor>(s.executor === 'copilot' && !props.copilot.installed ? 'claude' : s.executor);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -541,6 +534,7 @@ function SettingsModal(props: {
     try {
       await props.onSave({
         instanceId: instanceId.trim(),
+        sessionPrefix,
         relayUrl,
         relayRoom,
         adminRoom,
@@ -601,6 +595,13 @@ function SettingsModal(props: {
           <input value={instanceId} onChange={(e) => setInstanceId(e.target.value)} spellCheck={false} />
         </label>
 
+        <h3>Conversas</h3>
+        <p className="hint">O prefixo vai à frente do título de cada conversa nova criada nesta máquina, para as distinguires na lista e, com o controlo remoto, na app do Claude e no claude.ai. As conversas que já existem não mudam; renomeia-as no cabeçalho.</p>
+        <label>
+          Prefixo do título
+          <input value={sessionPrefix} onChange={(e) => setSessionPrefix(e.target.value)} placeholder="ex.: [WS] ou ALS ·" maxLength={40} spellCheck={false} />
+        </label>
+
         <h3>Pastas de projeto nesta máquina</h3>
         <p className="hint">São pontos de partida, não limites: a primeira é a pasta por omissão de um projeto, e escolhes a de cada projeto no cabeçalho da conversa. A partir dela o COMPILOT pode ir a qualquer pasta desta máquina. Em «Bypass permissions» pode alterar ficheiros e correr comandos; em «Só leitura» e «Plan mode» só lê.</p>
         <ul className="roots">
@@ -648,7 +649,7 @@ function SettingsModal(props: {
 
         {error && <p className="warn">{error}</p>}
         <div className="actions">
-          <span className="hint">Guardar reinicia o agent e desliga do relay.</span>
+          <span className="hint">Mudar o relay, a instância, os segredos ou o modo administração reinicia o agent e desliga do relay.</span>
           <button type="button" className="secondary" onClick={props.onClose}>
             Cancelar
           </button>
@@ -694,6 +695,56 @@ interface Chat {
   canInject: boolean;
   /** Mensagem a caminho do pedido em curso (id do Queued), à espera da resposta do hub. */
   injecting: number | null;
+  /** Controlo remoto ligado: o link da conversa no claude.ai. */
+  remoteUrl?: string;
+  /** O pedido em curso veio do telemóvel (ou do claude.ai), não desta janela. */
+  remoteTurn?: boolean;
+}
+
+/** Texto de uma mensagem do utilizador repetida pelo Claude (string ou blocos). */
+function replayText(content: unknown): string {
+  if (typeof content === 'string') return content.trim();
+  if (!Array.isArray(content)) return '';
+  return content
+    .filter((b) => b?.type === 'text' && typeof b.text === 'string')
+    .map((b) => b.text)
+    .join('\n')
+    .trim();
+}
+
+/** Mensagem escrita no telemóvel ou no claude.ai (o Claude repete-a com origin human). */
+const fromPhone = (ev: any) => ev?.type === 'user' && ev.isReplay && ev.origin?.kind === 'human';
+
+/** Junta à resposta em curso um evento do Claude com texto ou ferramenta. Diz se havia. */
+function applyClaudeEvent(ev: any, update: (fn: (m: Msg) => Msg) => void): boolean {
+  if (ev?.type === 'stream_event') {
+    const e = ev.event;
+    if (e?.type === 'content_block_delta' && e.delta?.type === 'text_delta') {
+      update((m) => appendText(m, e.delta.text));
+      return true;
+    }
+    if (e?.type === 'content_block_start' && e.content_block?.type === 'tool_use') {
+      update((m) => upsertTool(m, e.content_block.id, toolName(e.content_block.name), ''));
+      return true;
+    }
+  } else if (ev?.type === 'assistant') {
+    let any = false;
+    for (const b of ev.message?.content ?? []) {
+      if (b?.type === 'tool_use') {
+        update((m) => upsertTool(m, b.id, toolName(b.name), toolDetail(b.input)));
+        any = true;
+      }
+    }
+    return any;
+  }
+  return false;
+}
+
+/** Fecha a resposta em curso com o resultado (se ela não tiver texto, fica o do resultado). */
+function closeReply(m: Msg, text: string, isError: boolean): Msg {
+  const hasText = m.parts.some((p) => p.kind === 'text' && p.text.trim() !== '');
+  const withText = hasText || !text ? m : appendText(m, text);
+  return { ...withText, streaming: false, error: isError ? 'O COMPILOT terminou este pedido com erro.' : undefined };
 }
 
 const NO_MSGS: Msg[] = [];
@@ -722,6 +773,64 @@ function unsplitInject(msgs: Msg[], shown: Msg): Msg[] {
 }
 const short = (t: string, n = 60) => (t.length > n ? t.slice(0, n) + '…' : t);
 
+// Ícones (traço, herdam a cor do texto).
+function Svg({ children, size = 14 }: { children: ReactNode; size?: number }) {
+  return (
+    <svg className="ico" width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      {children}
+    </svg>
+  );
+}
+const IconPhone = () => (
+  <Svg>
+    <rect x="6" y="2" width="12" height="20" rx="2.5" />
+    <path d="M11 18h2" />
+  </Svg>
+);
+const IconExternal = () => (
+  <Svg>
+    <path d="M14 4h6v6" />
+    <path d="M20 4l-9 9" />
+    <path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5" />
+  </Svg>
+);
+const IconCopy = () => (
+  <Svg>
+    <rect x="9" y="9" width="11" height="11" rx="2" />
+    <path d="M5 15V5a1 1 0 0 1 1-1h10" />
+  </Svg>
+);
+const IconPencil = () => (
+  <Svg>
+    <path d="M4 20h4L19 9l-4-4L4 16v4z" />
+    <path d="M13.5 6.5l4 4" />
+  </Svg>
+);
+const IconSidebar = () => (
+  <Svg size={16}>
+    <rect x="3" y="4" width="18" height="16" rx="2" />
+    <path d="M9 4v16" />
+  </Svg>
+);
+const IconPlus = () => (
+  <Svg size={16}>
+    <path d="M12 5v14M5 12h14" />
+  </Svg>
+);
+const IconCheck = () => (
+  <Svg size={16}>
+    <circle cx="12" cy="12" r="9" />
+    <path d="M8 12.5l2.5 2.5L16 9.5" />
+  </Svg>
+);
+const IconAlert = () => (
+  <Svg size={16}>
+    <circle cx="12" cy="12" r="9" />
+    <path d="M12 7.5v5.5" />
+    <path d="M12 16.5h.01" />
+  </Svg>
+);
+
 function App() {
   const [settings, setSettings] = useState<PublicSettings | null>(null);
   const [agent, setAgent] = useState<AgentState>({ running: false });
@@ -745,7 +854,30 @@ function App() {
   const [options, setOptionsState] = useState<ChatOptions>(loadOptions);
   const [forkOf, setForkOf] = useState<string | null>(null); // conversa de origem do próximo pedido
   const [newProject, setNewProject] = useState<string | null>(null);
-  const [toast, setToast] = useState<string | null>(null);
+  // Aviso no canto: vermelho só para erros; o resto é informação.
+  const [toast, setToastState] = useState<{ text: string; kind: 'error' | 'info' } | null>(null);
+  const setToast = useCallback((text: string | null, kind: 'error' | 'info' = 'error') => setToastState(text ? { text, kind } : null), []);
+  const note = useCallback((text: string) => setToast(text, 'info'), [setToast]);
+  const [renaming, setRenaming] = useState<string | null>(null); // título a editar na conversa aberta
+  const renameEnded = useRef(true); // Enter/Esc já trataram; o blur que vem a seguir não grava
+  // Painel dos projetos e conversas: recolhe-se (Ctrl+B) e fica assim entre arranques.
+  const [sideOpen, setSideOpen] = useState(() => localStorage.getItem('compilot.side') !== 'closed');
+  const setSide = useCallback((open: boolean) => {
+    localStorage.setItem('compilot.side', open ? 'open' : 'closed');
+    setSideOpen(open);
+  }, []);
+  const sideOpenRef = useRef(sideOpen);
+  sideOpenRef.current = sideOpen;
+  useEffect(() => {
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.ctrlKey && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'b') {
+        e.preventDefault();
+        setSide(!sideOpenRef.current);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [setSide]);
   const [showSettings, setShowSettings] = useState(false);
   const [showActivity, setShowActivity] = useState(false);
   const [log, setLog] = useState<string[]>([]);
@@ -786,8 +918,7 @@ function App() {
     setChatsVer((n) => n + 1);
   }, []);
 
-  const fail = useCallback((e: unknown) => setToast(errText(e)), []);
-  const [inject, setInject] = useState<{ text: string; seq: number } | null>(null);
+  const fail = useCallback((e: unknown) => setToast(errText(e)), [setToast]);
   const clientRef = useRef<AgentClient | null>(null);
   clientRef.current = client;
 
@@ -804,7 +935,7 @@ function App() {
           if (!r.cached && !r.fetch) throw new Error('O hub não tem cópia deste artefacto e não está configurado para o ir buscar (--artifacts).');
           const why = r.cached ? 'Buscar de novo a versão atual ao claude.ai?' : 'O hub não tem cópia deste artefacto (não foi publicado por aqui).\n\nBuscá-lo ao claude.ai?';
           if (!window.confirm(`${why}\n\nÉ um pedido curto ao Claude (modelo Haiku), feito no hub. Depois fica guardado e abrir não gasta nada.`)) return;
-          setToast('A buscar o artefacto ao claude.ai pelo hub…');
+          note('A buscar o artefacto ao claude.ai pelo hub…');
           r = await c.call<Files>('artifact.fetch', { url });
           setToast(null);
         }
@@ -820,7 +951,7 @@ function App() {
         fail(e);
       }
     },
-    [fail],
+    [fail, note, setToast],
   );
 
   useEffect(() => {
@@ -834,19 +965,9 @@ function App() {
         void openArtifact(url, { refetch: r?.artifact?.source === 'fetch' });
       })();
     });
-    const offNotes = api.onArtifactNotes((n: ArtifactNotes) => {
-      const lines = n.notes.map((x, i) => (x.quote ? `${i + 1}. No trecho «${x.quote}»: ${x.note}` : `${i + 1}. ${x.note}`));
-      const name = n.title ? `«${n.title}» ` : '';
-      const text =
-        n.kind === 'page'
-          ? `Anotações à página ${name}(${n.url}):\n\n${lines.join('\n')}`
-          : `Anotações ao artefacto ${name}(${n.url}):\n\n${lines.join('\n')}\n\nCorrige o artefacto conforme estas notas e republica-o no mesmo link.`;
-      setInject((p) => ({ text, seq: (p?.seq ?? 0) + 1 }));
-    });
     return () => {
       offOpen();
       offRefresh();
-      offNotes();
     };
   }, [openArtifact]);
 
@@ -929,6 +1050,15 @@ function App() {
       .catch(fail);
   }, [client, link.connected, fail]);
 
+  // O prefixo dos títulos vive no agent local (vai em cada pedido ao hub).
+  const sessionPrefix = settings?.sessionPrefix ?? '';
+  useEffect(() => {
+    if (!client) return;
+    client.call('ui.prefix', { prefix: sessionPrefix }).catch(fail);
+  }, [client, sessionPrefix, fail]);
+
+  // syncRemote é definida mais abaixo e muda a cada render; loadSessions chama a última.
+  const syncRemoteRef = useRef<(pid: string, ss: Session[]) => void>(() => {});
   const loadSessions = useCallback(
     (pid: string) => {
       if (!client) return;
@@ -936,6 +1066,7 @@ function App() {
         .call<Session[]>('session.list', { project: pid })
         .then((ss) => {
           if (projectRef.current === pid) setSessions(ss ?? []);
+          syncRemoteRef.current(pid, ss ?? []);
         })
         .catch(fail);
     },
@@ -1262,7 +1393,7 @@ function App() {
         }
         setFocusPlan({ root, id: plan.id });
         if (inView()) setShowPlans(true);
-        else setToast(`Plano «${plan.titulo}» pronto em Planos, à espera de aprovação.`);
+        else note(`Plano «${plan.titulo}» pronto em Planos, à espera de aprovação.`);
       } catch (e) {
         update((m) => ({ ...m, streaming: false, error: errText(e) }));
         if (!inView()) fail(e);
@@ -1290,24 +1421,15 @@ function App() {
           patch((c) => ({ ...c, hubSession: ev.session_id })); // num fork é o id de origem; o novo vem no resultado
           if (!fork) rekey(ev.session_id);
           tryInject(run.key); // o que foi escrito antes de o hub dar o id
-        } else if (ev?.type === 'stream_event') {
-          const e = ev.event;
-          if (e?.type === 'content_block_delta' && e.delta?.type === 'text_delta') {
-            update((m) => appendText(m, e.delta.text));
-          } else if (e?.type === 'content_block_start' && e.content_block?.type === 'tool_use') {
-            update((m) => upsertTool(m, e.content_block.id, toolName(e.content_block.name), ''));
-          }
-        } else if (ev?.type === 'assistant') {
-          for (const b of ev.message?.content ?? []) {
-            if (b?.type === 'tool_use') update((m) => upsertTool(m, b.id, toolName(b.name), toolDetail(b.input)));
-          }
+        } else if (fromPhone(ev)) {
+          // Em controlo remoto: escrito no telemóvel a meio deste pedido.
+          const text = replayText(ev.message?.content);
+          if (text) patch((c) => ({ ...c, msgs: splitForInject(c.msgs, textMsg('user', text)) }));
+        } else {
+          applyClaudeEvent(ev, update);
         }
       });
-      update((m) => {
-        const hasText = m.parts.some((p) => p.kind === 'text' && p.text.trim() !== '');
-        const withText = hasText || !res.text ? m : appendText(m, res.text);
-        return { ...withText, streaming: false, error: res.is_error ? 'O COMPILOT terminou este pedido com erro.' : undefined };
-      });
+      update((m) => closeReply(m, res.text, res.is_error));
       if (res.session_id) rekey(res.session_id);
     } catch (e) {
       update((m) => ({ ...m, streaming: false, error: errText(e) }));
@@ -1321,6 +1443,163 @@ function App() {
   function cancel() {
     const sid = chats.current.get(viewKeyRef.current)?.hubSession;
     if (client && sid) client.call('chat.cancel', { session: sid }).catch(fail);
+  }
+
+  // Controlo remoto. As conversas com ele ligado ficam vigiadas (os pedidos
+  // feitos no telemóvel aparecem aqui) e, em cada ligação ao hub, voltam a
+  // receber as ferramentas desta máquina (o hub pode ter reiniciado sem elas).
+  const watching = useRef(new Set<string>());
+  const reattached = useRef(new Set<string>());
+  const [remoteBusy, setRemoteBusy] = useState(false);
+  useEffect(() => {
+    if (!connected) reattached.current.clear();
+  }, [connected]);
+
+  /** Opções do processo vivo: as do próximo pedido nesta conversa. */
+  function remoteParams(pid: string) {
+    const dir = folders[pid] || settings?.roots[0] || '';
+    return {
+      model: options.model || undefined,
+      effort: options.effort || undefined,
+      mode: options.mode === 'plan' ? 'plan' : 'bypassPermissions',
+      write: options.mode === 'bypassPermissions' ? true : undefined,
+      root: dir || undefined,
+    };
+  }
+
+  /** Recebe os pedidos feitos noutro lado (telemóvel, claude.ai) numa conversa em controlo remoto. */
+  function watchRemote(c: AgentClient, sid: string, pid: string) {
+    if (watching.current.has(sid)) return;
+    watching.current.add(sid);
+    if (!chats.current.has(sid)) chats.current.set(sid, newChat(pid));
+    const patch = (fn: (ch: Chat) => Chat) => patchChat(sid, fn);
+    const remoteBusyState = { busy: true, remoteTurn: true, hubSession: sid, canInject: true };
+    /** A resposta em curso do pedido remoto (criada se ainda não houver). */
+    const update = (fn: (m: Msg) => Msg) =>
+      patch((ch) => {
+        const last = ch.msgs[ch.msgs.length - 1];
+        const msgs = last?.role === 'assistant' && last.streaming ? ch.msgs.slice() : [...ch.msgs, { role: 'assistant' as const, parts: [], streaming: true }];
+        msgs[msgs.length - 1] = fn(msgs[msgs.length - 1]);
+        return { ...ch, msgs, ...remoteBusyState };
+      });
+    // Um pedido desta janela recebe os seus eventos pelo chat.send.
+    const ownTurn = () => {
+      const ch = chats.current.get(sid);
+      return !!ch && ch.busy && !ch.remoteTurn;
+    };
+    c.call('remote.watch', { session: sid }, (ev) => {
+      if (ev?.type === 'compilot_remote') {
+        patch((ch) => ({ ...ch, remoteUrl: ev.state === 'on' ? ev.url : undefined }));
+        return;
+      }
+      // Mudaram-lhe o nome no telemóvel ou no claude.ai (o hub já o gravou).
+      if (ev?.type === 'system' && ev.subtype === 'session_title_changed') {
+        if (typeof ev.title === 'string' && projectRef.current === pid) setSessions((ss) => ss.map((s) => (s.id === sid ? { ...s, title: ev.title } : s)));
+        return;
+      }
+      if (ownTurn()) return;
+      if (fromPhone(ev)) {
+        const text = replayText(ev.message?.content);
+        if (!text) return;
+        patch((ch) => {
+          const msgs = ch.msgs.map((m) => (m.streaming ? { ...m, streaming: false } : m));
+          return { ...ch, msgs: [...msgs, textMsg('user', text), { role: 'assistant', parts: [], streaming: true }], ...remoteBusyState };
+        });
+      } else if (ev?.type === 'result') {
+        if (!chats.current.get(sid)?.remoteTurn) return;
+        patch((ch) => {
+          const msgs = ch.msgs.slice();
+          const i = msgs.length - 1;
+          if (i >= 0 && msgs[i].role === 'assistant') msgs[i] = closeReply(msgs[i], ev.result ?? '', !!ev.is_error);
+          return { ...ch, msgs, busy: false, remoteTurn: false, hubSession: null, canInject: false };
+        });
+        if (projectRef.current === pid) loadSessions(pid);
+        drain();
+      } else {
+        applyClaudeEvent(ev, update);
+      }
+    })
+      .catch(() => {})
+      .finally(() => {
+        watching.current.delete(sid);
+        patch((ch) => ({
+          ...ch,
+          remoteUrl: undefined,
+          ...(ch.remoteTurn ? { busy: false, remoteTurn: false, hubSession: null, canInject: false, msgs: ch.msgs.map((m) => (m.streaming ? { ...m, streaming: false } : m)) } : {}),
+        }));
+      });
+  }
+
+  /** Depois de session.list: vigia as conversas em controlo remoto e dá-lhes as ferramentas desta ligação. */
+  function syncRemote(pid: string, ss: Session[]) {
+    const c = clientRef.current;
+    if (!c) return;
+    for (const s of ss) {
+      if (!s.remote) continue;
+      if (!reattached.current.has(s.id)) {
+        reattached.current.add(s.id);
+        // Com as opções com que foi ligado: assim o hub não relança o processo.
+        const p = { ...remoteParams(pid), model: s.remote.model || undefined, effort: s.remote.effort || undefined, mode: s.remote.mode || undefined };
+        c.call('remote.set', { session: s.id, enabled: true, ...p }).catch(fail);
+      }
+      watchRemote(c, s.id, pid);
+    }
+  }
+  syncRemoteRef.current = syncRemote;
+
+  async function toggleRemote() {
+    const c = clientRef.current;
+    if (!c || !sessionId || !projectId) return;
+    const sid = sessionId;
+    const pid = projectId;
+    const on = !!chats.current.get(sid)?.remoteUrl;
+    if (on && !window.confirm('Desligar o controlo remoto desta conversa?\n\nO processo no hub termina e a conversa deixa de responder no telemóvel e no claude.ai.')) return;
+    setRemoteBusy(true);
+    try {
+      const r = await c.call<{ enabled: boolean; url?: string }>('remote.set', { session: sid, enabled: !on, ...remoteParams(pid) });
+      if (!chats.current.has(sid)) chats.current.set(sid, newChat(pid));
+      if (r.enabled) {
+        reattached.current.add(sid);
+        patchChat(sid, (ch) => ({ ...ch, remoteUrl: r.url }));
+        watchRemote(c, sid, pid);
+        note('Controlo remoto ligado: a conversa está aberta na app do Claude (separador Code) e no claude.ai.');
+      } else {
+        patchChat(sid, (ch) => ({ ...ch, remoteUrl: undefined }));
+      }
+      loadSessions(pid);
+    } catch (e) {
+      fail(e);
+    } finally {
+      setRemoteBusy(false);
+    }
+  }
+
+  function startRename(title: string) {
+    renameEnded.current = false;
+    setRenaming(title);
+  }
+  // Ao trocar de conversa, a edição do nome é abandonada.
+  useEffect(() => {
+    renameEnded.current = true;
+    setRenaming(null);
+  }, [sessionId]);
+
+  /** Muda o nome da conversa no hub (e no claude.ai, se estiver em controlo remoto). */
+  async function renameSession(sid: string, title: string) {
+    renameEnded.current = true;
+    setRenaming(null);
+    const c = clientRef.current;
+    const t = title.replace(/\s+/g, ' ').trim();
+    const old = sessions.find((s) => s.id === sid)?.title ?? '';
+    if (!c || !t || t === old) return;
+    setSessions((ss) => ss.map((s) => (s.id === sid ? { ...s, title: t } : s)));
+    try {
+      const r = await c.call<{ title: string }>('session.rename', { session: sid, title: t });
+      setSessions((ss) => ss.map((s) => (s.id === sid ? { ...s, title: r.title } : s)));
+    } catch (e) {
+      setSessions((ss) => ss.map((s) => (s.id === sid ? { ...s, title: old } : s)));
+      fail(e);
+    }
   }
 
   async function saveSettings(patch: SettingsPatch) {
@@ -1413,12 +1692,28 @@ function App() {
       </header>
 
       <div className="body">
-        <aside className="side">
+        {!sideOpen && (
+          <aside className="side rail">
+            <button className="icon-btn" onClick={() => setSide(true)} title="Mostrar projetos e conversas (Ctrl+B)" aria-label="Mostrar projetos e conversas">
+              <IconSidebar />
+            </button>
+            <button className="icon-btn" disabled={!project} onClick={() => project && openChat(project.id, null)} title="Nova conversa" aria-label="Nova conversa">
+              <IconPlus />
+            </button>
+            {[...chats.current.values()].some((c) => active(c)) && <span className="running" title="Há conversas a correr" />}
+          </aside>
+        )}
+        <aside className="side" hidden={!sideOpen}>
           <div className="side-head">
             <span>Projetos</span>
-            <button className="link" disabled={!connected} onClick={() => setNewProject('')} title="Novo projeto">
-              + novo
-            </button>
+            <span className="side-actions">
+              <button className="link" disabled={!connected} onClick={() => setNewProject('')} title="Novo projeto">
+                + novo
+              </button>
+              <button className="icon-btn" onClick={() => setSide(false)} title="Recolher o painel (Ctrl+B)" aria-label="Recolher o painel">
+                <IconSidebar />
+              </button>
+            </span>
           </div>
           {newProject !== null && (
             <form className="new-project" onSubmit={createProject}>
@@ -1454,6 +1749,11 @@ function App() {
                       <div key={s.id} className="row">
                         <button className={'item session' + (s.id === sessionId ? ' sel' : '')} onClick={() => openChat(p.id, s.id)} title={s.title}>
                           <span className="title">{s.title || 'Conversa'}</span>
+                          {(chats.current.get(s.id)?.remoteUrl ?? s.remote?.url) && (
+                            <span className="remote-mark" title="Controlo remoto ligado: aberta no telemóvel e no claude.ai">
+                              <IconPhone />
+                            </span>
+                          )}
                           {active(chats.current.get(s.id)) ? <span className="running" title="A correr" /> : <span className="when">{fmtWhen(s.updated)}</span>}
                         </button>
                         <button className="del" disabled={!connected || active(chats.current.get(s.id))} onClick={() => deleteSession(s)} title="Remover a conversa" aria-label={`Remover a conversa ${s.title || ''}`}>
@@ -1508,11 +1808,75 @@ function App() {
             {project ? (
               <>
                 <strong>{project.name}</strong>
-                <span className="muted">{forkOf ? `Fork de «${sessions.find((s) => s.id === forkOf)?.title ?? 'conversa'}» — o próximo pedido cria a cópia` : session ? session.title : current?.title || 'Nova conversa'}</span>
+                {session && !forkOf && renaming !== null ? (
+                  <input
+                    className="rename"
+                    autoFocus
+                    value={renaming}
+                    maxLength={120}
+                    spellCheck={false}
+                    aria-label="Nome da conversa"
+                    onChange={(e) => setRenaming(e.target.value)}
+                    onFocus={(e) => e.currentTarget.select()}
+                    onKeyDown={(e) => {
+                      if (e.key !== 'Enter' && e.key !== 'Escape') return;
+                      renameEnded.current = true;
+                      if (e.key === 'Enter') void renameSession(session.id, renaming);
+                      else setRenaming(null);
+                    }}
+                    onBlur={() => {
+                      if (!renameEnded.current) void renameSession(session.id, renaming);
+                    }}
+                  />
+                ) : (
+                  <span className="muted title" onDoubleClick={() => session && !forkOf && connected && startRename(session.title)}>
+                    {forkOf ? `Fork de «${sessions.find((s) => s.id === forkOf)?.title ?? 'conversa'}» — o próximo pedido cria a cópia` : session ? session.title : current?.title || 'Nova conversa'}
+                  </span>
+                )}
+                {session && !forkOf && renaming === null && (
+                  <button className="icon-btn" onClick={() => startRename(session.title)} disabled={!connected} title="Mudar o nome da conversa (também no claude.ai, se estiver em controlo remoto)" aria-label="Mudar o nome da conversa">
+                    <IconPencil />
+                  </button>
+                )}
                 {session && !forkOf && (
                   <button className="link fork" onClick={startFork} disabled={busy} title="Continua esta conversa numa cópia nova; a original fica como está">
                     fork
                   </button>
+                )}
+                {session && !forkOf && (
+                  <span className={'remote' + (current?.remoteUrl ? ' on' : '') + (remoteBusy ? ' wait' : '')}>
+                    <button
+                      className="pill"
+                      onClick={() => void toggleRemote()}
+                      disabled={!connected || remoteBusy || (busy && !current?.remoteTurn)}
+                      title={
+                        current?.remoteUrl
+                          ? 'Controlo remoto ligado: esta conversa está aberta na app do Claude e no claude.ai. Carrega para desligar.'
+                          : 'Deixa continuar esta conversa no telemóvel (app do Claude, separador Code) ou no claude.ai, enquanto estiver ligado. O hub mantém um processo do Claude vivo para ela.'
+                      }
+                    >
+                      {remoteBusy ? <span className="spin" /> : current?.remoteUrl ? <span className="live" /> : <IconPhone />}
+                      {remoteBusy ? 'A ligar…' : current?.remoteUrl ? 'Remoto ligado' : 'Controlo remoto'}
+                    </button>
+                    {current?.remoteUrl && (
+                      <>
+                        <button className="icon-btn" onClick={() => void api.openBrowser(current.remoteUrl)} title="Abrir a conversa no claude.ai (no Browser do COMPILOT)" aria-label="Abrir no claude.ai">
+                          <IconExternal />
+                        </button>
+                        <button
+                          className="icon-btn"
+                          onClick={() => {
+                            const url = current.remoteUrl ?? '';
+                            navigator.clipboard.writeText(url).then(() => note('Link copiado.'), fail);
+                          }}
+                          title={`Copiar o link: ${current.remoteUrl}`}
+                          aria-label="Copiar o link"
+                        >
+                          <IconCopy />
+                        </button>
+                      </>
+                    )}
+                  </span>
                 )}
               </>
             ) : (
@@ -1574,7 +1938,6 @@ function App() {
             onSend={(prompt, atts) => void send(prompt, atts)}
             onCancel={cancel}
             onArtifact={(url) => void openArtifact(url)}
-            inject={inject}
             queue={(current?.queue ?? []).map((q) => ({ id: q.id, prompt: short(q.prompt, 120), files: q.atts.length }))}
             onUnqueue={unqueue}
           />
@@ -1601,8 +1964,9 @@ function App() {
       </div>
 
       {toast && (
-        <div className="toast" onClick={() => setToast(null)}>
-          {toast}
+        <div className={'toast ' + toast.kind} role={toast.kind === 'error' ? 'alert' : 'status'} onClick={() => setToast(null)}>
+          {toast.kind === 'info' ? <IconCheck /> : <IconAlert />}
+          <span>{toast.text}</span>
         </div>
       )}
       {showSettings && settings && <SettingsModal settings={settings} copilot={copilot} onSave={saveSettings} onClose={() => setShowSettings(false)} />}

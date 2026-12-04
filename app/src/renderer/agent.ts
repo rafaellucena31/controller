@@ -103,6 +103,8 @@ export interface Session {
   title: string;
   created: string;
   updated: string;
+  /** Controlo remoto ligado: a conversa está aberta no claude.ai e na app do telemóvel. */
+  remote?: { url: string; model?: string; effort?: string; mode?: string };
 }
 
 export interface HistoryMessage {

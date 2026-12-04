@@ -34,6 +34,19 @@ type Session struct {
 	Title   string    `json:"title"`
 	Created time.Time `json:"created"`
 	Updated time.Time `json:"updated"`
+	// Remote: o controlo remoto está ligado. No índice diz ao hub que o deve
+	// voltar a ligar quando arranca; em session.list só aparece se estiver mesmo
+	// a correr, com o link.
+	Remote *RemoteConf `json:"remote,omitempty"`
+}
+
+// RemoteConf é o controlo remoto de uma conversa: o link do claude.ai e as
+// opções com que o processo foi lançado.
+type RemoteConf struct {
+	URL    string `json:"url,omitempty"`
+	Model  string `json:"model,omitempty"`
+	Effort string `json:"effort,omitempty"`
+	Mode   string `json:"mode,omitempty"`
 }
 
 type storeData struct {
@@ -298,6 +311,45 @@ func (s *Store) FindProject(ref, instance string) (Project, bool) {
 	return Project{}, false
 }
 
+// SetRemote liga (rc não nil) ou desliga o controlo remoto de uma sessão no índice.
+func (s *Store) SetRemote(id string, rc *RemoteConf) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.refresh()
+	for i := range s.data.Sessions {
+		if s.data.Sessions[i].ID == id {
+			s.data.Sessions[i].Remote = rc
+			return s.save()
+		}
+	}
+	return errors.New("sessão desconhecida")
+}
+
+// RemoteEntry é uma sessão com o controlo remoto ligado, e o seu projeto.
+type RemoteEntry struct {
+	Session Session
+	Project Project
+}
+
+// RemoteSessions devolve as sessões com o controlo remoto ligado.
+func (s *Store) RemoteSessions() []RemoteEntry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.refresh()
+	var out []RemoteEntry
+	for _, x := range s.data.Sessions {
+		if x.Remote == nil {
+			continue
+		}
+		for _, p := range s.data.Projects {
+			if p.ID == x.Project {
+				out = append(out, RemoteEntry{x, p})
+			}
+		}
+	}
+	return out
+}
+
 // DeleteSession tira uma sessão do índice.
 func (s *Store) DeleteSession(id string) error {
 	s.mu.Lock()
@@ -346,6 +398,12 @@ func (s *Store) DeleteProject(id, instance string) (p Project, sessions []Sessio
 
 // TouchSession cria a sessão no índice, ou atualiza a data se já existir.
 func (s *Store) TouchSession(id, project, firstPrompt string) error {
+	return s.TouchSessionPrefixed(id, project, firstPrompt, "")
+}
+
+// TouchSessionPrefixed é TouchSession com um prefixo à frente do título de uma
+// sessão nova. Numa sessão que já existe o título fica como está.
+func (s *Store) TouchSessionPrefixed(id, project, firstPrompt, prefix string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.refresh()
@@ -356,10 +414,47 @@ func (s *Store) TouchSession(id, project, firstPrompt string) error {
 			return s.save()
 		}
 	}
+	t := title(firstPrompt)
+	if p := strings.Join(strings.Fields(prefix), " "); p != "" {
+		t = p + " " + t
+	}
 	s.data.Sessions = append(s.data.Sessions, Session{
-		ID: id, Project: project, Title: title(firstPrompt), Created: now, Updated: now,
+		ID: id, Project: project, Title: t, Created: now, Updated: now,
 	})
 	return s.save()
+}
+
+// maxTitle é o tamanho máximo de um título escolhido pelo utilizador.
+const maxTitle = 120
+
+// RenameSession muda o título de uma sessão e devolve-o já arrumado (espaços
+// juntos, sem caracteres de controlo).
+func (s *Store) RenameSession(id, newTitle string) (string, error) {
+	t := strings.Join(strings.Fields(strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, newTitle)), " ")
+	if t == "" {
+		return "", errors.New("o título não pode ficar vazio")
+	}
+	if r := []rune(t); len(r) > maxTitle {
+		t = string(r[:maxTitle])
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.refresh()
+	for i := range s.data.Sessions {
+		if s.data.Sessions[i].ID == id {
+			if s.data.Sessions[i].Title == t {
+				return t, nil
+			}
+			s.data.Sessions[i].Title = t
+			return t, s.save()
+		}
+	}
+	return "", errors.New("sessão desconhecida")
 }
 
 func title(prompt string) string {

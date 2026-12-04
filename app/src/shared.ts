@@ -13,6 +13,8 @@ export interface PublicSettings {
   executor: Executor;
   /** Código da instância: máquinas com o mesmo código partilham projetos e conversas. */
   instanceId: string;
+  /** Vai à frente do título de cada conversa nova (vazio = nenhum). */
+  sessionPrefix: string;
   hasToken: boolean;
   hasPassword: boolean;
   /** Os segredos ficam cifrados pelo Windows (DPAPI); false se não for possível. */
@@ -29,6 +31,7 @@ export interface SettingsPatch {
   roots?: string[];
   executor?: Executor;
   instanceId?: string;
+  sessionPrefix?: string;
   relayToken?: string;
   linkPassword?: string;
 }
@@ -64,20 +67,6 @@ export interface ArtifactPayload {
   files: ArtifactFilePayload[];
 }
 
-/** Uma anotação feita na janela do artefacto. */
-export interface ArtifactNote {
-  quote: string;
-  note: string;
-}
-
-export interface ArtifactNotes {
-  url: string;
-  title: string;
-  notes: ArtifactNote[];
-  /** "artifact" (omissão): pede ao Claude para corrigir e republicar; "page": uma página qualquer. */
-  kind?: 'artifact' | 'page';
-}
-
 /** Link de um artefacto do claude.ai. */
 export const ARTIFACT_URL_RE = /^https:\/\/claude\.ai\/(?:code\/)?artifact\/[A-Za-z0-9-]{8,64}/;
 
@@ -96,9 +85,7 @@ export interface CompilotApi {
   showArtifact(a: ArtifactPayload): Promise<void>;
   /** Pediu-se a cópia offline de um artefacto (a janela sem rede). */
   onArtifactOpen(cb: (url: string) => void): () => void;
-  /** A janela de um artefacto enviou anotações para a conversa. */
-  onArtifactNotes(cb: (n: ArtifactNotes) => void): () => void;
-  /** A janela de um artefacto pediu para ser atualizada. */
+  /** A janela de um artefacto pediu para ser atualizada (F5). */
   onArtifactRefresh(cb: (url: string) => void): () => void;
   /** Abre o browser que navega pelo hub (e vai a url, se houver). */
   openBrowser(url?: string): Promise<void>;
@@ -119,10 +106,6 @@ export interface BrowserState {
   error: string;
   /** Aviso do momento (página que não abriu, transferência). */
   note: string;
-  /** Camada de notas ligada. */
-  annotate: boolean;
-  /** Notas guardadas para a página atual. */
-  notes: number;
   /** A página é um artefacto do claude.ai (há cópia offline possível). */
   artifact: boolean;
 }
@@ -130,7 +113,7 @@ export interface BrowserState {
 export interface BrowserBarApi {
   state(): Promise<BrowserState | null>;
   go(text: string): void;
-  cmd(c: 'back' | 'forward' | 'reload' | 'stop' | 'retry' | 'focus-page' | 'notes' | 'copy'): void;
+  cmd(c: 'back' | 'forward' | 'reload' | 'stop' | 'retry' | 'focus-page' | 'copy'): void;
   onState(cb: (s: BrowserState) => void): () => void;
   onFocusAddress(cb: () => void): () => void;
 }

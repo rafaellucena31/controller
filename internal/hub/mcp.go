@@ -77,10 +77,27 @@ type mcpServer struct {
 // mcpSession liga um turno do Claude ao agent que o pediu, ou, com local, à
 // pasta de artefactos do projeto no hub.
 type mcpSession struct {
-	lc    *link.Conn
 	tools json.RawMessage // lista de ferramentas tal como o agent a devolveu
-	scope string          // bilhete do agent para este turno (pode ser vazio)
 	local *tools.Set      // ferramentas servidas pelo próprio hub (sem agent)
+
+	// A ligação e o bilhete mudam num processo vivo (controlo remoto) quando o
+	// COMPILOT volta a ligar-se; num turno normal ficam como estão.
+	mu    sync.Mutex
+	lc    *link.Conn
+	scope string // bilhete do agent para este turno (pode ser vazio)
+}
+
+func (s *mcpSession) target() (*link.Conn, string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lc, s.scope
+}
+
+// retarget passa as chamadas de ferramentas para outra ligação ao agent.
+func (s *mcpSession) retarget(lc *link.Conn, scope string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lc, s.scope = lc, scope
 }
 
 func newMCPServer(logf func(string, ...any)) (*mcpServer, error) {
@@ -221,7 +238,8 @@ func (m *mcpServer) handle(ctx context.Context, sess *mcpSession, req rpcRequest
 		var isErr bool
 		switch {
 		case sess.local == nil:
-			text, isErr = callAgentTool(ctx, sess.lc, sess.scope, p.Name, p.Arguments)
+			lc, scope := sess.target()
+			text, isErr = callAgentTool(ctx, lc, scope, p.Name, p.Arguments)
 		case hubFileTools[p.Name]:
 			text, isErr = sess.local.Invoke(ctx, p.Name, p.Arguments)
 		default:
@@ -253,6 +271,9 @@ type ToolResult struct {
 }
 
 func callAgentTool(ctx context.Context, lc *link.Conn, scope, name string, args json.RawMessage) (string, bool) {
+	if lc == nil {
+		return "error: COMPILOT is not connected to the hub right now, so the remote machine cannot be reached", true
+	}
 	data, _ := json.Marshal(ToolCall{Name: name, Arguments: args, Scope: scope})
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Minute)
 	defer cancel()
@@ -313,6 +334,9 @@ type turnTools struct {
 	// local diz que as ferramentas embutidas do Claude estão ligadas: correm
 	// na máquina do hub, e o Claude tem de saber que não é a do projeto.
 	local bool
+	// session, se existir, é a sessão MCP a usar para as ferramentas do agent
+	// (quem chama fica com ela para a poder redirigir). nil = uma nova.
+	session *mcpSession
 }
 
 // mcpArgs prepara um turno: regista os segredos, escreve o ficheiro de
@@ -344,7 +368,13 @@ func (m *mcpServer) mcpArgs(tt turnTools) (args []string, cleanup func(), err er
 	var allowed []string
 	var prompt string
 	if len(tt.names) > 0 {
-		bridge(MCPServerName, &mcpSession{lc: tt.lc, tools: tt.remote, scope: tt.scope})
+		sess := tt.session
+		if sess == nil {
+			sess = &mcpSession{}
+		}
+		sess.tools = tt.remote
+		sess.retarget(tt.lc, tt.scope)
+		bridge(MCPServerName, sess)
 		access := "which are read-only. Use them to inspect the code before answering questions about it."
 		for _, n := range tt.names {
 			allowed = append(allowed, "mcp__"+MCPServerName+"__"+n)

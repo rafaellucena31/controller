@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"unicode/utf8"
 )
 
@@ -115,11 +116,9 @@ type ClaudeCLI struct {
 	Env []string
 }
 
-func (c ClaudeCLI) Run(ctx context.Context, t Turn, emit func([]byte)) (TurnResult, error) {
-	bin := c.Bin
-	if bin == "" {
-		bin = "claude"
-	}
+// args monta a linha de comandos de um turno, sem o --input-format nem os
+// argumentos só do turno (t.ExtraArgs).
+func (c ClaudeCLI) args(t Turn) []string {
 	args := []string{"-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--tools", c.Tools}
 	if t.Resume {
 		args = append(args, "--resume", t.SessionID)
@@ -139,6 +138,19 @@ func (c ClaudeCLI) Run(ctx context.Context, t Turn, emit func([]byte)) (TurnResu
 	if t.PermissionMode != "" {
 		args = append(args, "--permission-mode", t.PermissionMode)
 	}
+	return args
+}
+
+func (c ClaudeCLI) bin() string {
+	if c.Bin == "" {
+		return "claude"
+	}
+	return c.Bin
+}
+
+func (c ClaudeCLI) Run(ctx context.Context, t Turn, emit func([]byte)) (TurnResult, error) {
+	bin := c.bin()
+	args := c.args(t)
 
 	// O pedido vai por stdin, como mensagem stream-json (texto + anexos): sem
 	// problemas de aspas nem de tamanho. Com um Inbox o stdin fica aberto até ao
@@ -247,6 +259,86 @@ func (c ClaudeCLI) Run(ctx context.Context, t Turn, emit func([]byte)) (TurnResu
 		return res, fmt.Errorf("o Claude terminou sem resultado: %s", msg)
 	}
 	return res, nil
+}
+
+// LiveProc é um processo do Claude que fica vivo entre pedidos: o do controlo
+// remoto. As mensagens entram pelo Stdin (stream-json) e os eventos saem pelo
+// Stdout, incluindo os dos pedidos feitos no telemóvel.
+type LiveProc struct {
+	Stdin  io.WriteCloser
+	Stdout io.Reader
+	Wait   func() error  // espera que o processo acabe
+	Kill   func()        // termina-o de imediato
+	Stderr func() string // o que o processo escreveu no stderr até agora
+	// Tools é a lista dada a --tools: o hub aborta o processo se o Claude
+	// arrancar com outras ferramentas embutidas (ver builtinTools).
+	Tools string
+}
+
+// LiveBackend é um Backend que também sabe manter um processo vivo.
+type LiveBackend interface {
+	StartLive(ctx context.Context, t Turn) (*LiveProc, error)
+}
+
+// StartLive lança o Claude para uma conversa que já existe (t.Resume), com o
+// stdin aberto e --replay-user-messages: as mensagens que chegam por outras
+// vias (o Remote Control) também aparecem no stdout. ctx termina o processo.
+func (c ClaudeCLI) StartLive(ctx context.Context, t Turn) (*LiveProc, error) {
+	if !t.Resume || t.Fork {
+		return nil, errors.New("o controlo remoto só serve para uma conversa que já existe")
+	}
+	args := append(c.args(t), "--replay-user-messages", "--input-format", "stream-json")
+	args = append(args, t.ExtraArgs...)
+	cmd := exec.CommandContext(ctx, resolveBin(c.bin()), args...)
+	cmd.Dir = t.Dir
+	if len(c.Env) > 0 {
+		cmd.Env = append(os.Environ(), c.Env...)
+	}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	stderr := &lockedBuffer{}
+	cmd.Stderr = stderr
+	hideWindow(cmd)
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("não foi possível lançar o Claude (%s): %w", c.bin(), err)
+	}
+	return &LiveProc{
+		Stdin:  stdin,
+		Stdout: stdout,
+		Wait:   cmd.Wait,
+		Kill:   func() { cmd.Process.Kill() },
+		Stderr: stderr.String,
+		Tools:  c.Tools,
+	}, nil
+}
+
+// lockedBuffer guarda o stderr de um processo que corre muito tempo: só os
+// últimos 4 KB, e pode ser lido enquanto o processo escreve.
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  []byte
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.b = append(l.b, p...)
+	if len(l.b) > 4<<10 {
+		l.b = append([]byte(nil), l.b[len(l.b)-4<<10:]...)
+	}
+	return len(p), nil
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return strings.TrimSpace(string(l.b))
 }
 
 // builtinTools devolve as ferramentas embutidas que o Claude tem e que não

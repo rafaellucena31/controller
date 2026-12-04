@@ -65,12 +65,22 @@ func (b *Inbox) Send(prompt string, atts []Attachment) error {
 
 // userMessage é uma linha stream-json com o pedido e os anexos.
 func userMessage(prompt string, atts []Attachment) ([]byte, error) {
+	return userMessageID(prompt, atts, "")
+}
+
+// userMessageID é userMessage com um uuid: com --replay-user-messages o Claude
+// repete a mensagem no stdout com o mesmo uuid, e é assim que o hub a reconhece.
+func userMessageID(prompt string, atts []Attachment, uuid string) ([]byte, error) {
 	blocks, err := attachmentBlocks(atts)
 	if err != nil {
 		return nil, err
 	}
 	blocks = append(blocks, map[string]any{"type": "text", "text": prompt})
-	msg, err := json.Marshal(map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": blocks}})
+	m := map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": blocks}}
+	if uuid != "" {
+		m["uuid"] = uuid
+	}
+	msg, err := json.Marshal(m)
 	if err != nil {
 		return nil, err
 	}

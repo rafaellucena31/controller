@@ -11,7 +11,6 @@ const badge = $<HTMLSpanElement>('badge');
 const btext = $<HTMLSpanElement>('btext');
 const retry = $<HTMLButtonElement>('retry');
 const note = $<HTMLSpanElement>('note');
-const notesBtn = $<HTMLButtonElement>('notes');
 const copy = $<HTMLButtonElement>('copy');
 let loading = false;
 
@@ -32,8 +31,6 @@ function render(s: BrowserState | null): void {
         ? 'A abrir o túnel até ao hub.'
         : `Nada sai desta janela enquanto o túnel não estiver de pé.${s.error ? '\n' + s.error : ''}`;
   retry.hidden = s.tunnel !== 'down';
-  notesBtn.className = 'tool' + (s.annotate ? ' on' : '');
-  notesBtn.textContent = s.notes ? `✎ Notas (${s.notes})` : '✎ Notas';
   copy.hidden = !s.artifact;
   const msg = s.tunnel === 'down' && s.error ? s.error : s.note;
   note.textContent = msg;
@@ -57,7 +54,6 @@ back.onclick = () => bar.cmd('back');
 fwd.onclick = () => bar.cmd('forward');
 reload.onclick = () => bar.cmd(loading ? 'stop' : 'reload');
 retry.onclick = () => bar.cmd('retry');
-notesBtn.onclick = () => bar.cmd('notes');
 copy.onclick = () => bar.cmd('copy');
 bar.onState(render);
 bar.onFocusAddress(() => {

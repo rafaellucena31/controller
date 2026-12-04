@@ -19,10 +19,75 @@ import (
 // do resultado dá um resultado seu. Sai quando o stdin fecha.
 func TestMain(m *testing.M) {
 	if os.Getenv("HUB_FAKE_CLAUDE") == "1" {
+		for _, a := range os.Args {
+			if a == "--replay-user-messages" {
+				fakeLiveClaude()
+				os.Exit(0)
+			}
+		}
 		fakeClaude()
 		os.Exit(0)
 	}
 	os.Exit(m.Run())
+}
+
+// fakeLiveClaude faz de processo vivo do controlo remoto: responde aos pedidos
+// de controlo, repete cada mensagem (com o uuid) e responde "eco: <texto>".
+// Uma mensagem "telemóvel: X" faz de conta que X foi escrito no telemóvel:
+// a repetição vem com origin human e sem o uuid do hub.
+func fakeLiveClaude() {
+	out := json.NewEncoder(os.Stdout)
+	sc := bufio.NewScanner(os.Stdin)
+	sc.Buffer(make([]byte, 1<<20), 1<<20)
+	for sc.Scan() {
+		var m struct {
+			Type      string `json:"type"`
+			UUID      string `json:"uuid"`
+			RequestID string `json:"request_id"`
+			Request   struct {
+				Subtype string `json:"subtype"`
+				Title   string `json:"title"`
+			} `json:"request"`
+			Message struct {
+				Content []struct{ Type, Text string }
+			}
+		}
+		json.Unmarshal(sc.Bytes(), &m)
+		if m.Type == "control_request" {
+			resp := map[string]any{}
+			if m.Request.Subtype == "remote_control" {
+				resp["session_url"] = "https://claude.ai/code/session_falsa"
+			}
+			out.Encode(map[string]any{"type": "control_response", "response": map[string]any{"subtype": "success", "request_id": m.RequestID, "response": resp}})
+			if m.Request.Subtype == "rename_session" {
+				fmt.Fprintf(os.Stderr, "renomeada: %s\n", m.Request.Title)
+				out.Encode(map[string]any{"type": "system", "subtype": "session_title_changed", "title": m.Request.Title})
+			}
+			continue
+		}
+		text := ""
+		for _, b := range m.Message.Content {
+			if b.Type == "text" {
+				text = b.Text
+			}
+		}
+		// "nome no telemóvel: X" faz de conta que a conversa foi renomeada no claude.ai.
+		if name, ok := strings.CutPrefix(text, "nome no telemóvel: "); ok {
+			out.Encode(map[string]any{"type": "system", "subtype": "session_title_changed", "title": name})
+			continue
+		}
+		replay := map[string]any{"type": "user", "isReplay": true, "uuid": m.UUID, "message": map[string]any{"role": "user", "content": text}}
+		if phone, ok := strings.CutPrefix(text, "telemóvel: "); ok {
+			text = phone
+			replay["uuid"] = "uuid-do-telemovel"
+			replay["origin"] = map[string]string{"kind": "human"}
+			replay["message"] = map[string]any{"role": "user", "content": text}
+		}
+		out.Encode(replay)
+		out.Encode(map[string]any{"type": "system", "subtype": "init", "tools": []string{}})
+		out.Encode(map[string]any{"type": "stream_event", "event": map[string]any{"type": "content_block_delta", "delta": map[string]any{"type": "text_delta", "text": "eco: " + text}}})
+		out.Encode(map[string]any{"type": "result", "subtype": "success", "result": "eco: " + text, "session_id": "s"})
+	}
 }
 
 func fakeClaude() {

@@ -3,15 +3,14 @@
 //
 // O agent arranca com a app, mas NÃO se liga ao relay: isso só acontece quando
 // o utilizador carrega em "Ligar" na interface.
-import { app, BrowserWindow, dialog, ipcMain, protocol, safeStorage, session, type IpcMainEvent, type IpcMainInvokeEvent } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, protocol, safeStorage, session } from 'electron';
 import { spawn, execFile, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { browserSettingsChanged, initBrowser, openBrowser, stopBrowser } from './browser';
-import type { ArtifactNotes } from '../shared';
-import type { AgentState, ArtifactNote, ArtifactPayload, CopilotInfo, Executor, PublicSettings, SettingsPatch } from '../shared';
+import type { AgentState, ArtifactPayload, CopilotInfo, Executor, PublicSettings, SettingsPatch } from '../shared';
 
 interface StoredSettings {
   relayUrl: string;
@@ -23,6 +22,8 @@ interface StoredSettings {
   executor: Executor;
   /** Código da instância; gerado na primeira execução. */
   instanceId: string;
+  /** Prefixo do título das conversas novas. */
+  sessionPrefix: string;
   /** Segredos cifrados com safeStorage, em base64. */
   tokenEnc?: string;
   passwordEnc?: string;
@@ -37,12 +38,18 @@ const defaults: StoredSettings = {
   roots: [],
   executor: 'claude',
   instanceId: '',
+  sessionPrefix: '',
 };
+
+/** Tamanho máximo do prefixo (o hub recusa mais). */
+const MAX_PREFIX = 40;
 
 /** O formato que o hub aceita: 8 a 64 letras, dígitos ou hífenes. */
 const instanceRe = /^[A-Za-z0-9-]{8,64}$/;
 
 let win: BrowserWindow | null = null;
+/** A janela principal (dentro de funções onde win é outra janela). */
+const mainWin = () => win;
 let settings: StoredSettings = { ...defaults };
 let child: ChildProcess | null = null;
 let agentState: AgentState = { running: false };
@@ -112,6 +119,11 @@ function applyPatch(p: SettingsPatch): void {
     settings.roots = [...new Set(p.roots.filter((r) => typeof r === 'string' && r.trim() !== '').map((r) => r.trim()))];
   }
   if (p.executor === 'claude' || p.executor === 'copilot') settings.executor = p.executor;
+  if (typeof p.sessionPrefix === 'string') {
+    const prefix = p.sessionPrefix.replace(/\s+/g, ' ').trim();
+    if ([...prefix].length > MAX_PREFIX) throw new Error(`O prefixo das conversas tem no máximo ${MAX_PREFIX} caracteres.`);
+    settings.sessionPrefix = prefix;
+  }
   if (typeof p.instanceId === 'string' && p.instanceId.trim() !== settings.instanceId) {
     const id = p.instanceId.trim();
     if (!instanceRe.test(id)) throw new Error('O código da instância tem de ter 8 a 64 letras, dígitos ou hífenes.');
@@ -259,7 +271,6 @@ interface Viewer {
   win: BrowserWindow;
   payload: ArtifactPayload;
   files: Map<string, { type: string; data: Buffer }>;
-  notes: ArtifactNote[];
 }
 const viewers = new Map<string, Viewer>(); // por id de artefacto
 let viewerSeq = 0;
@@ -283,8 +294,10 @@ function viewerSession() {
   return ses;
 }
 
-function viewerFor(e: IpcMainEvent | IpcMainInvokeEvent): Viewer | undefined {
-  return [...viewers.values()].find((v) => !v.win.isDestroyed() && v.win.webContents.id === e.sender.id);
+/** Título da janela da cópia: diz que é uma cópia e como a atualizar. */
+function viewerTitle(a: ArtifactPayload): string {
+  const where = a.source === 'fetch' ? 'cópia buscada ao claude.ai' : 'cópia guardada no hub';
+  return `${a.title || 'Artefacto'} — ${where} (F5 atualiza) — COMPILOT`;
 }
 
 function showArtifact(a: ArtifactPayload): void {
@@ -294,7 +307,7 @@ function showArtifact(a: ArtifactPayload): void {
   if (v && !v.win.isDestroyed()) {
     v.payload = a;
     v.files = files;
-    v.win.setTitle(`${a.title || 'Artefacto'} — COMPILOT`);
+    v.win.setTitle(viewerTitle(a));
     v.win.webContents.reloadIgnoringCache();
     if (v.win.isMinimized()) v.win.restore();
     v.win.focus();
@@ -304,31 +317,35 @@ function showArtifact(a: ArtifactPayload): void {
   const win = new BrowserWindow({
     width: 1100,
     height: 820,
-    title: `${a.title || 'Artefacto'} — COMPILOT`,
+    title: viewerTitle(a),
     autoHideMenuBar: true,
     backgroundColor: '#ffffff',
     webPreferences: {
       session: viewerSession(),
-      preload: join(__dirname, 'viewer-preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
     },
   });
   win.removeMenu();
-  v = { host, win, payload: a, files, notes: v?.notes ?? [] };
-  viewers.set(a.id, v);
+  const viewer: Viewer = { host, win, payload: a, files };
+  viewers.set(a.id, viewer);
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', (e, url) => {
     if (!url.startsWith(`${ART_SCHEME}://${host}/`)) e.preventDefault();
   });
-  win.webContents.on('before-input-event', (_e, input) => {
-    if (input.type === 'keyDown' && input.key === 'F12') win.webContents.toggleDevTools();
+  win.webContents.on('before-input-event', (e, input) => {
+    if (input.type !== 'keyDown') return;
+    if (input.key === 'F12') win.webContents.toggleDevTools();
+    // F5 / Ctrl+R: pede ao COMPILOT a versão atual (do hub, ou de novo ao claude.ai).
+    else if (input.key === 'F5' || ((input.control || input.meta) && input.key.toLowerCase() === 'r')) {
+      e.preventDefault();
+      mainWin()?.webContents.send('artifact:refresh', viewer.payload.url);
+    }
   });
   win.on('closed', () => {
     if (viewers.get(a.id)?.win === win) viewers.delete(a.id);
   });
-  win.setTitle(`${a.title || 'Artefacto'} — COMPILOT`);
   win.on('page-title-updated', (e) => e.preventDefault());
   void win.loadURL(`${ART_SCHEME}://${host}/index.html`);
 }
@@ -380,12 +397,17 @@ if (!app.requestSingleInstanceLock()) {
 
     ipcMain.handle('settings:get', () => publicSettings());
     ipcMain.handle('settings:set', async (_e, patch: SettingsPatch) => {
+      // Só o que o agent usa pede um agent novo. As pastas (pontos de partida
+      // que a interface mostra) e o prefixo (a interface manda-o ao agent)
+      // mudam sem desligar do relay.
+      const agentView = () => {
+        const { roots, sessionPrefix, ...rest } = settings;
+        return JSON.stringify(rest);
+      };
+      const before = agentView();
       applyPatch(patch ?? {});
       saveSettings();
-      // A lista de pastas é só uma lista de pontos de partida que a interface
-      // mostra: mudá-la não precisa de um agent novo.
-      const keys = Object.keys(patch ?? {});
-      if (agentState.running && keys.length > 0 && keys.every((k) => k === 'roots')) return publicSettings();
+      if (agentState.running && agentView() === before) return publicSettings();
       await startAgent(); // as definições só valem num agent novo; a ligação ao relay cai
       browserSettingsChanged();
       return publicSettings();
@@ -422,32 +444,10 @@ if (!app.requestSingleInstanceLock()) {
       agentPath,
       linkArgs,
       log: pushLog,
-      toChat: (n: ArtifactNotes) => toMain('artifact:notes', n),
       openCopy: (url) => toMain('artifact:open', url),
     });
     ipcMain.handle('browser:open', (_e, url?: string) => openBrowser(typeof url === 'string' ? url : undefined));
     ipcMain.handle('artifact:show', (_e, a: ArtifactPayload) => showArtifact(a));
-    // Pedidos da janela do artefacto (do seu preload).
-    ipcMain.handle('viewer:init', (e) => {
-      const v = viewerFor(e);
-      return v ? { url: v.payload.url, title: v.payload.title, source: v.payload.source, notes: v.notes } : null;
-    });
-    ipcMain.on('viewer:notes', (e, notes: ArtifactNote[]) => {
-      const v = viewerFor(e);
-      if (v && Array.isArray(notes)) v.notes = notes.slice(0, 200);
-    });
-    ipcMain.on('viewer:send', (e, notes: ArtifactNote[]) => {
-      const v = viewerFor(e);
-      if (!v || !win || !Array.isArray(notes) || !notes.length) return;
-      win.webContents.send('artifact:notes', { url: v.payload.url, title: v.payload.title, notes });
-      v.notes = [];
-      if (win.isMinimized()) win.restore();
-      win.focus();
-    });
-    ipcMain.on('viewer:refresh', (e) => {
-      const v = viewerFor(e);
-      if (v && win) win.webContents.send('artifact:refresh', v.payload.url);
-    });
 
     createWindow();
     void startAgent();

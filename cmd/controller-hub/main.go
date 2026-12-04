@@ -204,6 +204,10 @@ func main() {
 		go func() { errc <- h.Serve(rl) }()
 	}
 
+	// As conversas que tinham o controlo remoto ligado voltam a ficar abertas
+	// no claude.ai (sem as ferramentas do COMPILOT até ele se ligar).
+	h.ResumeRemote()
+
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
 	select {
@@ -212,6 +216,7 @@ func main() {
 	case err := <-errc:
 		logger.Printf("parou: %v", err)
 	}
+	h.StopRemote()
 }
 
 func defaultStateDir() string {

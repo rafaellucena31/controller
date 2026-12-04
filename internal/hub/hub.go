@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/rafaellucena31/controller/internal/link"
 	"github.com/rafaellucena31/controller/internal/protocol"
@@ -62,7 +63,8 @@ type Hub struct {
 
 	fails       int
 	lockedUntil time.Time
-	running     map[string]runningTurn // sessão -> turno em curso
+	running     map[string]runningTurn  // sessão -> turno em curso
+	live        map[string]*liveSession // sessão -> processo vivo (controlo remoto)
 	arts        *artifactCache
 }
 
@@ -71,7 +73,8 @@ type runningTurn struct {
 	cancel   context.CancelFunc
 	instance string
 	project  string
-	inbox    *Inbox // mensagens enviadas a meio do turno
+	inbox    *Inbox       // mensagens enviadas a meio do turno
+	live     *liveSession // o turno corre no processo vivo da conversa
 }
 
 // peer é o que o hub sabe de uma ligação. A instância é dita uma vez, em
@@ -100,7 +103,7 @@ func New(cfg Config) *Hub {
 	if cfg.Lockout <= 0 {
 		cfg.Lockout = 10 * time.Minute
 	}
-	return &Hub{cfg: cfg, running: map[string]runningTurn{}, arts: newArtifactCache(filepath.Join(cfg.Store.dir, "artifacts"))}
+	return &Hub{cfg: cfg, running: map[string]runningTurn{}, live: map[string]*liveSession{}, arts: newArtifactCache(filepath.Join(cfg.Store.dir, "artifacts"))}
 }
 
 // Serve aceita ligações de ln até ele fechar.
@@ -212,12 +215,19 @@ func (h *Hub) ServeConn(c net.Conn) {
 	lc.Handle("session.list", with(h.sessionList))
 	lc.Handle("session.history", with(h.sessionHistory))
 	lc.Handle("session.delete", with(h.sessionDelete))
+	lc.Handle("session.rename", with(h.sessionRename))
 	lc.Handle("project.delete", with(h.projectDelete))
 	lc.Handle("chat.send", func(ctx context.Context, data []byte, stream func([]byte) error) ([]byte, error) {
 		return h.chatSend(ctx, lc, pr.Instance(), data, stream)
 	})
 	lc.Handle("chat.cancel", with(h.chatCancel))
 	lc.Handle("chat.inject", with(h.chatInject))
+	lc.Handle("remote.set", func(_ context.Context, data []byte, _ func([]byte) error) ([]byte, error) {
+		return h.remoteSet(lc, pr.Instance(), data)
+	})
+	lc.Handle("remote.watch", func(ctx context.Context, data []byte, stream func([]byte) error) ([]byte, error) {
+		return h.remoteWatch(ctx, lc, pr.Instance(), data, stream)
+	})
 	lc.Handle("artifact.list", with(h.artifactList))
 	lc.Handle("artifact.files", with(h.artifactFiles))
 	lc.Handle("artifact.file", with(h.artifactFile))
@@ -308,7 +318,21 @@ func (h *Hub) sessionList(inst string, data []byte) ([]byte, error) {
 	if _, ok := h.cfg.Store.Project(req.Project, inst); !ok {
 		return nil, errors.New("projeto desconhecido")
 	}
-	return reply(h.cfg.Store.Sessions(req.Project))
+	list := h.cfg.Store.Sessions(req.Project)
+	// O controlo remoto só aparece ligado se o processo estiver mesmo a correr.
+	h.mu.Lock()
+	for i := range list {
+		list[i].Remote = nil
+		if lv := h.live[list[i].ID]; lv != nil {
+			lv.mu.Lock()
+			if lv.url != "" {
+				list[i].Remote = &RemoteConf{URL: lv.url, Model: lv.conf.Model, Effort: lv.conf.Effort, Mode: lv.conf.Mode}
+			}
+			lv.mu.Unlock()
+		}
+	}
+	h.mu.Unlock()
+	return reply(list)
 }
 
 func (h *Hub) sessionHistory(inst string, data []byte) ([]byte, error) {
@@ -334,6 +358,34 @@ func (h *Hub) sessionHistory(inst string, data []byte) ([]byte, error) {
 	return reply(msgs)
 }
 
+// sessionRename muda o título de uma conversa. Em controlo remoto o nome muda
+// também no claude.ai e na app do telemóvel.
+func (h *Hub) sessionRename(inst string, data []byte) ([]byte, error) {
+	var req struct {
+		Session string `json:"session"`
+		Title   string `json:"title"`
+	}
+	if err := decode(data, &req); err != nil {
+		return nil, err
+	}
+	s, ok := h.cfg.Store.Session(req.Session)
+	if !ok {
+		return nil, errors.New("sessão desconhecida")
+	}
+	if _, ok := h.cfg.Store.Project(s.Project, inst); !ok {
+		return nil, errors.New("sessão desconhecida")
+	}
+	t, err := h.cfg.Store.RenameSession(s.ID, req.Title)
+	if err != nil {
+		return nil, err
+	}
+	if lv := h.liveOf(s.ID, inst); lv != nil {
+		lv.rename(t)
+	}
+	h.cfg.Log.Printf("conversa renomeada: sessão=%s", s.ID)
+	return reply(map[string]string{"title": t})
+}
+
 // sessionDelete remove uma conversa: sai do índice e o registo no armazenamento
 // do Claude Code é apagado. Não tem volta.
 func (h *Hub) sessionDelete(inst string, data []byte) ([]byte, error) {
@@ -356,6 +408,10 @@ func (h *Hub) sessionDelete(inst string, data []byte) ([]byte, error) {
 	h.mu.Unlock()
 	if busy {
 		return nil, errors.New("esta conversa tem um pedido em curso: cancela-o primeiro")
+	}
+	if lv := h.liveOf(s.ID, inst); lv != nil {
+		h.dropLive(lv)
+		lv.shutdown()
 	}
 	if err := h.cfg.Store.DeleteSession(s.ID); err != nil {
 		return nil, err
@@ -388,6 +444,18 @@ func (h *Hub) projectDelete(inst string, data []byte) ([]byte, error) {
 	h.mu.Unlock()
 	if busy {
 		return nil, errors.New("este projeto tem um pedido em curso: cancela-o primeiro")
+	}
+	h.mu.Lock()
+	var lives []*liveSession
+	for _, lv := range h.live {
+		if lv.project.ID == req.Project {
+			lives = append(lives, lv)
+		}
+	}
+	h.mu.Unlock()
+	for _, lv := range lives {
+		h.dropLive(lv)
+		lv.shutdown()
 	}
 	p, sessions, managed, err := h.cfg.Store.DeleteProject(req.Project, inst)
 	if err != nil {
@@ -428,7 +496,13 @@ type ChatRequest struct {
 	// em tool.list e tool.invoke, e é o agent que decide o que ele permite
 	// (que pastas, e se há escrita). Vazio = as ferramentas de leitura normais.
 	Scope string `json:"scope,omitempty"`
+	// TitlePrefix vai à frente do título de uma conversa nova (escolhido nas
+	// definições do COMPILOT, para distinguir as conversas de cada máquina).
+	TitlePrefix string `json:"title_prefix,omitempty"`
 }
+
+// maxPrefix é o tamanho máximo do prefixo dos títulos, em caracteres.
+const maxPrefix = 40
 
 var (
 	modelRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._\[\]-]{0,63}$`)
@@ -457,6 +531,9 @@ func (r ChatRequest) options(t *Turn) error {
 	if r.Fork && r.Session == "" {
 		return errors.New("fork precisa de uma conversa de origem")
 	}
+	if utf8.RuneCountInString(r.TitlePrefix) > maxPrefix {
+		return fmt.Errorf("prefixo do título demasiado longo (máximo %d caracteres)", maxPrefix)
+	}
 	if _, err := attachmentBlocks(r.Attachments); err != nil {
 		return err
 	}
@@ -467,6 +544,9 @@ func (r ChatRequest) options(t *Turn) error {
 // agentTools pergunta ao agent que ferramentas oferece. Sem ferramentas (ou
 // com um agent que não as suporta) devolve nil.
 func agentTools(ctx context.Context, lc *link.Conn, scope string) (list json.RawMessage, names []string) {
+	if lc == nil {
+		return nil, nil
+	}
 	lctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	var ask []byte
@@ -484,25 +564,27 @@ func agentTools(ctx context.Context, lc *link.Conn, scope string) (list json.Raw
 }
 
 // turnArgs prepara os argumentos do Claude para um turno: as ferramentas do
-// agent e, com os artefactos ligados, a pasta de artefactos do projeto.
-func (h *Hub) turnArgs(ctx context.Context, lc *link.Conn, scope, projectDir string) (args []string, cleanup func(), n int, err error) {
-	tt := turnTools{lc: lc, scope: scope, connectors: h.cfg.Connectors, local: h.cfg.LocalTools}
+// agent e, com os artefactos ligados, a pasta de artefactos do projeto. sess,
+// se existir, fica com as ferramentas do agent (o controlo remoto redirige-a
+// quando o COMPILOT volta a ligar-se). Sem lc o turno não tem ferramentas do agent.
+func (h *Hub) turnArgs(ctx context.Context, lc *link.Conn, scope, projectDir string, sess *mcpSession) (args []string, cleanup func(), names []string, err error) {
+	tt := turnTools{lc: lc, scope: scope, connectors: h.cfg.Connectors, local: h.cfg.LocalTools, session: sess}
 	tt.remote, tt.names = agentTools(ctx, lc, scope)
 	if h.cfg.Artifacts {
 		tt.artifacts = filepath.Join(projectDir, "artifacts")
 		if err := os.MkdirAll(tt.artifacts, 0o700); err != nil {
-			return nil, nil, 0, err
+			return nil, nil, nil, err
 		}
 	}
 	h.mcpOnce.Do(func() { h.mcp, h.mcpErr = newMCPServer(h.cfg.Log.Printf) })
 	if h.mcpErr != nil {
-		return nil, nil, 0, fmt.Errorf("servidor MCP indisponível: %w", h.mcpErr)
+		return nil, nil, nil, fmt.Errorf("servidor MCP indisponível: %w", h.mcpErr)
 	}
 	args, cleanup, err = h.mcp.mcpArgs(tt)
 	if err != nil {
-		return nil, nil, 0, fmt.Errorf("preparar as ferramentas: %w", err)
+		return nil, nil, nil, fmt.Errorf("preparar as ferramentas: %w", err)
 	}
-	return args, cleanup, len(tt.names), nil
+	return args, cleanup, tt.names, nil
 }
 
 func (h *Hub) chatSend(ctx context.Context, lc *link.Conn, inst string, data []byte, stream func([]byte) error) ([]byte, error) {
@@ -529,6 +611,11 @@ func (h *Hub) chatSend(ctx context.Context, lc *link.Conn, inst string, data []b
 			return nil, errors.New("sessão desconhecida neste projeto")
 		}
 		t.SessionID, t.Resume = s.ID, true
+		// Em controlo remoto a conversa já tem um processo vivo: o pedido vai
+		// para ele (um fork, que cria outra conversa, segue o caminho normal).
+		if lv := h.liveOf(s.ID, inst); lv != nil && !req.Fork {
+			return h.liveChat(ctx, lc, inst, lv, req, stream)
+		}
 	}
 
 	tctx, cancel := context.WithCancel(ctx)
@@ -547,22 +634,16 @@ func (h *Hub) chatSend(ctx context.Context, lc *link.Conn, inst string, data []b
 		h.mu.Unlock()
 	}()
 
-	args, cleanup, nTools, err := h.turnArgs(tctx, lc, req.Scope, p.Dir)
+	args, cleanup, names, err := h.turnArgs(tctx, lc, req.Scope, p.Dir, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer cleanup()
 	t.ExtraArgs = args
-	// Com os artefactos o Claude tem o Read embutido: em vez de correr sem
-	// perguntas, corre em dontAsk, que nega tudo o que não está na lista de
-	// ferramentas autorizadas do turno (onde o Read só entra para a pasta de
-	// artefactos).
-	if h.cfg.Artifacts && t.PermissionMode == "bypassPermissions" {
-		t.PermissionMode = "dontAsk"
-	}
+	h.permissionMode(&t)
 
 	// O agent precisa do id logo no início, para poder cancelar uma sessão nova.
-	first, _ := json.Marshal(map[string]any{"type": "compilot_session", "session_id": t.SessionID, "remote_tools": nTools})
+	first, _ := json.Marshal(map[string]any{"type": "compilot_session", "session_id": t.SessionID, "remote_tools": len(names)})
 	stream(first)
 
 	start := time.Now()
@@ -577,11 +658,21 @@ func (h *Hub) chatSend(ctx context.Context, lc *link.Conn, inst string, data []b
 		h.cfg.Log.Printf("turno falhou: projeto=%s sessão=%s: %v", p.Name, t.SessionID, err)
 		return nil, err
 	}
-	if err := h.cfg.Store.TouchSession(res.SessionID, p.ID, req.Prompt); err != nil {
+	if err := h.cfg.Store.TouchSessionPrefixed(res.SessionID, p.ID, req.Prompt, req.TitlePrefix); err != nil {
 		h.cfg.Log.Printf("gravar índice: %v", err)
 	}
 	h.cfg.Log.Printf("turno: projeto=%s sessão=%s modelo=%s esforço=%s modo=%s anexos=%d fork=%v dur=%s erro=%v", p.Name, res.SessionID, orDefault(t.Model), orDefault(t.Effort), t.PermissionMode, len(t.Attachments), t.Fork, time.Since(start).Round(time.Millisecond), res.IsError)
 	return reply(res)
+}
+
+// permissionMode: com os artefactos o Claude tem o Read embutido. Em vez de
+// correr sem perguntas, corre em dontAsk, que nega tudo o que não está na
+// lista de ferramentas autorizadas do turno (onde o Read só entra para a pasta
+// de artefactos).
+func (h *Hub) permissionMode(t *Turn) {
+	if h.cfg.Artifacts && t.PermissionMode == "bypassPermissions" {
+		t.PermissionMode = "dontAsk"
+	}
 }
 
 func orDefault(s string) string {
@@ -602,6 +693,11 @@ func (h *Hub) chatCancel(inst string, data []byte) ([]byte, error) {
 	rt, ok := h.running[req.Session]
 	h.mu.Unlock()
 	if !ok || rt.instance != inst {
+		// Um pedido feito no telemóvel não passa por aqui: para-o no processo vivo.
+		if lv := h.liveOf(req.Session, inst); lv != nil && lv.isBusy() {
+			lv.interrupt()
+			return reply(map[string]bool{"cancelled": true})
+		}
 		return reply(map[string]bool{"cancelled": false})
 	}
 	rt.cancel()
@@ -625,6 +721,14 @@ func (h *Hub) chatInject(inst string, data []byte) ([]byte, error) {
 	}
 	if strings.TrimSpace(req.Prompt) == "" {
 		return nil, errors.New("pedido vazio")
+	}
+	// Em controlo remoto o stdin está sempre aberto: a mensagem segue sempre.
+	if lv := h.liveOf(req.Session, inst); lv != nil {
+		if err := lv.send(req.Prompt, req.Attachments, NewSessionID()); err != nil {
+			return nil, err
+		}
+		h.cfg.Log.Printf("mensagem a meio do turno (controlo remoto): sessão=%s anexos=%d", req.Session, len(req.Attachments))
+		return reply(map[string]bool{"accepted": true})
 	}
 	h.mu.Lock()
 	rt, ok := h.running[req.Session]

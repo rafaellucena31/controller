@@ -206,10 +206,19 @@ type Server struct {
 	token        string
 	orch         *orchestrator.Manager
 
-	mu    sync.Mutex
-	lc    *link.Conn
-	admin *adminBridge
-	subs  map[*uiConn]struct{}
+	mu     sync.Mutex
+	lc     *link.Conn
+	admin  *adminBridge
+	subs   map[*uiConn]struct{}
+	remote map[string]func() // conversa em controlo remoto -> liberta o bilhete das ferramentas
+	// prefix vai à frente do título das conversas novas (definições do COMPILOT).
+	prefix string
+}
+
+func (s *Server) titlePrefix() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.prefix
 }
 
 func event(name string, v any) uiOut {
@@ -480,6 +489,17 @@ func (s *Server) handle(u *uiConn, m uiMsg) {
 	case "tool.roots":
 		ok(s.roots())
 		return
+	case "ui.prefix":
+		// O prefixo dos títulos: a interface manda-o ao ligar e quando muda.
+		var p struct {
+			Prefix string `json:"prefix"`
+		}
+		json.Unmarshal(m.Params, &p)
+		s.mu.Lock()
+		s.prefix = strings.TrimSpace(p.Prefix)
+		s.mu.Unlock()
+		ok(map[string]string{"prefix": s.titlePrefix()})
+		return
 	}
 	if orchestrator.Handles(m.Method) {
 		res, err := s.orch.Handle(u.ctx, m.Method, m.Params, func(v any) {
@@ -503,6 +523,38 @@ func (s *Server) handle(u *uiConn, m uiMsg) {
 		defer release()
 		m.Params = params
 	}
+	// O controlo remoto mantém um processo vivo no hub: o bilhete das
+	// ferramentas dura até ele ser desligado (ou até outro o substituir).
+	keep := func([]byte) {}
+	if m.Method == "remote.set" {
+		var p struct {
+			Session string `json:"session"`
+			Enabled bool   `json:"enabled"`
+		}
+		json.Unmarshal(m.Params, &p)
+		release := func() {}
+		if p.Enabled {
+			params, rel, err := s.scopeChat(m.Params)
+			if err != nil {
+				fail(err)
+				return
+			}
+			m.Params, release = params, rel
+		}
+		keep = func(out []byte) {
+			var r struct {
+				Enabled bool `json:"enabled"`
+			}
+			if out == nil || json.Unmarshal(out, &r) != nil || !r.Enabled {
+				release()
+				if !p.Enabled {
+					s.keepScope(p.Session, nil)
+				}
+				return
+			}
+			s.keepScope(p.Session, release)
+		}
+	}
 
 	// Tudo o resto é um método do hub, reencaminhado tal como está.
 	s.mu.Lock()
@@ -517,6 +569,7 @@ func (s *Server) handle(u *uiConn, m uiMsg) {
 			u.send(uiOut{ID: m.ID, Chunk: chunk})
 		}
 	})
+	keep(out)
 	if err != nil {
 		fail(err)
 		return
@@ -525,6 +578,25 @@ func (s *Server) handle(u *uiConn, m uiMsg) {
 		out = []byte("null")
 	}
 	u.send(uiOut{ID: m.ID, Result: out, Done: true})
+}
+
+// keepScope guarda o bilhete das ferramentas de uma conversa em controlo
+// remoto e liberta o anterior. release nil só liberta.
+func (s *Server) keepScope(session string, release func()) {
+	s.mu.Lock()
+	if s.remote == nil {
+		s.remote = map[string]func(){}
+	}
+	old := s.remote[session]
+	if release == nil {
+		delete(s.remote, session)
+	} else {
+		s.remote[session] = release
+	}
+	s.mu.Unlock()
+	if old != nil {
+		old()
+	}
 }
 
 func (s *Server) roots() []string {
@@ -542,6 +614,9 @@ func (s *Server) chat(ctx context.Context, req hub.ChatRequest, onEvent func([]b
 	s.mu.Unlock()
 	if lc == nil {
 		return hub.TurnResult{}, errors.New("sem ligação ao hub: liga-te ao relay e retoma o plano")
+	}
+	if req.TitlePrefix == "" {
+		req.TitlePrefix = s.titlePrefix()
 	}
 	data, err := json.Marshal(req)
 	if err != nil {
@@ -594,6 +669,9 @@ func (s *Server) scopeChat(params json.RawMessage) (json.RawMessage, func(), err
 	delete(req, "write")
 	delete(req, "root")
 	delete(req, "scope") // os bilhetes são emitidos aqui, não pela interface
+	if p := s.titlePrefix(); p != "" {
+		req["title_prefix"], _ = json.Marshal(p)
+	}
 
 	base := s.Target.Tools
 	if base == nil {

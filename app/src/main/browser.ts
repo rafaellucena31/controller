@@ -15,7 +15,7 @@ import { app, BrowserWindow, ipcMain, session, shell, WebContentsView, type Sess
 import { spawn, type ChildProcess } from 'node:child_process';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { ARTIFACT_URL_RE, type ArtifactNote, type ArtifactNotes, type BrowserState, type TunnelState } from '../shared';
+import { ARTIFACT_URL_RE, type BrowserState, type TunnelState } from '../shared';
 
 export interface BrowserDeps {
   /** Caminho do controller-agent. */
@@ -23,8 +23,6 @@ export interface BrowserDeps {
   /** Argumentos e ambiente para ligar ao hub, ou o motivo para não poder. */
   linkArgs(): { args: string[]; env: NodeJS.ProcessEnv } | { error: string };
   log(line: string): void;
-  /** Põe as notas de uma página na caixa de texto da conversa. */
-  toChat(n: ArtifactNotes): void;
   /** Abre a cópia do artefacto guardada no hub (a janela sem rede). */
   openCopy(url: string): void;
 }
@@ -50,44 +48,7 @@ let tunnelError = '';
 let note = '';
 let pendingUrl = '';
 let ses: Session | null = null;
-let annotate = false; // camada de notas ligada nas páginas
-const pageNotes = new Map<string, ArtifactNote[]>(); // por página (sem #)
 const popups = new Set<number>(); // janelas abertas pelas páginas (logins)
-
-const pageKey = (url: string) => url.split('#')[0];
-const currentUrl = () => (view && !view.webContents.isDestroyed() ? view.webContents.getURL() : '');
-
-function notesHere(): ArtifactNote[] {
-  const k = pageKey(currentUrl());
-  let n = pageNotes.get(k);
-  if (!n) pageNotes.set(k, (n = []));
-  return n;
-}
-
-/** Envia para todas as frames da página (os iframes também têm a camada). */
-function toFrames(channel: string, data: unknown): void {
-  const wc = view?.webContents;
-  if (!wc || wc.isDestroyed()) return;
-  for (const f of wc.mainFrame.framesInSubtree) {
-    try {
-      f.send(channel, data);
-    } catch {
-      // a frame foi-se entretanto
-    }
-  }
-}
-
-function sendNotes(): void {
-  const wc = view?.webContents;
-  if (wc && !wc.isDestroyed()) wc.mainFrame.send('bpage:notes', notesHere());
-  push();
-}
-
-function setAnnotate(on: boolean): void {
-  annotate = on;
-  toFrames('bpage:mode', on);
-  push();
-}
 
 function browserSession(): Session {
   if (ses) return ses;
@@ -219,8 +180,6 @@ function state(): BrowserState {
     tunnel,
     error: tunnelError,
     note,
-    annotate,
-    notes: notesHere().length,
     artifact: ARTIFACT_URL_RE.test(url) || ARTIFACT_URL_RE.test(pendingUrl),
   };
 }
@@ -276,8 +235,6 @@ function keys(input: Electron.Input): boolean {
 
 /** Abre o browser (ou traz a janela para a frente) e navega para url, se houver. */
 export function openBrowser(url?: string): void {
-  // Um artefacto abre com as notas ligadas: é para isso que se abre.
-  if (url && ARTIFACT_URL_RE.test(url)) setAnnotate(true);
   if (win && !win.isDestroyed()) {
     if (win.isMinimized()) win.restore();
     win.focus();
@@ -304,8 +261,6 @@ export function openBrowser(url?: string): void {
   win.removeMenu();
   const pagePrefs = {
     session: s,
-    preload: join(__dirname, 'browser-page-preload.js'),
-    nodeIntegrationInSubFrames: true, // a camada de notas também corre nos iframes
     contextIsolation: true,
     nodeIntegration: false,
     sandbox: true,
@@ -370,7 +325,6 @@ export function openBrowser(url?: string): void {
   w.on('page-title-updated', (e) => e.preventDefault());
   wc.on('page-title-updated', (_e, title) => w.setTitle(`${title || 'Browser'} — COMPILOT`));
   w.on('closed', () => {
-    annotate = false;
     win = null;
     view = null;
     pendingUrl = '';
@@ -417,40 +371,9 @@ export function initBrowser(d: BrowserDeps): void {
     else if (cmd === 'stop') wc.stop();
     else if (cmd === 'retry') void startProxy().then(() => tunnel === 'up' && wc.getURL() && wc.reload());
     else if (cmd === 'focus-page') wc.focus();
-    else if (cmd === 'notes') setAnnotate(!annotate);
     else if (cmd === 'copy') {
       const u = ARTIFACT_URL_RE.test(wc.getURL()) ? wc.getURL() : pendingUrl;
       if (ARTIFACT_URL_RE.test(u)) deps.openCopy(u.match(ARTIFACT_URL_RE)![0]);
     }
-  });
-
-  // Camada de notas das páginas (browser-page-preload), em qualquer frame.
-  const fromView = (e: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent) => !!view && !view.webContents.isDestroyed() && e.sender.id === view.webContents.id;
-  ipcMain.handle('bpage:init', (e) => (fromView(e) ? { enabled: annotate, notes: e.senderFrame === view!.webContents.mainFrame ? notesHere() : [] } : null));
-  ipcMain.on('bpage:quote', (e, q: { id: string; quote: string }) => {
-    if (!fromView(e) || !q || typeof q.id !== 'string' || typeof q.quote !== 'string') return;
-    view!.webContents.mainFrame.send('bpage:pending', { id: q.id.slice(0, 40), quote: q.quote.slice(0, 600) });
-  });
-  ipcMain.on('bpage:save', (e, n: { id: string; quote: string; note: string }) => {
-    if (!fromView(e) || e.senderFrame !== view!.webContents.mainFrame || !n || typeof n.note !== 'string' || !n.note.trim()) return;
-    const list = notesHere();
-    if (list.length >= 200) return;
-    list.push({ quote: String(n.quote ?? '').slice(0, 600), note: n.note.trim().slice(0, 4000) });
-    if (n.id) toFrames('bpage:saved', String(n.id));
-    sendNotes();
-  });
-  ipcMain.on('bpage:delete', (e, i: number) => {
-    if (!fromView(e) || e.senderFrame !== view!.webContents.mainFrame || !Number.isInteger(i)) return;
-    notesHere().splice(i, 1);
-    sendNotes();
-  });
-  ipcMain.on('bpage:send', (e) => {
-    if (!fromView(e) || e.senderFrame !== view!.webContents.mainFrame) return;
-    const list = notesHere();
-    if (!list.length) return;
-    const url = currentUrl();
-    deps.toChat({ url, title: view!.webContents.getTitle(), notes: list.slice(), kind: ARTIFACT_URL_RE.test(url) ? 'artifact' : 'page' });
-    list.length = 0;
-    sendNotes();
   });
 }

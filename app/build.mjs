@@ -9,7 +9,7 @@ const common = { bundle: true, sourcemap: true, logLevel: 'info' };
 
 await build({
   ...common,
-  entryPoints: { main: 'src/main/main.ts', preload: 'src/main/preload.ts', 'viewer-preload': 'src/main/viewer-preload.ts', 'browser-preload': 'src/main/browser-preload.ts', 'browser-page-preload': 'src/main/browser-page-preload.ts' },
+  entryPoints: { main: 'src/main/main.ts', preload: 'src/main/preload.ts', 'browser-preload': 'src/main/browser-preload.ts' },
   outdir: 'build',
   platform: 'node',
   format: 'cjs',

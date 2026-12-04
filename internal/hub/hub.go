@@ -71,6 +71,7 @@ type runningTurn struct {
 	cancel   context.CancelFunc
 	instance string
 	project  string
+	inbox    *Inbox // mensagens enviadas a meio do turno
 }
 
 // peer é o que o hub sabe de uma ligação. A instância é dita uma vez, em
@@ -216,6 +217,7 @@ func (h *Hub) ServeConn(c net.Conn) {
 		return h.chatSend(ctx, lc, pr.Instance(), data, stream)
 	})
 	lc.Handle("chat.cancel", with(h.chatCancel))
+	lc.Handle("chat.inject", with(h.chatInject))
 	lc.Handle("artifact.list", with(h.artifactList))
 	lc.Handle("artifact.files", with(h.artifactFiles))
 	lc.Handle("artifact.file", with(h.artifactFile))
@@ -536,7 +538,8 @@ func (h *Hub) chatSend(ctx context.Context, lc *link.Conn, inst string, data []b
 		h.mu.Unlock()
 		return nil, errors.New("esta sessão já tem um pedido em curso")
 	}
-	h.running[t.SessionID] = runningTurn{cancel: cancel, instance: inst, project: p.ID}
+	t.Inbox = &Inbox{}
+	h.running[t.SessionID] = runningTurn{cancel: cancel, instance: inst, project: p.ID, inbox: t.Inbox}
 	h.mu.Unlock()
 	defer func() {
 		h.mu.Lock()
@@ -603,4 +606,38 @@ func (h *Hub) chatCancel(inst string, data []byte) ([]byte, error) {
 	}
 	rt.cancel()
 	return reply(map[string]bool{"cancelled": true})
+}
+
+// InjectRequest é uma mensagem para o turno em curso numa conversa.
+type InjectRequest struct {
+	Session     string       `json:"session"`
+	Prompt      string       `json:"prompt"`
+	Attachments []Attachment `json:"attachments,omitempty"`
+}
+
+// chatInject entrega uma mensagem ao turno em curso, como na CLI interativa:
+// o Claude lê-a na pausa seguinte. accepted=false (sem erro) quando o turno já
+// não a aceita; a interface põe-na então na fila para o pedido seguinte.
+func (h *Hub) chatInject(inst string, data []byte) ([]byte, error) {
+	var req InjectRequest
+	if err := decode(data, &req); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(req.Prompt) == "" {
+		return nil, errors.New("pedido vazio")
+	}
+	h.mu.Lock()
+	rt, ok := h.running[req.Session]
+	h.mu.Unlock()
+	if !ok || rt.instance != inst || rt.inbox == nil {
+		return reply(map[string]bool{"accepted": false})
+	}
+	if err := rt.inbox.Send(req.Prompt, req.Attachments); err != nil {
+		if errors.Is(err, ErrInboxClosed) {
+			return reply(map[string]bool{"accepted": false})
+		}
+		return nil, err // anexo inválido, por exemplo
+	}
+	h.cfg.Log.Printf("mensagem a meio do turno: sessão=%s anexos=%d", req.Session, len(req.Attachments))
+	return reply(map[string]bool{"accepted": true})
 }

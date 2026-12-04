@@ -3,13 +3,14 @@
 //
 // O agent arranca com a app, mas NÃO se liga ao relay: isso só acontece quando
 // o utilizador carrega em "Ligar" na interface.
-import { app, BrowserWindow, dialog, ipcMain, protocol, safeStorage, session, shell, type IpcMainEvent, type IpcMainInvokeEvent } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, protocol, safeStorage, session, type IpcMainEvent, type IpcMainInvokeEvent } from 'electron';
 import { spawn, execFile, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { browserSettingsChanged, initBrowser, openBrowser, stopBrowser } from './browser';
+import type { ArtifactNotes } from '../shared';
 import type { AgentState, ArtifactNote, ArtifactPayload, CopilotInfo, Executor, PublicSettings, SettingsPatch } from '../shared';
 
 interface StoredSettings {
@@ -251,7 +252,6 @@ function detectCopilot(): Promise<CopilotInfo> {
 // página corre; o que depende do claude.ai (dados, conectores) não.
 
 const ART_SCHEME = 'compilot-art';
-const artifactUrlRe = /^https:\/\/claude\.ai\/(?:code\/)?artifact\/[A-Za-z0-9-]{8,64}/;
 protocol.registerSchemesAsPrivileged([{ scheme: ART_SCHEME, privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true } }]);
 
 interface Viewer {
@@ -351,11 +351,10 @@ function createWindow(): void {
   });
   win.removeMenu();
   win.loadFile(join(__dirname, 'index.html'));
-  // Ligações nas respostas do Claude abrem no browser, nunca dentro da app.
+  // Ligações nas respostas do Claude (artefactos incluídos) abrem no browser
+  // do COMPILOT, que navega pelo hub: nunca na rede local.
   win.webContents.setWindowOpenHandler(({ url }) => {
-    // Os artefactos abrem na janela do COMPILOT, que os vai buscar ao hub.
-    if (artifactUrlRe.test(url)) win?.webContents.send('artifact:open', url);
-    else if (/^https?:\/\//i.test(url)) shell.openExternal(url);
+    if (/^https?:\/\//i.test(url)) openBrowser(url);
     return { action: 'deny' };
   });
   win.webContents.on('will-navigate', (e) => e.preventDefault());
@@ -413,7 +412,19 @@ if (!app.requestSingleInstanceLock()) {
       return text;
     });
 
-    initBrowser({ agentPath, linkArgs, log: pushLog });
+    const toMain = (channel: string, data: unknown) => {
+      if (!win) return;
+      win.webContents.send(channel, data);
+      if (win.isMinimized()) win.restore();
+      win.focus();
+    };
+    initBrowser({
+      agentPath,
+      linkArgs,
+      log: pushLog,
+      toChat: (n: ArtifactNotes) => toMain('artifact:notes', n),
+      openCopy: (url) => toMain('artifact:open', url),
+    });
     ipcMain.handle('browser:open', (_e, url?: string) => openBrowser(typeof url === 'string' ? url : undefined));
     ipcMain.handle('artifact:show', (_e, a: ArtifactPayload) => showArtifact(a));
     // Pedidos da janela do artefacto (do seu preload).

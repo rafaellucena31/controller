@@ -74,7 +74,12 @@ export interface ArtifactNotes {
   url: string;
   title: string;
   notes: ArtifactNote[];
+  /** "artifact" (omissão): pede ao Claude para corrigir e republicar; "page": uma página qualquer. */
+  kind?: 'artifact' | 'page';
 }
+
+/** Link de um artefacto do claude.ai. */
+export const ARTIFACT_URL_RE = /^https:\/\/claude\.ai\/(?:code\/)?artifact\/[A-Za-z0-9-]{8,64}/;
 
 export interface CompilotApi {
   getSettings(): Promise<PublicSettings>;
@@ -89,7 +94,7 @@ export interface CompilotApi {
   onLog(cb: (line: string) => void): () => void;
   /** Abre (ou atualiza) a janela de um artefacto. */
   showArtifact(a: ArtifactPayload): Promise<void>;
-  /** Carregou-se num link de artefacto numa resposta. */
+  /** Pediu-se a cópia offline de um artefacto (a janela sem rede). */
   onArtifactOpen(cb: (url: string) => void): () => void;
   /** A janela de um artefacto enviou anotações para a conversa. */
   onArtifactNotes(cb: (n: ArtifactNotes) => void): () => void;
@@ -114,12 +119,18 @@ export interface BrowserState {
   error: string;
   /** Aviso do momento (página que não abriu, transferência). */
   note: string;
+  /** Camada de notas ligada. */
+  annotate: boolean;
+  /** Notas guardadas para a página atual. */
+  notes: number;
+  /** A página é um artefacto do claude.ai (há cópia offline possível). */
+  artifact: boolean;
 }
 
 export interface BrowserBarApi {
   state(): Promise<BrowserState | null>;
   go(text: string): void;
-  cmd(c: 'back' | 'forward' | 'reload' | 'stop' | 'retry' | 'focus-page'): void;
+  cmd(c: 'back' | 'forward' | 'reload' | 'stop' | 'retry' | 'focus-page' | 'notes' | 'copy'): void;
   onState(cb: (s: BrowserState) => void): () => void;
   onFocusAddress(cb: () => void): () => void;
 }

@@ -30,6 +30,8 @@ type Turn struct {
 	Effort         string // vazio = o esforço por omissão
 	PermissionMode string // vazio = o modo por omissão
 	Attachments    []Attachment
+	// Inbox, se existir, recebe as mensagens enviadas enquanto o turno corre.
+	Inbox *Inbox
 }
 
 // Attachment é um ficheiro que acompanha o pedido: imagem, PDF ou texto.
@@ -138,22 +140,14 @@ func (c ClaudeCLI) Run(ctx context.Context, t Turn, emit func([]byte)) (TurnResu
 		args = append(args, "--permission-mode", t.PermissionMode)
 	}
 
-	// O pedido vai por stdin: sem problemas de aspas nem de tamanho. Com anexos
-	// vai como uma mensagem estruturada (texto + imagens/documentos).
-	var stdin io.Reader = strings.NewReader(t.Prompt)
-	if len(t.Attachments) > 0 {
-		blocks, err := attachmentBlocks(t.Attachments)
-		if err != nil {
-			return TurnResult{}, err
-		}
-		blocks = append(blocks, map[string]any{"type": "text", "text": t.Prompt})
-		msg, err := json.Marshal(map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": blocks}})
-		if err != nil {
-			return TurnResult{}, err
-		}
-		args = append(args, "--input-format", "stream-json")
-		stdin = bytes.NewReader(append(msg, '\n'))
+	// O pedido vai por stdin, como mensagem stream-json (texto + anexos): sem
+	// problemas de aspas nem de tamanho. Com um Inbox o stdin fica aberto até ao
+	// primeiro resultado, para as mensagens enviadas a meio do turno.
+	first, err := userMessage(t.Prompt, t.Attachments)
+	if err != nil {
+		return TurnResult{}, err
 	}
+	args = append(args, "--input-format", "stream-json")
 	args = append(args, t.ExtraArgs...)
 
 	cmd := exec.CommandContext(ctx, resolveBin(bin), args...)
@@ -161,7 +155,10 @@ func (c ClaudeCLI) Run(ctx context.Context, t Turn, emit func([]byte)) (TurnResu
 	if len(c.Env) > 0 {
 		cmd.Env = append(os.Environ(), c.Env...)
 	}
-	cmd.Stdin = stdin
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return TurnResult{}, err
+	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	stdout, err := cmd.StdoutPipe()
@@ -172,6 +169,23 @@ func (c ClaudeCLI) Run(ctx context.Context, t Turn, emit func([]byte)) (TurnResu
 	if err := cmd.Start(); err != nil {
 		return TurnResult{}, fmt.Errorf("não foi possível lançar o Claude (%s): %w", bin, err)
 	}
+	inbox := t.Inbox
+	if inbox == nil {
+		inbox = &Inbox{}
+	}
+	defer inbox.Close()
+	go func() {
+		// Numa goroutine: um anexo grande não pode bloquear a leitura do stdout.
+		if _, err := stdin.Write(first); err != nil {
+			stdin.Close()
+			return
+		}
+		if t.Inbox != nil {
+			inbox.open(stdin)
+		} else {
+			stdin.Close()
+		}
+	}()
 
 	res := TurnResult{SessionID: t.SessionID}
 	gotResult := false
@@ -201,6 +215,9 @@ func (c ClaudeCLI) Run(ctx context.Context, t Turn, emit func([]byte)) (TurnResu
 				}
 			}
 			if ev.Type == "result" {
+				// Fim do turno: não aceita mais mensagens. As que já foram escritas
+				// ainda são tratadas e dão outro resultado; fica o último.
+				inbox.Close()
 				gotResult = true
 				res.Text, res.IsError = ev.Result, ev.IsError
 				if ev.SessionID != "" {

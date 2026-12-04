@@ -182,7 +182,8 @@ const COMMANDS: { cmd: string; help: string }[] = [
   { cmd: '/copilot', help: 'liga ou desliga o Copilot como executor nesta conversa' },
   { cmd: '/fork', help: 'continua esta conversa numa cópia nova' },
   { cmd: '/new', help: 'começa uma conversa nova' },
-  { cmd: '/artefacto', help: 'mostra um artefacto do claude.ai pelo hub: /artefacto <link>' },
+  { cmd: '/artefacto', help: 'abre um artefacto do claude.ai no browser, pelo hub: /artefacto <link>' },
+  { cmd: '/copia', help: 'abre a cópia de um artefacto guardada no hub, sem rede: /copia <link>' },
   { cmd: '/browser', help: 'abre o browser que navega pelo hub: /browser [endereço]' },
 ];
 
@@ -203,6 +204,9 @@ function Composer(p: {
   onArtifact: (url: string) => void;
   /** Texto posto na caixa de fora (ex.: anotações de um artefacto); seq muda a cada vez. */
   inject: { text: string; seq: number } | null;
+  /** Pedidos desta conversa à espera da resposta atual. */
+  queue: { id: number; prompt: string; files: number }[];
+  onUnqueue: (id: number) => void;
 }) {
   const [draft, setDraft] = useState('');
   const [atts, setAtts] = useState<Att[]>([]);
@@ -305,6 +309,11 @@ function Composer(p: {
       case '/artefacto':
       case '/artifact':
         if (!arg) setNote('Usa: /artefacto <link do artefacto no claude.ai>');
+        else void api.openBrowser(arg);
+        return true;
+      case '/copia':
+      case '/cópia':
+        if (!arg) setNote('Usa: /copia <link do artefacto no claude.ai>');
         else p.onArtifact(arg);
         return true;
       case '/browser':
@@ -322,7 +331,7 @@ function Composer(p: {
       setDraft('');
       return;
     }
-    if (p.disabled || p.busy || (!text && atts.length === 0)) return;
+    if (p.disabled || (!text && atts.length === 0)) return;
     p.onSend(text || 'Vê os anexos.', atts);
     setDraft('');
     setAtts([]);
@@ -340,6 +349,20 @@ function Composer(p: {
 
   return (
     <div className="composer">
+      {p.queue.length > 0 && (
+        <div className="queue" title="Seguem por ordem, cada um quando a resposta anterior acabar">
+          {p.queue.map((q, i) => (
+            <div key={q.id} className="queued">
+              <span className="muted">{i === 0 ? 'A seguir' : 'Na fila'}</span>
+              <span className="queued-text">{q.prompt}</span>
+              {q.files > 0 && <span className="muted">+{q.files} anexo{q.files === 1 ? '' : 's'}</span>}
+              <button className="link" title="Tirar da fila" onClick={() => p.onUnqueue(q.id)}>
+                ×
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
       {suggestions.length > 0 && (
         <div className="suggest">
           {suggestions.map((c) => (
@@ -443,12 +466,18 @@ function Composer(p: {
             Copilot executa
           </label>
           <span className="note">{note}</span>
-          {p.busy ? (
-            <button className="send stop" title="Parar" onClick={p.onCancel}>
+          {p.busy && (
+            <button className="send stop" title="Parar o pedido desta conversa" onClick={p.onCancel}>
               ■
             </button>
-          ) : (
-            <button className="send" title="Enviar (Enter)" onClick={submit} disabled={p.disabled || (draft.trim() === '' && atts.length === 0)}>
+          )}
+          {(!p.busy || draft.trim() !== '' || atts.length > 0) && (
+            <button
+              className="send"
+              title={p.busy ? 'Enviar já (Enter): o COMPILOT lê na próxima pausa do pedido em curso' : 'Enviar (Enter)'}
+              onClick={submit}
+              disabled={p.disabled || (draft.trim() === '' && atts.length === 0)}
+            >
               ↑
             </button>
           )}
@@ -642,6 +671,57 @@ function fmtWhen(iso: string): string {
   return sameDay ? d.toLocaleTimeString('pt-PT', { hour: '2-digit', minute: '2-digit' }) : d.toLocaleDateString('pt-PT', { day: '2-digit', month: 'short' });
 }
 
+/** Pedido à espera de vez numa conversa; leva as opções do momento em que foi escrito. */
+interface Queued {
+  id: number;
+  prompt: string;
+  atts: Att[];
+  fork: string | null;
+  workflow: boolean;
+  options: ChatOptions;
+  folder: string;
+}
+
+/** Estado de uma conversa nesta janela. */
+interface Chat {
+  project: string;
+  title: string; // para a lista, enquanto o hub ainda não a conhece
+  msgs: Msg[];
+  busy: boolean;
+  hubSession: string | null; // a sessão do hub com o pedido em curso (para o Parar)
+  queue: Queued[];
+  /** O pedido em curso aceita mensagens a meio (chat normal; um plano não). */
+  canInject: boolean;
+  /** Mensagem a caminho do pedido em curso (id do Queued), à espera da resposta do hub. */
+  injecting: number | null;
+}
+
+const NO_MSGS: Msg[] = [];
+let keySeq = 0;
+/** Chave provisória de uma conversa que ainda não tem id no hub. */
+const newKey = () => `~${++keySeq}`;
+const isTemp = (k: string) => k.startsWith('~');
+const newChat = (project: string, title = ''): Chat => ({ project, title, msgs: [], busy: false, hubSession: null, queue: [], canInject: false, injecting: null });
+
+/** Separa a resposta em curso: a mensagem enviada a meio fica a seguir ao que já chegou. */
+function splitForInject(msgs: Msg[], shown: Msg): Msg[] {
+  const out = msgs.slice();
+  const i = out.length - 1;
+  if (i >= 0 && out[i].role === 'assistant') out[i] = { ...out[i], streaming: false };
+  return [...out, shown, { role: 'assistant', parts: [], streaming: true }];
+}
+
+/** Desfaz splitForInject (o hub recusou): o que entretanto chegou volta à resposta anterior. */
+function unsplitInject(msgs: Msg[], shown: Msg): Msg[] {
+  const at = msgs.lastIndexOf(shown);
+  if (at < 1 || msgs[at - 1].role !== 'assistant') return msgs.filter((m) => m !== shown);
+  const prev = msgs[at - 1];
+  const next = msgs[at + 1];
+  const merged: Msg = next?.role === 'assistant' ? { ...prev, parts: [...prev.parts, ...next.parts], streaming: next.streaming, error: next.error } : prev;
+  return [...msgs.slice(0, at - 1), merged, ...msgs.slice(next?.role === 'assistant' ? at + 2 : at + 1)];
+}
+const short = (t: string, n = 60) => (t.length > n ? t.slice(0, n) + '…' : t);
+
 function App() {
   const [settings, setSettings] = useState<PublicSettings | null>(null);
   const [agent, setAgent] = useState<AgentState>({ running: false });
@@ -655,9 +735,13 @@ function App() {
   const [projectId, setProjectId] = useState<string | null>(null);
   const [sessions, setSessions] = useState<Session[]>([]);
   const [sessionId, setSessionId] = useState<string | null>(null);
-  const [messages, setMessages] = useState<Msg[]>([]);
+  const [draftKey, setDraftKey] = useState(newKey); // conversa nova (ou fork) ainda sem id no hub
   const [loadingHistory, setLoadingHistory] = useState(false);
-  const [busy, setBusy] = useState(false);
+  // Cada conversa guarda as suas mensagens, se tem um pedido a correr e a fila.
+  // Vive num ref (os pedidos escrevem nele mesmo com outra conversa aberta);
+  // chatsVer só serve para redesenhar.
+  const chats = useRef(new Map<string, Chat>());
+  const [, setChatsVer] = useState(0);
   const [options, setOptionsState] = useState<ChatOptions>(loadOptions);
   const [forkOf, setForkOf] = useState<string | null>(null); // conversa de origem do próximo pedido
   const [newProject, setNewProject] = useState<string | null>(null);
@@ -684,11 +768,23 @@ function App() {
   }, []);
 
   const view = useRef(0); // muda sempre que o utilizador troca de conversa
-  const turnSession = useRef<string | null>(null);
   const projectRef = useRef<string | null>(null);
   const scroller = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   projectRef.current = projectId;
+  const viewKey = sessionId ?? draftKey;
+  const viewKeyRef = useRef(viewKey);
+  viewKeyRef.current = viewKey;
+  const current = chats.current.get(viewKey);
+  const messages = current?.msgs ?? NO_MSGS;
+  const busy = !!current?.busy;
+
+  const patchChat = useCallback((key: string, fn: (c: Chat) => Chat) => {
+    const c = chats.current.get(key);
+    if (!c) return;
+    chats.current.set(key, fn(c));
+    setChatsVer((n) => n + 1);
+  }, []);
 
   const fail = useCallback((e: unknown) => setToast(errText(e)), []);
   const [inject, setInject] = useState<{ text: string; seq: number } | null>(null);
@@ -740,7 +836,11 @@ function App() {
     });
     const offNotes = api.onArtifactNotes((n: ArtifactNotes) => {
       const lines = n.notes.map((x, i) => (x.quote ? `${i + 1}. No trecho «${x.quote}»: ${x.note}` : `${i + 1}. ${x.note}`));
-      const text = `Anotações ao artefacto ${n.title ? `«${n.title}» ` : ''}(${n.url}):\n\n${lines.join('\n')}\n\nCorrige o artefacto conforme estas notas e republica-o no mesmo link.`;
+      const name = n.title ? `«${n.title}» ` : '';
+      const text =
+        n.kind === 'page'
+          ? `Anotações à página ${name}(${n.url}):\n\n${lines.join('\n')}`
+          : `Anotações ao artefacto ${name}(${n.url}):\n\n${lines.join('\n')}\n\nCorrige o artefacto conforme estas notas e republica-o no mesmo link.`;
       setInject((p) => ({ text, seq: (p?.seq ?? 0) + 1 }));
     });
     return () => {
@@ -809,6 +909,12 @@ function App() {
   }, [agent.running, agent.url, agent.token, fail]);
 
   const connected = !!client && link.connected;
+  const connectedRef = useRef(connected);
+  connectedRef.current = connected;
+  // O que ficou na fila sem ligação segue quando ela volta.
+  useEffect(() => {
+    if (connected) drain();
+  }, [connected]);
 
   // Projetos, quando a ligação ao hub fica de pé.
   useEffect(() => {
@@ -886,7 +992,8 @@ function App() {
     }
   }
 
-  function openChat(pid: string, sid: string | null) {
+  /** Abre uma conversa: id do hub, chave provisória (ainda a correr sem id) ou null para uma nova. */
+  function openChat(pid: string, key: string | null) {
     view.current++;
     stick.current = true;
     const v = view.current;
@@ -894,21 +1001,35 @@ function App() {
       setSessions([]);
       setProjectId(pid);
     }
-    setSessionId(sid);
     setShowPlans(false);
-    if (!sid) setWorkflows((w) => (w[''] ? { ...w, '': false } : w));
     setForkOf(null);
-    setMessages([]);
     setLoadingHistory(false);
-    if (!sid || !client) return;
+    if (!key || isTemp(key)) {
+      const k = key ?? newKey();
+      if (!key) setWorkflows((w) => (w[''] ? { ...w, '': false } : w));
+      setSessionId(null);
+      setDraftKey(k);
+      viewKeyRef.current = k;
+      return;
+    }
+    setSessionId(key);
+    viewKeyRef.current = key;
+    const c = chats.current.get(key);
+    // Com um pedido a correr ou na fila, o que está aqui é mais recente do que o histórico do hub.
+    if (c && (c.busy || c.queue.length)) return;
+    chats.current.set(key, { ...(c ?? newChat(pid)), project: pid, msgs: [] });
+    setChatsVer((n) => n + 1);
+    if (!client) return;
     setLoadingHistory(true);
     client
-      .call<HistoryMessage[]>('session.history', { session: sid })
+      .call<HistoryMessage[]>('session.history', { session: key })
       .then((ms) => {
-        if (view.current !== v) return;
+        if (view.current !== v) return; // ao voltar a esta conversa o histórico é pedido de novo
         // Os ficheiros de texto anexados ficam na conversa por extenso: mostra só o nome.
         const tidy = (t: string) => t.replace(/<file name="([^"]*)">\n[\s\S]*?\n<\/file>\s*/g, '[anexo: $1]\n');
-        setMessages((ms ?? []).filter((m) => m.text.trim() !== '').map((m) => textMsg(m.role, m.role === 'user' ? tidy(m.text) : m.text)));
+        const hist = (ms ?? []).filter((m) => m.text.trim() !== '').map((m) => textMsg(m.role, m.role === 'user' ? tidy(m.text) : m.text));
+        // O que foi enviado entretanto fica a seguir ao histórico.
+        patchChat(key, (ch) => ({ ...ch, msgs: [...hist, ...ch.msgs] }));
       })
       .catch((e) => view.current === v && fail(e))
       .finally(() => view.current === v && setLoadingHistory(false));
@@ -934,6 +1055,7 @@ function App() {
     try {
       await client.call('session.delete', { session: s.id });
       setSessions((ss) => ss.filter((x) => x.id !== s.id));
+      chats.current.delete(s.id);
       if (s.id === sessionId) openChat(projectId, null);
     } catch (err) {
       fail(err);
@@ -954,7 +1076,7 @@ function App() {
           setProjectId(null);
           setSessions([]);
           setSessionId(null);
-          setMessages([]);
+          setDraftKey(newKey());
         }
       }
     } catch (err) {
@@ -996,38 +1118,124 @@ function App() {
   function startFork() {
     if (!sessionId || busy) return;
     view.current++;
+    const k = newKey();
     setForkOf(sessionId);
     setSessionId(null);
+    setDraftKey(k);
+    viewKeyRef.current = k;
   }
 
-  async function send(prompt: string, atts: Att[]) {
-    if (!prompt || !client || !connected || !projectId || busy) return;
-    const fork = forkOf;
-    const from = fork ?? sessionId;
-    const v = view.current;
-    const pid = projectId;
-    const inView = () => view.current === v;
-    const update = (fn: (m: Msg) => Msg) => {
-      if (!inView()) return;
-      setMessages((ms) => {
-        const i = ms.length - 1;
-        if (i < 0 || ms[i].role !== 'assistant') return ms;
-        const copy = ms.slice();
-        copy[i] = fn(ms[i]);
-        return copy;
+  /** Ocupada: tem um pedido seu a correr, ou um fork dela ainda corre no hub. */
+  function blocked(key: string): boolean {
+    if (chats.current.get(key)?.busy) return true;
+    for (const c of chats.current.values()) if (c.busy && c.hubSession === key) return true;
+    return false;
+  }
+
+  /** Começa o pedido seguinte de cada conversa que tem fila e está livre. */
+  function drain() {
+    const c = clientRef.current;
+    if (!c || !connectedRef.current) return;
+    for (const [key, ch] of chats.current) {
+      if (ch.queue.length === 0 || ch.injecting !== null || blocked(key)) continue;
+      const [q, ...rest] = ch.queue;
+      chats.current.set(key, { ...ch, queue: rest });
+      void runTurn(c, key, q);
+    }
+    setChatsVer((n) => n + 1);
+  }
+
+  /** Enter na caixa: o pedido entra na fila desta conversa e segue logo se ela estiver livre. */
+  function send(prompt: string, atts: Att[]) {
+    if (!prompt || !client || !connected || !projectId) return;
+    const key = viewKeyRef.current;
+    if (!chats.current.has(key)) chats.current.set(key, newChat(projectId, session?.title ?? ''));
+    const q: Queued = { id: ++keySeq, prompt, atts, fork: forkOf, workflow, options, folder };
+    setForkOf(null);
+    stick.current = true;
+    patchChat(key, (c) => ({ ...c, title: c.title || short(prompt), queue: [...c.queue, q] }));
+    drain();
+    tryInject(key);
+  }
+
+  /**
+   * Com a conversa a correr, entrega a primeira mensagem da fila ao pedido em
+   * curso, como a CLI interativa: o Claude lê-a na pausa seguinte (entre
+   * ferramentas) ou trata-a logo a seguir. Se o hub a recusar (o pedido já
+   * acabou, ou o hub é antigo), volta para a fila e segue como pedido novo.
+   */
+  function tryInject(key: string) {
+    const c = clientRef.current;
+    const ch = chats.current.get(key);
+    if (!c || !ch || !ch.busy || !ch.canInject || !ch.hubSession || ch.injecting !== null) return;
+    const q = ch.queue[0];
+    if (!q || q.workflow || q.fork) return;
+    const shown: Msg = { ...textMsg('user', q.prompt), attachments: q.atts.map((a) => ({ name: a.name, url: a.url })) };
+    patchChat(key, (x) => ({ ...x, injecting: q.id, queue: x.queue.slice(1), msgs: splitForInject(x.msgs, shown) }));
+    // A conversa pode mudar de chave entretanto (um fork ganha o id no fim): procura-a pela mensagem.
+    const where = () => [...chats.current.entries()].find(([, x]) => x.injecting === q.id)?.[0];
+    const req = { session: ch.hubSession, prompt: q.prompt, attachments: q.atts.length ? q.atts.map((a) => ({ name: a.name, media_type: a.mediaType, data: a.data })) : undefined };
+    c.call<{ accepted?: boolean }>('chat.inject', req)
+      .then((r) => !!r?.accepted)
+      .catch(() => false)
+      .then((ok) => {
+        const k = where();
+        if (!k) return;
+        patchChat(k, (x) => (ok ? { ...x, injecting: null } : { ...x, injecting: null, queue: [q, ...x.queue], msgs: unsplitInject(x.msgs, shown) }));
+        if (ok) tryInject(k);
+        drain();
       });
+  }
+
+  function unqueue(id: number) {
+    patchChat(viewKeyRef.current, (c) => ({ ...c, queue: c.queue.filter((q) => q.id !== id) }));
+  }
+
+  async function runTurn(client: AgentClient, key0: string, q: Queued) {
+    const run = { key: key0 }; // muda quando a conversa ganha id no hub
+    const pid = chats.current.get(key0)?.project ?? '';
+    const { prompt, atts, fork, options } = q;
+    const from = fork ?? (isTemp(key0) ? null : key0);
+    const inView = () => viewKeyRef.current === run.key;
+    const patch = (fn: (c: Chat) => Chat) => patchChat(run.key, fn);
+    const update = (fn: (m: Msg) => Msg) =>
+      patch((c) => {
+        const i = c.msgs.length - 1;
+        if (i < 0 || c.msgs[i].role !== 'assistant') return c;
+        const msgs = c.msgs.slice();
+        msgs[i] = fn(c.msgs[i]);
+        return { ...c, msgs };
+      });
+    /** A conversa ganhou id no hub: passa a ser conhecida por ele (e a fila vai com ela). */
+    const rekey = (id: string) => {
+      const old = run.key;
+      const c = chats.current.get(old);
+      if (!id || id === old || !c) return;
+      chats.current.delete(old);
+      chats.current.set(id, c);
+      run.key = id;
+      if (viewKeyRef.current === old) {
+        viewKeyRef.current = id;
+        setSessionId(id);
+        setForkOf(null);
+        if (isTemp(old)) setWorkflows((w) => (w[''] ? saveWorkflows({ ...w, [id]: true, '': false }) : w));
+      }
+      setChatsVer((n) => n + 1);
     };
 
-    stick.current = true;
     const shown: Msg = { ...textMsg('user', prompt), attachments: atts.map((a) => ({ name: a.name, url: a.url })) };
-    setMessages((ms) => [...ms, shown, { role: 'assistant', parts: [], streaming: true }]);
-    setBusy(true);
-    turnSession.current = from;
+    patch((c) => ({ ...c, busy: true, hubSession: from, canInject: !q.workflow, msgs:[...c.msgs, shown, { role: 'assistant', parts: [], streaming: true }] }));
 
     // Conversa com o Copilot como executor: o pedido vira um plano (o COMPILOT
     // planeia nesta mesma conversa) e segue para o ecrã de planos, para aprovar.
-    if (workflow) {
-      const root = folder;
+    const finish = () => {
+      patch((c) => ({ ...c, busy: false, hubSession: null, canInject: false }));
+      if (projectRef.current === pid) loadSessions(pid);
+      drain();
+    };
+
+    if (q.workflow) {
+      const root = q.folder;
       try {
         if (!root) throw new Error('Para o Copilot executar, adiciona nas Definições a pasta do projeto.');
         if (fork) throw new Error('Envia primeiro um pedido normal para criar a cópia; depois liga o Copilot.');
@@ -1035,7 +1243,7 @@ function App() {
           'orch.plan.create',
           { root, project: pid, session: from ?? undefined, request: prompt, model: options.model || undefined, effort: options.effort || undefined, executor: 'copilot' },
           (ev) => {
-            if (ev?.type === 'compilot_session') turnSession.current = ev.session_id;
+            if (ev?.type === 'compilot_session') patch((c) => ({ ...c, hubSession: ev.session_id }));
             else if (ev?.type === 'assistant') {
               for (const b of ev.message?.content ?? []) {
                 if (b?.type === 'tool_use') update((m) => upsertTool(m, b.id, toolName(b.name), toolDetail(b.input)));
@@ -1049,18 +1257,17 @@ function App() {
           streaming: false,
         }));
         if (plan.sessao) {
-          setWorkflows((w) => saveWorkflows({ ...w, [plan.sessao!]: true, '': false }));
-          if (inView()) setSessionId(plan.sessao);
+          setWorkflows((w) => saveWorkflows({ ...w, [plan.sessao!]: true }));
+          rekey(plan.sessao);
         }
         setFocusPlan({ root, id: plan.id });
-        setShowPlans(true);
+        if (inView()) setShowPlans(true);
+        else setToast(`Plano «${plan.titulo}» pronto em Planos, à espera de aprovação.`);
       } catch (e) {
         update((m) => ({ ...m, streaming: false, error: errText(e) }));
         if (!inView()) fail(e);
       } finally {
-        setBusy(false);
-        turnSession.current = null;
-        if (projectRef.current === pid) loadSessions(pid);
+        finish();
       }
       return;
     }
@@ -1074,14 +1281,15 @@ function App() {
       effort: options.effort || undefined,
       mode: options.mode === 'plan' ? 'plan' : 'bypassPermissions',
       write: options.mode === 'bypassPermissions' ? true : undefined,
-      root: folder || undefined,
+      root: q.folder || undefined,
       attachments: atts.length ? atts.map((a) => ({ name: a.name, media_type: a.mediaType, data: a.data })) : undefined,
     };
     try {
       const res = await client.call<TurnResult>('chat.send', req, (ev) => {
         if (ev?.type === 'compilot_session') {
-          turnSession.current = ev.session_id; // num fork ainda é o id de origem; o novo vem no resultado
-          if (inView() && !fork) setSessionId(ev.session_id);
+          patch((c) => ({ ...c, hubSession: ev.session_id })); // num fork é o id de origem; o novo vem no resultado
+          if (!fork) rekey(ev.session_id);
+          tryInject(run.key); // o que foi escrito antes de o hub dar o id
         } else if (ev?.type === 'stream_event') {
           const e = ev.event;
           if (e?.type === 'content_block_delta' && e.delta?.type === 'text_delta') {
@@ -1100,23 +1308,18 @@ function App() {
         const withText = hasText || !res.text ? m : appendText(m, res.text);
         return { ...withText, streaming: false, error: res.is_error ? 'O COMPILOT terminou este pedido com erro.' : undefined };
       });
-      if (inView() && res.session_id) {
-        setWorkflows((w) => (w[''] ? saveWorkflows({ ...w, [res.session_id]: true, '': false }) : w));
-        setSessionId(res.session_id);
-        setForkOf(null);
-      }
+      if (res.session_id) rekey(res.session_id);
     } catch (e) {
       update((m) => ({ ...m, streaming: false, error: errText(e) }));
       if (!inView()) fail(e);
     } finally {
-      setBusy(false);
-      turnSession.current = null;
-      if (projectRef.current === pid) loadSessions(pid);
+      finish();
     }
   }
 
+  /** Para o pedido a correr na conversa aberta; a fila dela continua. */
   function cancel() {
-    const sid = turnSession.current;
+    const sid = chats.current.get(viewKeyRef.current)?.hubSession;
     if (client && sid) client.call('chat.cancel', { session: sid }).catch(fail);
   }
 
@@ -1143,6 +1346,12 @@ function App() {
   const session = sessions.find((s) => s.id === sessionId) ?? null;
   const adminLeft = admin.active && admin.until ? Math.max(0, Math.ceil((new Date(admin.until).getTime() - now) / 60000)) : 0;
   const unconfigured = !!settings && (!settings.relayUrl || !settings.hasToken || !settings.hasPassword);
+
+  // Conversas com pedidos a correr ou na fila, para a lista à esquerda.
+  const active = (c?: Chat) => !!c && (c.busy || c.queue.length > 0);
+  const projectActive = (pid: string) => [...chats.current.values()].some((c) => c.project === pid && active(c));
+  // As conversas novas só aparecem na lista do hub quando o primeiro pedido acaba.
+  const unlisted = [...chats.current.entries()].filter(([k, c]) => c.project === projectId && active(c) && !sessions.some((s) => s.id === k));
 
   let statusClass = 'off';
   let statusText = 'Desligado';
@@ -1222,23 +1431,32 @@ function App() {
                 <div className="row">
                   <button className={'item project-name' + (p.id === projectId ? ' sel' : '')} onClick={() => openChat(p.id, null)}>
                     {p.name}
+                    {p.id !== projectId && projectActive(p.id) && <span className="running" title="Tem conversas a correr" />}
                   </button>
-                  <button className="del" disabled={!connected || (busy && p.id === projectId)} onClick={() => deleteProject(p)} title="Remover o projeto e as suas conversas" aria-label={`Remover o projeto ${p.name}`}>
+                  <button className="del" disabled={!connected || projectActive(p.id)} onClick={() => deleteProject(p)} title="Remover o projeto e as suas conversas" aria-label={`Remover o projeto ${p.name}`}>
                     ×
                   </button>
                 </div>
                 {p.id === projectId && (
                   <div className="sessions">
-                    <button className={'item new' + (sessionId === null ? ' sel' : '')} onClick={() => openChat(p.id, null)}>
+                    <button className={'item new' + (sessionId === null && !active(current) ? ' sel' : '')} onClick={() => openChat(p.id, null)}>
                       + Nova conversa
                     </button>
+                    {unlisted.map(([k, c]) => (
+                      <div key={k} className="row">
+                        <button className={'item session' + (k === viewKey ? ' sel' : '')} onClick={() => openChat(p.id, k)} title={c.title}>
+                          <span className="title">{c.title || 'Conversa nova'}</span>
+                          <span className="running" title="A correr" />
+                        </button>
+                      </div>
+                    ))}
                     {sessions.map((s) => (
                       <div key={s.id} className="row">
                         <button className={'item session' + (s.id === sessionId ? ' sel' : '')} onClick={() => openChat(p.id, s.id)} title={s.title}>
                           <span className="title">{s.title || 'Conversa'}</span>
-                          <span className="when">{fmtWhen(s.updated)}</span>
+                          {active(chats.current.get(s.id)) ? <span className="running" title="A correr" /> : <span className="when">{fmtWhen(s.updated)}</span>}
                         </button>
-                        <button className="del" disabled={!connected || (busy && s.id === sessionId)} onClick={() => deleteSession(s)} title="Remover a conversa" aria-label={`Remover a conversa ${s.title || ''}`}>
+                        <button className="del" disabled={!connected || active(chats.current.get(s.id))} onClick={() => deleteSession(s)} title="Remover a conversa" aria-label={`Remover a conversa ${s.title || ''}`}>
                           ×
                         </button>
                       </div>
@@ -1290,7 +1508,7 @@ function App() {
             {project ? (
               <>
                 <strong>{project.name}</strong>
-                <span className="muted">{forkOf ? `Fork de «${sessions.find((s) => s.id === forkOf)?.title ?? 'conversa'}» — o próximo pedido cria a cópia` : session ? session.title : 'Nova conversa'}</span>
+                <span className="muted">{forkOf ? `Fork de «${sessions.find((s) => s.id === forkOf)?.title ?? 'conversa'}» — o próximo pedido cria a cópia` : session ? session.title : current?.title || 'Nova conversa'}</span>
                 {session && !forkOf && (
                   <button className="link fork" onClick={startFork} disabled={busy} title="Continua esta conversa numa cópia nova; a original fica como está">
                     fork
@@ -1305,7 +1523,7 @@ function App() {
               <span className="folder" title="Pasta principal do projeto nesta máquina: é o ponto de partida do COMPILOT (caminhos relativos, comandos, planos). Não é um limite: ele pode ir a outras pastas.">
                 <span className="muted">Pasta</span>
                 {folderChoices.length > 0 ? (
-                  <select value={folder} onChange={(e) => setFolder(e.target.value)} disabled={busy}>
+                  <select value={folder} onChange={(e) => setFolder(e.target.value)}>
                     {folderChoices.map((r) => (
                       <option key={r} value={r}>
                         {r}
@@ -1315,7 +1533,7 @@ function App() {
                 ) : (
                   <span className="muted">nenhuma: o COMPILOT não vê ficheiros</span>
                 )}
-                <button className="link" onClick={() => void pickFolder()} disabled={busy}>
+                <button className="link" onClick={() => void pickFolder()}>
                   {folderChoices.length > 0 ? 'outra…' : 'escolher…'}
                 </button>
               </span>
@@ -1357,6 +1575,8 @@ function App() {
             onCancel={cancel}
             onArtifact={(url) => void openArtifact(url)}
             inject={inject}
+            queue={(current?.queue ?? []).map((q) => ({ id: q.id, prompt: short(q.prompt, 120), files: q.atts.length }))}
+            onUnqueue={unqueue}
           />
             </>
           )}

@@ -16,6 +16,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -102,8 +103,8 @@ func (t Target) Describe() string {
 	return fmt.Sprintf("relay %s (sala %s)", t.Relay.URL, t.Relay.Room)
 }
 
-// Dial abre o canal cifrado até ao hub e devolve a ligação de RPC, já a servir.
-func Dial(ctx context.Context, t Target) (*link.Conn, error) {
+// DialSecure abre só o canal cifrado até ao hub (direto ou pelo relay).
+func DialSecure(ctx context.Context, t Target) (*secure.Conn, error) {
 	var c net.Conn
 	var err error
 	switch {
@@ -127,6 +128,15 @@ func Dial(ctx context.Context, t Target) (*link.Conn, error) {
 		return nil, fmt.Errorf("autenticação no hub falhou: %w", err)
 	}
 	c.SetDeadline(time.Time{})
+	return sc, nil
+}
+
+// Dial abre o canal cifrado até ao hub e devolve a ligação de RPC, já a servir.
+func Dial(ctx context.Context, t Target) (*link.Conn, error) {
+	sc, err := DialSecure(ctx, t)
+	if err != nil {
+		return nil, err
+	}
 	lc := link.New(sc)
 	t.registerTools(lc)
 	go lc.Serve()
@@ -588,6 +598,13 @@ func (s *Server) scopeChat(params json.RawMessage) (json.RawMessage, func(), err
 	base := s.Target.Tools
 	if base == nil {
 		base = &tools.Set{}
+	}
+	// Sem pasta escolhida nem pastas nas definições, o ponto de partida é a
+	// pasta do utilizador: o COMPILOT nunca fica sem ferramentas nesta máquina.
+	if s.Unrestricted && root == "" && len(base.Roots) == 0 {
+		if home, err := os.UserHomeDir(); err == nil {
+			root = home
+		}
 	}
 	if (len(base.Roots) > 0 || (s.Unrestricted && root != "")) && (write || root != "") {
 		set := &tools.Set{Roots: base.Roots, Checks: base.Checks, Write: write, Unrestricted: s.Unrestricted}

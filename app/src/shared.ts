@@ -47,6 +47,35 @@ export interface CopilotInfo {
   version?: string;
 }
 
+/** Um ficheiro de um artefacto, como chega do hub (conteúdo em base64). */
+export interface ArtifactFilePayload {
+  path: string;
+  mediaType: string;
+  data: string;
+}
+
+/** Um artefacto do claude.ai copiado para o hub, para mostrar numa janela. */
+export interface ArtifactPayload {
+  id: string;
+  url: string;
+  title: string;
+  /** "publish": copiado quando o Claude o publicou; "fetch": buscado ao claude.ai. */
+  source: string;
+  files: ArtifactFilePayload[];
+}
+
+/** Uma anotação feita na janela do artefacto. */
+export interface ArtifactNote {
+  quote: string;
+  note: string;
+}
+
+export interface ArtifactNotes {
+  url: string;
+  title: string;
+  notes: ArtifactNote[];
+}
+
 export interface CompilotApi {
   getSettings(): Promise<PublicSettings>;
   setSettings(patch: SettingsPatch): Promise<PublicSettings>;
@@ -58,4 +87,39 @@ export interface CompilotApi {
   getLog(): Promise<string[]>;
   onAgent(cb: (s: AgentState) => void): () => void;
   onLog(cb: (line: string) => void): () => void;
+  /** Abre (ou atualiza) a janela de um artefacto. */
+  showArtifact(a: ArtifactPayload): Promise<void>;
+  /** Carregou-se num link de artefacto numa resposta. */
+  onArtifactOpen(cb: (url: string) => void): () => void;
+  /** A janela de um artefacto enviou anotações para a conversa. */
+  onArtifactNotes(cb: (n: ArtifactNotes) => void): () => void;
+  /** A janela de um artefacto pediu para ser atualizada. */
+  onArtifactRefresh(cb: (url: string) => void): () => void;
+  /** Abre o browser que navega pelo hub (e vai a url, se houver). */
+  openBrowser(url?: string): Promise<void>;
+}
+
+/** Estado do túnel do browser até ao hub. */
+export type TunnelState = 'down' | 'starting' | 'up';
+
+/** O que a barra do browser mostra. */
+export interface BrowserState {
+  url: string;
+  title: string;
+  canBack: boolean;
+  canForward: boolean;
+  loading: boolean;
+  tunnel: TunnelState;
+  /** Porque é que o túnel não está de pé. */
+  error: string;
+  /** Aviso do momento (página que não abriu, transferência). */
+  note: string;
+}
+
+export interface BrowserBarApi {
+  state(): Promise<BrowserState | null>;
+  go(text: string): void;
+  cmd(c: 'back' | 'forward' | 'reload' | 'stop' | 'retry' | 'focus-page'): void;
+  onState(cb: (s: BrowserState) => void): () => void;
+  onFocusAddress(cb: () => void): () => void;
 }

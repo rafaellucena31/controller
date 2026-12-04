@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import { createRoot } from 'react-dom/client';
-import type { AgentState, CompilotApi, CopilotInfo, Executor, PublicSettings, SettingsPatch } from '../shared';
+import type { AgentState, ArtifactNotes, CompilotApi, CopilotInfo, Executor, PublicSettings, SettingsPatch } from '../shared';
 import { AgentClient, type AdminStatus, type HistoryMessage, type LinkStatus, type Plan, type Project, type Session, type TurnResult } from './agent';
 import { Markdown } from './md';
 import { PlansView } from './plans';
@@ -182,6 +182,8 @@ const COMMANDS: { cmd: string; help: string }[] = [
   { cmd: '/copilot', help: 'liga ou desliga o Copilot como executor nesta conversa' },
   { cmd: '/fork', help: 'continua esta conversa numa cópia nova' },
   { cmd: '/new', help: 'começa uma conversa nova' },
+  { cmd: '/artefacto', help: 'mostra um artefacto do claude.ai pelo hub: /artefacto <link>' },
+  { cmd: '/browser', help: 'abre o browser que navega pelo hub: /browser [endereço]' },
 ];
 
 function Composer(p: {
@@ -198,6 +200,9 @@ function Composer(p: {
   copilot: boolean;
   onSend: (prompt: string, atts: Att[]) => void;
   onCancel: () => void;
+  onArtifact: (url: string) => void;
+  /** Texto posto na caixa de fora (ex.: anotações de um artefacto); seq muda a cada vez. */
+  inject: { text: string; seq: number } | null;
 }) {
   const [draft, setDraft] = useState('');
   const [atts, setAtts] = useState<Att[]>([]);
@@ -212,6 +217,12 @@ function Composer(p: {
     el.style.height = 'auto';
     el.style.height = Math.min(el.scrollHeight, 280) + 'px';
   }, [draft]);
+
+  useEffect(() => {
+    if (!p.inject) return;
+    setDraft((d) => (d.trim() ? d.trimEnd() + '\n\n' : '') + p.inject!.text);
+    setTimeout(() => ta.current?.focus(), 0);
+  }, [p.inject?.seq]);
 
   useEffect(() => {
     if (!note) return;
@@ -290,6 +301,15 @@ function Composer(p: {
         return true;
       case '/new':
         p.onNew();
+        return true;
+      case '/artefacto':
+      case '/artifact':
+        if (!arg) setNote('Usa: /artefacto <link do artefacto no claude.ai>');
+        else p.onArtifact(arg);
+        return true;
+      case '/browser':
+      case '/navegar':
+        void api.openBrowser(arg || undefined);
         return true;
       default:
         return false;
@@ -671,6 +691,64 @@ function App() {
   projectRef.current = projectId;
 
   const fail = useCallback((e: unknown) => setToast(errText(e)), []);
+  const [inject, setInject] = useState<{ text: string; seq: number } | null>(null);
+  const clientRef = useRef<AgentClient | null>(null);
+  clientRef.current = client;
+
+  // Artefactos: a cópia vem do hub pelo relay e abre numa janela sem rede.
+  const openArtifact = useCallback(
+    async (url: string, opts: { refetch?: boolean } = {}) => {
+      const c = clientRef.current;
+      if (!c) return fail(new Error('Sem ligação ao agent local.'));
+      type Files = { id: string; cached: boolean; fetch?: boolean; artifact?: { id: string; url: string; title?: string; source: string; files: { path: string; size: number }[] } };
+      try {
+        let r = await c.call<Files>('artifact.files', { url });
+        const wantFetch = !r.cached || opts.refetch;
+        if (wantFetch) {
+          if (!r.cached && !r.fetch) throw new Error('O hub não tem cópia deste artefacto e não está configurado para o ir buscar (--artifacts).');
+          const why = r.cached ? 'Buscar de novo a versão atual ao claude.ai?' : 'O hub não tem cópia deste artefacto (não foi publicado por aqui).\n\nBuscá-lo ao claude.ai?';
+          if (!window.confirm(`${why}\n\nÉ um pedido curto ao Claude (modelo Haiku), feito no hub. Depois fica guardado e abrir não gasta nada.`)) return;
+          setToast('A buscar o artefacto ao claude.ai pelo hub…');
+          r = await c.call<Files>('artifact.fetch', { url });
+          setToast(null);
+        }
+        const a = r.artifact;
+        if (!a) throw new Error('O hub não devolveu a cópia.');
+        const files = [];
+        for (const f of a.files) {
+          const d = await c.call<{ media_type: string; data: string }>('artifact.file', { id: a.id, path: f.path });
+          files.push({ path: f.path, mediaType: d.media_type, data: d.data });
+        }
+        await api.showArtifact({ id: a.id, url: a.url, title: a.title ?? '', source: a.source, files });
+      } catch (e) {
+        fail(e);
+      }
+    },
+    [fail],
+  );
+
+  useEffect(() => {
+    const offOpen = api.onArtifactOpen((url) => void openArtifact(url));
+    const offRefresh = api.onArtifactRefresh((url) => {
+      // Uma cópia buscada ao claude.ai só se atualiza buscando de novo; uma
+      // publicada por aqui já é atualizada pelo hub quando o Claude republica.
+      void (async () => {
+        const c = clientRef.current;
+        const r = c ? await c.call<{ artifact?: { source: string } }>('artifact.files', { url }).catch(() => null) : null;
+        void openArtifact(url, { refetch: r?.artifact?.source === 'fetch' });
+      })();
+    });
+    const offNotes = api.onArtifactNotes((n: ArtifactNotes) => {
+      const lines = n.notes.map((x, i) => (x.quote ? `${i + 1}. No trecho «${x.quote}»: ${x.note}` : `${i + 1}. ${x.note}`));
+      const text = `Anotações ao artefacto ${n.title ? `«${n.title}» ` : ''}(${n.url}):\n\n${lines.join('\n')}\n\nCorrige o artefacto conforme estas notas e republica-o no mesmo link.`;
+      setInject((p) => ({ text, seq: (p?.seq ?? 0) + 1 }));
+    });
+    return () => {
+      offOpen();
+      offRefresh();
+      offNotes();
+    };
+  }, [openArtifact]);
 
   // Estado inicial e eventos do processo principal.
   useEffect(() => {
@@ -1109,6 +1187,11 @@ function App() {
             {admin.active ? `Administração ligada · ${adminLeft} min` : 'Modo administração'}
           </button>
         )}
+        {agent.running && (
+          <button className="secondary" onClick={() => void api.openBrowser()} title="Browser que navega pelo hub: numa rede pública, essa rede só vê a ligação ao relay">
+            Browser
+          </button>
+        )}
         <button className={'secondary' + (showPlans ? ' active' : '')} onClick={() => setShowPlans(!showPlans)} title="Planos: o COMPILOT planeia e audita, o executor escolhido implementa">
           Planos
         </button>
@@ -1272,6 +1355,8 @@ function App() {
             onNew={() => project && openChat(project.id, null)}
             onSend={(prompt, atts) => void send(prompt, atts)}
             onCancel={cancel}
+            onArtifact={(url) => void openArtifact(url)}
+            inject={inject}
           />
             </>
           )}

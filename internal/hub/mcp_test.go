@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"net"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -139,5 +140,117 @@ func TestToolNames(t *testing.T) {
 	}
 	if toolNames(json.RawMessage(`lixo`)) != nil {
 		t.Fatal("lista ilegível devia dar nil")
+	}
+}
+
+// Com os artefactos ligados, o turno recebe a pasta de artefactos do hub (só
+// ficheiros, sem comandos) e a configuração MCP é estrita mesmo sem agent.
+func TestArtifactTurn(t *testing.T) {
+	m, err := newMCPServer(t.Logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.ln.Close()
+	dir := t.TempDir()
+
+	args, cleanup, err := m.mcpArgs(turnTools{artifacts: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(args, "\x00")
+	for _, want := range []string{"--strict-mcp-config", "mcp__hub__write_file", "Artifact", "NO access to the user's files"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("falta %q nos argumentos", want)
+		}
+	}
+	rule, _ := readRule(dir)
+	if !strings.Contains(joined, rule) || !strings.HasPrefix(rule, "Read(//") || !strings.HasSuffix(rule, "/**)") || strings.Contains(rule, `\`) {
+		t.Errorf("regra de leitura %q em falta ou mal formada", rule)
+	}
+	if _, err := readRule(filepath.Join(dir, "a(b)")); err == nil {
+		t.Error("uma pasta com parênteses devia ser recusada")
+	}
+	if strings.Contains(joined, "run_command") {
+		t.Error("o hub não pode oferecer run_command")
+	}
+	if len(m.sessions) != 1 {
+		t.Fatalf("sessões: %d", len(m.sessions))
+	}
+	var sess *mcpSession
+	for _, s := range m.sessions {
+		sess = s
+	}
+	rpc := func(method, params string) map[string]any {
+		t.Helper()
+		var out map[string]any
+		m.handle(context.Background(), sess, rpcRequest{ID: json.RawMessage("1"), Method: method, Params: json.RawMessage(params)}, func(r rpcResponse) {
+			b, _ := json.Marshal(r.Result)
+			json.Unmarshal(b, &out)
+		})
+		return out
+	}
+	text := func(res map[string]any) string {
+		c, _ := res["content"].([]any)
+		if len(c) == 0 {
+			return ""
+		}
+		s, _ := c[0].(map[string]any)["text"].(string)
+		return s
+	}
+	if list := rpc("tools/list", `{}`); len(list["tools"].([]any)) != 4 {
+		t.Fatalf("tools/list: %v", list)
+	}
+	if res := rpc("tools/call", `{"name":"write_file","arguments":{"path":"pagina.html","content":"<h1>ola</h1>"}}`); res["isError"] != false {
+		t.Fatalf("write_file: %v", res)
+	}
+	if res := rpc("tools/call", `{"name":"read_file","arguments":{"path":"pagina.html"}}`); !strings.Contains(text(res), "<h1>ola</h1>") {
+		t.Fatalf("read_file: %v", res)
+	}
+	outside, _ := json.Marshal(map[string]any{"name": "write_file", "arguments": map[string]string{"path": filepath.Join(filepath.Dir(dir), "fora.html"), "content": "x"}})
+	if res := rpc("tools/call", string(outside)); res["isError"] != true {
+		t.Fatalf("escrita fora da pasta de artefactos: %v", res)
+	}
+	if res := rpc("tools/call", `{"name":"run_command","arguments":{"command":"echo x"}}`); res["isError"] != true {
+		t.Fatalf("run_command no hub: %v", res)
+	}
+	cleanup()
+	if len(m.sessions) != 0 {
+		t.Fatal("os segredos continuaram válidos depois do turno")
+	}
+
+	// Sem agent e sem artefactos: nenhum servidor, mas a configuração continua estrita.
+	args, cleanup, err = m.mcpArgs(turnTools{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	joined = strings.Join(args, "\x00")
+	if !strings.Contains(joined, "--strict-mcp-config") || strings.Contains(joined, "--allowedTools") {
+		t.Fatalf("argumentos sem ferramentas: %q", args)
+	}
+
+	// Com os conectores e as ferramentas embutidas ligados, a configuração deixa
+	// de ser estrita e o Claude é avisado de que essas ferramentas são do hub.
+	args, cleanup2, err := m.mcpArgs(turnTools{connectors: true, local: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup2()
+	joined = strings.Join(args, " ")
+	if strings.Contains(joined, "--strict-mcp-config") || !strings.Contains(joined, "act on the hub machine") {
+		t.Fatalf("argumentos com tudo ligado: %q", args)
+	}
+}
+
+func TestBuiltinTools(t *testing.T) {
+	init := []string{"Artifact", "ArtifactComments", "ArtifactData", "Read", "mcp__remote__read_file"}
+	if bad := builtinTools(init, strings.Join(ArtifactTools, ",")); len(bad) != 0 {
+		t.Fatalf("ferramentas pedidas dadas como a mais: %v", bad)
+	}
+	if bad := builtinTools(append(init, "Bash"), strings.Join(ArtifactTools, ",")); len(bad) != 1 || bad[0] != "Bash" {
+		t.Fatalf("Bash devia ser recusado: %v", bad)
+	}
+	if bad := builtinTools(init, ""); len(bad) != 4 {
+		t.Fatalf("sem ferramentas ligadas, todas as embutidas são a mais: %v", bad)
 	}
 }

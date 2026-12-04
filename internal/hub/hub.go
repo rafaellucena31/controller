@@ -3,6 +3,7 @@
 package hub
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -21,6 +22,7 @@ import (
 	"github.com/rafaellucena31/controller/internal/link"
 	"github.com/rafaellucena31/controller/internal/protocol"
 	"github.com/rafaellucena31/controller/internal/secure"
+	"github.com/rafaellucena31/controller/internal/tunnel"
 )
 
 // Config define o hub.
@@ -34,6 +36,19 @@ type Config struct {
 	// a contagem é global.
 	MaxFails int
 	Lockout  time.Duration
+	// Artifacts deixa o Claude criar e ler artefactos do claude.ai da conta do
+	// dono do hub. O Backend tem de ter as ferramentas ArtifactTools ligadas.
+	Artifacts bool
+	// Connectors deixa o Claude usar os conectores do claude.ai dessa conta.
+	Connectors bool
+	// LocalTools diz que o Backend tem as ferramentas embutidas ligadas.
+	LocalTools bool
+	// ArtifactBackend corre os turnos curtos que trazem um artefacto do
+	// claude.ai para a cache (artifact.fetch). nil = só há o que foi publicado
+	// pelos turnos do hub.
+	ArtifactBackend Backend
+	// Tunnel liga o túnel do browser do COMPILOT, com estas regras. nil = desligado.
+	Tunnel *tunnel.Policy
 }
 
 // Hub serve ligações de agents.
@@ -48,6 +63,7 @@ type Hub struct {
 	fails       int
 	lockedUntil time.Time
 	running     map[string]runningTurn // sessão -> turno em curso
+	arts        *artifactCache
 }
 
 // runningTurn é um turno em curso: como cancelá-lo e de que instância é.
@@ -83,7 +99,7 @@ func New(cfg Config) *Hub {
 	if cfg.Lockout <= 0 {
 		cfg.Lockout = 10 * time.Minute
 	}
-	return &Hub{cfg: cfg, running: map[string]runningTurn{}}
+	return &Hub{cfg: cfg, running: map[string]runningTurn{}, arts: newArtifactCache(filepath.Join(cfg.Store.dir, "artifacts"))}
 }
 
 // Serve aceita ligações de ln até ele fechar.
@@ -137,6 +153,27 @@ func (h *Hub) ServeConn(c net.Conn) {
 	h.fails = 0
 	h.mu.Unlock()
 
+	// A primeira mensagem diz se é uma ligação de túnel (browser) ou de chat.
+	first, err := sc.ReadMessage()
+	if err != nil {
+		return
+	}
+	if bytes.Equal(first, tunnel.Magic) {
+		if h.cfg.Tunnel == nil {
+			lg.Printf("túnel recusado de %s: o hub não está a correr com --tunnel", from)
+			return
+		}
+		lg.Printf("túnel aberto: %s", from)
+		start := time.Now()
+		st, err := tunnel.Serve(context.Background(), sc, *h.cfg.Tunnel, lg.Printf)
+		if st != nil {
+			lg.Printf("túnel fechado: %s, %s, %d ligações (%d recusadas), %d KB para o browser, %d KB do browser, erro=%v",
+				from, time.Since(start).Round(time.Second), st.Streams.Load(), st.Refused.Load(), st.Down.Load()>>10, st.Up.Load()>>10, err)
+		}
+		return
+	}
+	sc.Unread(first)
+
 	lg.Printf("agent ligado: %s", from)
 	defer lg.Printf("agent desligado: %s", from)
 
@@ -179,6 +216,12 @@ func (h *Hub) ServeConn(c net.Conn) {
 		return h.chatSend(ctx, lc, pr.Instance(), data, stream)
 	})
 	lc.Handle("chat.cancel", with(h.chatCancel))
+	lc.Handle("artifact.list", with(h.artifactList))
+	lc.Handle("artifact.files", with(h.artifactFiles))
+	lc.Handle("artifact.file", with(h.artifactFile))
+	lc.Handle("artifact.fetch", func(ctx context.Context, data []byte, _ func([]byte) error) ([]byte, error) {
+		return h.artifactFetch(ctx, data)
+	})
 	lc.Serve()
 }
 
@@ -419,34 +462,45 @@ func (r ChatRequest) options(t *Turn) error {
 	return nil
 }
 
-// remoteTools pergunta ao agent que ferramentas oferece e prepara o turno para
-// as usar. Sem ferramentas (ou com um agent que não as suporta) devolve nil.
-func (h *Hub) remoteTools(ctx context.Context, lc *link.Conn, scope string) (args []string, cleanup func(), n int) {
+// agentTools pergunta ao agent que ferramentas oferece. Sem ferramentas (ou
+// com um agent que não as suporta) devolve nil.
+func agentTools(ctx context.Context, lc *link.Conn, scope string) (list json.RawMessage, names []string) {
 	lctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	var ask []byte
 	if scope != "" {
 		ask, _ = json.Marshal(map[string]string{"scope": scope})
 	}
-	list, err := lc.Call(lctx, "tool.list", ask, nil)
+	out, err := lc.Call(lctx, "tool.list", ask, nil)
 	if err != nil {
-		return nil, nil, 0
+		return nil, nil
 	}
-	names := toolNames(list)
-	if len(names) == 0 {
-		return nil, nil, 0
+	if names = toolNames(out); len(names) == 0 {
+		return nil, nil
+	}
+	return out, names
+}
+
+// turnArgs prepara os argumentos do Claude para um turno: as ferramentas do
+// agent e, com os artefactos ligados, a pasta de artefactos do projeto.
+func (h *Hub) turnArgs(ctx context.Context, lc *link.Conn, scope, projectDir string) (args []string, cleanup func(), n int, err error) {
+	tt := turnTools{lc: lc, scope: scope, connectors: h.cfg.Connectors, local: h.cfg.LocalTools}
+	tt.remote, tt.names = agentTools(ctx, lc, scope)
+	if h.cfg.Artifacts {
+		tt.artifacts = filepath.Join(projectDir, "artifacts")
+		if err := os.MkdirAll(tt.artifacts, 0o700); err != nil {
+			return nil, nil, 0, err
+		}
 	}
 	h.mcpOnce.Do(func() { h.mcp, h.mcpErr = newMCPServer(h.cfg.Log.Printf) })
 	if h.mcpErr != nil {
-		h.cfg.Log.Printf("servidor MCP indisponível: %v", h.mcpErr)
-		return nil, nil, 0
+		return nil, nil, 0, fmt.Errorf("servidor MCP indisponível: %w", h.mcpErr)
 	}
-	args, cleanup, err = h.mcp.mcpArgs(lc, list, names, scope)
+	args, cleanup, err = h.mcp.mcpArgs(tt)
 	if err != nil {
-		h.cfg.Log.Printf("preparar ferramentas remotas: %v", err)
-		return nil, nil, 0
+		return nil, nil, 0, fmt.Errorf("preparar as ferramentas: %w", err)
 	}
-	return args, cleanup, len(names)
+	return args, cleanup, len(tt.names), nil
 }
 
 func (h *Hub) chatSend(ctx context.Context, lc *link.Conn, inst string, data []byte, stream func([]byte) error) ([]byte, error) {
@@ -490,10 +544,18 @@ func (h *Hub) chatSend(ctx context.Context, lc *link.Conn, inst string, data []b
 		h.mu.Unlock()
 	}()
 
-	nTools := 0
-	if args, cleanup, n := h.remoteTools(tctx, lc, req.Scope); n > 0 {
-		defer cleanup()
-		t.ExtraArgs, nTools = args, n
+	args, cleanup, nTools, err := h.turnArgs(tctx, lc, req.Scope, p.Dir)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+	t.ExtraArgs = args
+	// Com os artefactos o Claude tem o Read embutido: em vez de correr sem
+	// perguntas, corre em dontAsk, que nega tudo o que não está na lista de
+	// ferramentas autorizadas do turno (onde o Read só entra para a pasta de
+	// artefactos).
+	if h.cfg.Artifacts && t.PermissionMode == "bypassPermissions" {
+		t.PermissionMode = "dontAsk"
 	}
 
 	// O agent precisa do id logo no início, para poder cancelar uma sessão nova.
@@ -501,7 +563,9 @@ func (h *Hub) chatSend(ctx context.Context, lc *link.Conn, inst string, data []b
 	stream(first)
 
 	start := time.Now()
+	watch := &artifactWatcher{cache: h.arts, dir: t.Dir, log: h.cfg.Log.Printf}
 	res, err := h.cfg.Backend.Run(tctx, t, func(ev []byte) {
+		watch.see(ev)
 		if stream(ev) != nil {
 			cancel() // o agent foi-se embora: não vale a pena continuar o turno
 		}

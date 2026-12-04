@@ -40,6 +40,15 @@ type Conn struct {
 	enc, dec   *noise.CipherState
 	rmu, wmu   sync.Mutex
 	MaxMessage int
+	unread     []byte // devolvida por Unread: é a próxima a sair de ReadMessage
+}
+
+// Unread devolve uma mensagem já lida: a próxima chamada a ReadMessage
+// devolve-a outra vez. Serve para espreitar a primeira mensagem de uma ligação.
+func (c *Conn) Unread(msg []byte) {
+	c.rmu.Lock()
+	c.unread = msg
+	c.rmu.Unlock()
 }
 
 // Client faz o handshake como iniciador.
@@ -145,6 +154,11 @@ func (c *Conn) WriteMessage(p []byte) error {
 func (c *Conn) ReadMessage() ([]byte, error) {
 	c.rmu.Lock()
 	defer c.rmu.Unlock()
+	if c.unread != nil {
+		msg := c.unread
+		c.unread = nil
+		return msg, nil
+	}
 	var msg []byte
 	for {
 		rec, err := readRecord(c.raw)

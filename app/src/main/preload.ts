@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
-import type { AgentState, CompilotApi } from '../shared';
+import type { AgentState, ArtifactNotes, CompilotApi } from '../shared';
 
 function subscribe<T>(channel: string, cb: (v: T) => void): () => void {
   const fn = (_: IpcRendererEvent, v: T) => cb(v);
@@ -18,6 +18,11 @@ const api: CompilotApi = {
   getLog: () => ipcRenderer.invoke('log:get'),
   onAgent: (cb) => subscribe<AgentState>('agent:state', cb),
   onLog: (cb) => subscribe<string>('agent:log', cb),
+  showArtifact: (a) => ipcRenderer.invoke('artifact:show', a),
+  onArtifactOpen: (cb) => subscribe<string>('artifact:open', cb),
+  onArtifactNotes: (cb) => subscribe<ArtifactNotes>('artifact:notes', cb),
+  onArtifactRefresh: (cb) => subscribe<string>('artifact:refresh', cb),
+  openBrowser: (url) => ipcRenderer.invoke('browser:open', url),
 };
 
 contextBridge.exposeInMainWorld('compilot', api);

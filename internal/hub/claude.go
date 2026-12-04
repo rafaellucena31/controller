@@ -109,6 +109,8 @@ type ClaudeCLI struct {
 	Tools string
 	// ExtraArgs é acrescentado à linha de comandos (ex.: --model, --mcp-config).
 	ExtraArgs []string
+	// Env são variáveis (NOME=valor) acrescentadas ao ambiente do Claude.
+	Env []string
 }
 
 func (c ClaudeCLI) Run(ctx context.Context, t Turn, emit func([]byte)) (TurnResult, error) {
@@ -156,6 +158,9 @@ func (c ClaudeCLI) Run(ctx context.Context, t Turn, emit func([]byte)) (TurnResu
 
 	cmd := exec.CommandContext(ctx, resolveBin(bin), args...)
 	cmd.Dir = t.Dir
+	if len(c.Env) > 0 {
+		cmd.Env = append(os.Environ(), c.Env...)
+	}
 	cmd.Stdin = stdin
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -188,11 +193,11 @@ func (c ClaudeCLI) Run(ctx context.Context, t Turn, emit func([]byte)) (TurnResu
 			}
 			// Falha fechado: se as ferramentas embutidas deviam estar desligadas
 			// e o Claude diz que as tem, o turno é abortado antes de as usar.
-			if c.Tools == "" && ev.Type == "system" && ev.Subtype == "init" {
-				if bad := builtinTools(ev.Tools); len(bad) > 0 {
+			if c.Tools != "default" && ev.Type == "system" && ev.Subtype == "init" {
+				if bad := builtinTools(ev.Tools, c.Tools); len(bad) > 0 {
 					cmd.Process.Kill()
 					cmd.Wait()
-					return res, fmt.Errorf("turno abortado: o Claude arrancou com ferramentas embutidas (%s) apesar de estarem desligadas", strings.Join(bad, ", "))
+					return res, fmt.Errorf("turno abortado: o Claude arrancou com ferramentas embutidas que não foram ligadas (%s)", strings.Join(bad, ", "))
 				}
 			}
 			if ev.Type == "result" {
@@ -227,12 +232,17 @@ func (c ClaudeCLI) Run(ctx context.Context, t Turn, emit func([]byte)) (TurnResu
 	return res, nil
 }
 
-// builtinTools devolve as ferramentas que não vêm de servidores MCP (essas têm
-// o prefixo "mcp__" e são configuradas à parte).
-func builtinTools(tools []string) []string {
+// builtinTools devolve as ferramentas embutidas que o Claude tem e que não
+// estão em wanted (a lista dada a --tools). As de servidores MCP têm o prefixo
+// "mcp__" e são configuradas à parte.
+func builtinTools(tools []string, wanted string) []string {
+	ok := map[string]bool{}
+	for _, w := range strings.Split(wanted, ",") {
+		ok[strings.TrimSpace(w)] = true
+	}
 	var out []string
 	for _, t := range tools {
-		if !strings.HasPrefix(t, "mcp__") {
+		if !strings.HasPrefix(t, "mcp__") && !ok[t] {
 			out = append(out, t)
 		}
 	}

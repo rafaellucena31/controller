@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -151,5 +153,40 @@ func TestDialWrongPassword(t *testing.T) {
 	_, err := Dial(ctx, Target{HubAddr: ln.Addr().String(), PSK: secure.DeriveKey("outra-password-qualquer")})
 	if err == nil || !strings.Contains(err.Error(), "autenticação") {
 		t.Fatalf("erro=%v", err)
+	}
+}
+
+// Sem pasta escolhida nem pastas nas definições, um agent sem limites parte da
+// pasta do utilizador, para o Claude ter sempre ferramentas nesta máquina.
+func TestScopeChatDefaultsToHome(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Skip(err)
+	}
+	s := &Server{Unrestricted: true, Target: Target{Scopes: &Scopes{}}}
+	out, release, err := s.scopeChat(json.RawMessage(`{"project":"p","prompt":"x","write":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	var req struct {
+		Scope string `json:"scope"`
+	}
+	json.Unmarshal(out, &req)
+	set := s.Target.Scopes.lookup(req.Scope)
+	if set == nil || !set.Write || !set.Unrestricted || len(set.Roots) != 1 {
+		t.Fatalf("bilhete: %+v", set)
+	}
+	want, _ := filepath.EvalSymlinks(home)
+	if !strings.EqualFold(set.Roots[0], want) {
+		t.Fatalf("pasta %q, esperava %q", set.Roots[0], want)
+	}
+
+	// Um agent com limites continua sem ferramentas quando não há pastas.
+	s = &Server{Target: Target{Scopes: &Scopes{}}}
+	out, release, _ = s.scopeChat(json.RawMessage(`{"project":"p","prompt":"x","write":true}`))
+	defer release()
+	if strings.Contains(string(out), "scope") {
+		t.Fatalf("um agent com limites emitiu um bilhete: %s", out)
 	}
 }

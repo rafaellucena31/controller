@@ -19,6 +19,7 @@ import (
 	"github.com/rafaellucena31/controller/internal/protocol"
 	"github.com/rafaellucena31/controller/internal/relay"
 	"github.com/rafaellucena31/controller/internal/secure"
+	"github.com/rafaellucena31/controller/internal/tunnel"
 )
 
 func main() {
@@ -31,6 +32,9 @@ func main() {
 	relayPin := flag.String("relay-pin", os.Getenv(relay.EnvPin), "SHA-256 do certificado do relay, só com certificado autoassinado")
 	claudeBin := flag.String("claude-bin", "claude", "executável do Claude Code")
 	claudeTools := flag.String("claude-tools", "", "ferramentas embutidas do Claude (--tools); vazio desliga todas, \"default\" liga todas")
+	artifacts := flag.Bool("artifacts", false, "o Claude pode criar e ler artefactos do claude.ai da conta desta máquina, quando lho pedirem")
+	tunnelOn := flag.Bool("tunnel", false, "o browser do COMPILOT pode navegar através deste hub (a rede local do hub fica sempre bloqueada)")
+	connectors := flag.Bool("connectors", false, "o Claude pode usar os conectores do claude.ai da conta desta máquina (correio, calendário, documentos, ...)")
 	model := flag.String("model", "", "modelo a usar (vazio = o padrão do Claude Code)")
 	addProject := flag.String("add-project", "", "regista uma pasta existente como projeto e sai: nome=caminho")
 	instance := flag.String("instance", "", "com --add-project e --import-session: código da instância do COMPILOT dona do projeto")
@@ -134,17 +138,51 @@ func main() {
 		logger.Fatal("indique --relay e/ou --listen")
 	}
 
+	// Com tudo ligado o Artifact já vem incluído e não há pasta de artefactos
+	// nem modo dontAsk: o Claude usa as ferramentas embutidas à vontade.
+	open := *claudeTools == "default"
+	withArtifacts := *artifacts
+	if open {
+		*artifacts = false
+	}
+	if *artifacts && *claudeTools != "default" {
+		list := append([]string{}, hub.ArtifactTools...)
+		if *claudeTools != "" {
+			list = append([]string{*claudeTools}, list...)
+		}
+		*claudeTools = strings.Join(list, ",")
+	}
 	be := hub.ClaudeCLI{Bin: *claudeBin, Tools: *claudeTools}
+	if withArtifacts {
+		be.Env = append(be.Env, hub.ArtifactEnv)
+	}
 	if *model != "" {
 		be.ExtraArgs = append(be.ExtraArgs, "--model", *model)
 	}
-	h := hub.New(hub.Config{PSK: secure.DeriveKey(password), Store: store, Backend: be, Log: logger})
+	cfg := hub.Config{PSK: secure.DeriveKey(password), Store: store, Backend: be, Log: logger, Artifacts: *artifacts, Connectors: *connectors, LocalTools: open}
+	if *tunnelOn {
+		pol := tunnel.DefaultPolicy()
+		cfg.Tunnel = &pol
+	}
+	if withArtifacts {
+		cfg.ArtifactBackend = hub.ClaudeCLI{Bin: *claudeBin, Tools: "Artifact,ArtifactComments,ArtifactData", Env: []string{hub.ArtifactEnv}}
+	}
+	h := hub.New(cfg)
 	password = ""
 
 	logger.Printf("controller-hub %s (pid %d), estado em %s", protocol.Version, os.Getpid(), *stateDir)
+	if *tunnelOn {
+		logger.Printf("AVISO: túnel ligado: quem tiver a password do link pode usar este hub como saída para a internet (a rede local fica bloqueada)")
+	}
+	if *connectors {
+		logger.Printf("AVISO: conectores do claude.ai ligados: quem tiver a password do link pode usá-los em nome desta conta")
+	}
+	if withArtifacts {
+		logger.Printf("artefactos ligados: quem tiver a password do link pode criar e ler artefactos do claude.ai desta conta")
+	}
 	if *claudeTools == "" {
 		logger.Printf("ferramentas embutidas do Claude desligadas (--claude-tools vazio)")
-	} else {
+	} else if *claudeTools != strings.Join(hub.ArtifactTools, ",") {
 		logger.Printf("AVISO: ferramentas embutidas do Claude ligadas (%s): quem tiver a password do link pode agir nesta máquina", *claudeTools)
 	}
 

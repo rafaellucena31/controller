@@ -3,13 +3,14 @@
 //
 // O agent arranca com a app, mas NÃO se liga ao relay: isso só acontece quando
 // o utilizador carrega em "Ligar" na interface.
-import { app, BrowserWindow, dialog, ipcMain, safeStorage, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, protocol, safeStorage, session, shell, type IpcMainEvent, type IpcMainInvokeEvent } from 'electron';
 import { spawn, execFile, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
-import type { AgentState, CopilotInfo, Executor, PublicSettings, SettingsPatch } from '../shared';
+import { browserSettingsChanged, initBrowser, openBrowser, stopBrowser } from './browser';
+import type { AgentState, ArtifactNote, ArtifactPayload, CopilotInfo, Executor, PublicSettings, SettingsPatch } from '../shared';
 
 interface StoredSettings {
   relayUrl: string;
@@ -150,6 +151,27 @@ function stopAgent(): void {
   }
 }
 
+/** Sala do relay e segredos para ligar ao hub, ou o que falta configurar. */
+function linkArgs(): { args: string[]; env: NodeJS.ProcessEnv } | { error: string } {
+  const token = decrypt(settings.tokenEnc);
+  const password = decrypt(settings.passwordEnc);
+  const missing: string[] = [];
+  if (!settings.relayUrl) missing.push('endereço do relay');
+  if (!token) missing.push('token do relay');
+  if (!password) missing.push('password do link');
+  if (missing.length) return { error: `Falta configurar: ${missing.join(', ')}.` };
+  // Os segredos vão por variáveis de ambiente, não pela linha de comandos.
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    CONTROLLER_RELAY: settings.relayUrl,
+    CONTROLLER_RELAY_TOKEN: token,
+    CONTROLLER_PASSWORD: password,
+  };
+  delete env.CONTROLLER_HUB;
+  delete env.CONTROLLER_RELAY_PIN;
+  return { args: ['--relay-room', settings.relayRoom], env };
+}
+
 /** Lança o agent com as definições atuais. Resolve quando ele diz onde escuta, ou falha. */
 function startAgent(): Promise<AgentState> {
   stopAgent();
@@ -159,32 +181,16 @@ function startAgent(): Promise<AgentState> {
     return s;
   };
 
-  const token = decrypt(settings.tokenEnc);
-  const password = decrypt(settings.passwordEnc);
-  const missing: string[] = [];
-  if (!settings.relayUrl) missing.push('endereço do relay');
-  if (!token) missing.push('token do relay');
-  if (!password) missing.push('password do link');
-  if (missing.length) {
-    return Promise.resolve(done({ running: false, error: `Falta configurar: ${missing.join(', ')}.` }));
-  }
+  const link = linkArgs();
+  if ('error' in link) return Promise.resolve(done({ running: false, error: link.error }));
   const bin = agentPath();
   if (!existsSync(bin)) {
     return Promise.resolve(done({ running: false, error: `Não encontro o controller-agent em ${bin}.` }));
   }
 
-  const args = ['--serve', '--relay-room', settings.relayRoom, '--admin-room', settings.adminRoom, '--admin-target', settings.adminTarget, '--executor', settings.executor, '--unrestricted', '--instance', settings.instanceId];
+  const args = ['--serve', ...link.args, '--admin-room', settings.adminRoom, '--admin-target', settings.adminTarget, '--executor', settings.executor, '--unrestricted', '--instance', settings.instanceId];
   for (const r of settings.roots) args.push('--root', r);
-
-  // Os segredos vão por variáveis de ambiente, não pela linha de comandos.
-  const env = {
-    ...process.env,
-    CONTROLLER_RELAY: settings.relayUrl,
-    CONTROLLER_RELAY_TOKEN: token,
-    CONTROLLER_PASSWORD: password,
-  };
-  delete (env as Record<string, string | undefined>).CONTROLLER_HUB;
-  delete (env as Record<string, string | undefined>).CONTROLLER_RELAY_PIN;
+  const env = link.env;
 
   return new Promise((resolve) => {
     let settled = false;
@@ -236,6 +242,97 @@ function detectCopilot(): Promise<CopilotInfo> {
   });
 }
 
+// ---------------------------------------------------------------- artefactos
+//
+// Os artefactos do claude.ai chegam do hub pelo relay e são mostrados numa
+// janela própria, servidos da memória pelo esquema compilot-art://. A janela
+// não tem rede: tudo o que não venha desse esquema é cancelado, por isso a
+// máquina onde o COMPILOT corre nunca fala com o claude.ai. O JavaScript da
+// página corre; o que depende do claude.ai (dados, conectores) não.
+
+const ART_SCHEME = 'compilot-art';
+const artifactUrlRe = /^https:\/\/claude\.ai\/(?:code\/)?artifact\/[A-Za-z0-9-]{8,64}/;
+protocol.registerSchemesAsPrivileged([{ scheme: ART_SCHEME, privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true } }]);
+
+interface Viewer {
+  host: string; // em minúsculas: os esquemas standard baixam a caixa do host
+  win: BrowserWindow;
+  payload: ArtifactPayload;
+  files: Map<string, { type: string; data: Buffer }>;
+  notes: ArtifactNote[];
+}
+const viewers = new Map<string, Viewer>(); // por id de artefacto
+let viewerSeq = 0;
+let viewerSessionReady = false;
+
+function viewerSession() {
+  const ses = session.fromPartition('artifact-viewer'); // sem persist: nada fica em disco
+  if (viewerSessionReady) return ses;
+  viewerSessionReady = true;
+  ses.protocol.handle(ART_SCHEME, (req) => {
+    const u = new URL(req.url);
+    const v = [...viewers.values()].find((x) => x.host === u.hostname);
+    let p = decodeURIComponent(u.pathname.replace(/^\/+/, ''));
+    if (p === '') p = 'index.html';
+    const f = v?.files.get(p);
+    if (!f) return new Response('não encontrado', { status: 404 });
+    return new Response(new Uint8Array(f.data), { headers: { 'content-type': f.type } });
+  });
+  ses.webRequest.onBeforeRequest((d, cb) => cb({ cancel: !/^(compilot-art|data|blob|devtools):/i.test(d.url) }));
+  ses.setPermissionRequestHandler((_wc, _perm, cb) => cb(false));
+  return ses;
+}
+
+function viewerFor(e: IpcMainEvent | IpcMainInvokeEvent): Viewer | undefined {
+  return [...viewers.values()].find((v) => !v.win.isDestroyed() && v.win.webContents.id === e.sender.id);
+}
+
+function showArtifact(a: ArtifactPayload): void {
+  const files = new Map<string, { type: string; data: Buffer }>();
+  for (const f of a.files) files.set(f.path, { type: f.mediaType || 'application/octet-stream', data: Buffer.from(f.data, 'base64') });
+  let v = viewers.get(a.id);
+  if (v && !v.win.isDestroyed()) {
+    v.payload = a;
+    v.files = files;
+    v.win.setTitle(`${a.title || 'Artefacto'} — COMPILOT`);
+    v.win.webContents.reloadIgnoringCache();
+    if (v.win.isMinimized()) v.win.restore();
+    v.win.focus();
+    return;
+  }
+  const host = `a${++viewerSeq}`;
+  const win = new BrowserWindow({
+    width: 1100,
+    height: 820,
+    title: `${a.title || 'Artefacto'} — COMPILOT`,
+    autoHideMenuBar: true,
+    backgroundColor: '#ffffff',
+    webPreferences: {
+      session: viewerSession(),
+      preload: join(__dirname, 'viewer-preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+  win.removeMenu();
+  v = { host, win, payload: a, files, notes: v?.notes ?? [] };
+  viewers.set(a.id, v);
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  win.webContents.on('will-navigate', (e, url) => {
+    if (!url.startsWith(`${ART_SCHEME}://${host}/`)) e.preventDefault();
+  });
+  win.webContents.on('before-input-event', (_e, input) => {
+    if (input.type === 'keyDown' && input.key === 'F12') win.webContents.toggleDevTools();
+  });
+  win.on('closed', () => {
+    if (viewers.get(a.id)?.win === win) viewers.delete(a.id);
+  });
+  win.setTitle(`${a.title || 'Artefacto'} — COMPILOT`);
+  win.on('page-title-updated', (e) => e.preventDefault());
+  void win.loadURL(`${ART_SCHEME}://${host}/index.html`);
+}
+
 function createWindow(): void {
   win = new BrowserWindow({
     width: 1240,
@@ -256,7 +353,9 @@ function createWindow(): void {
   win.loadFile(join(__dirname, 'index.html'));
   // Ligações nas respostas do Claude abrem no browser, nunca dentro da app.
   win.webContents.setWindowOpenHandler(({ url }) => {
-    if (/^https?:\/\//i.test(url)) shell.openExternal(url);
+    // Os artefactos abrem na janela do COMPILOT, que os vai buscar ao hub.
+    if (artifactUrlRe.test(url)) win?.webContents.send('artifact:open', url);
+    else if (/^https?:\/\//i.test(url)) shell.openExternal(url);
     return { action: 'deny' };
   });
   win.webContents.on('will-navigate', (e) => e.preventDefault());
@@ -289,6 +388,7 @@ if (!app.requestSingleInstanceLock()) {
       const keys = Object.keys(patch ?? {});
       if (agentState.running && keys.length > 0 && keys.every((k) => k === 'roots')) return publicSettings();
       await startAgent(); // as definições só valem num agent novo; a ligação ao relay cai
+      browserSettingsChanged();
       return publicSettings();
     });
     ipcMain.handle('agent:get', () => agentState);
@@ -313,10 +413,38 @@ if (!app.requestSingleInstanceLock()) {
       return text;
     });
 
+    initBrowser({ agentPath, linkArgs, log: pushLog });
+    ipcMain.handle('browser:open', (_e, url?: string) => openBrowser(typeof url === 'string' ? url : undefined));
+    ipcMain.handle('artifact:show', (_e, a: ArtifactPayload) => showArtifact(a));
+    // Pedidos da janela do artefacto (do seu preload).
+    ipcMain.handle('viewer:init', (e) => {
+      const v = viewerFor(e);
+      return v ? { url: v.payload.url, title: v.payload.title, source: v.payload.source, notes: v.notes } : null;
+    });
+    ipcMain.on('viewer:notes', (e, notes: ArtifactNote[]) => {
+      const v = viewerFor(e);
+      if (v && Array.isArray(notes)) v.notes = notes.slice(0, 200);
+    });
+    ipcMain.on('viewer:send', (e, notes: ArtifactNote[]) => {
+      const v = viewerFor(e);
+      if (!v || !win || !Array.isArray(notes) || !notes.length) return;
+      win.webContents.send('artifact:notes', { url: v.payload.url, title: v.payload.title, notes });
+      v.notes = [];
+      if (win.isMinimized()) win.restore();
+      win.focus();
+    });
+    ipcMain.on('viewer:refresh', (e) => {
+      const v = viewerFor(e);
+      if (v && win) win.webContents.send('artifact:refresh', v.payload.url);
+    });
+
     createWindow();
     void startAgent();
   });
 
   app.on('window-all-closed', () => app.quit());
-  app.on('before-quit', () => stopAgent());
+  app.on('before-quit', () => {
+    stopAgent();
+    stopBrowser();
+  });
 }

@@ -27,6 +27,7 @@ import (
 	"github.com/rafaellucena31/controller/internal/relay"
 	"github.com/rafaellucena31/controller/internal/secure"
 	"github.com/rafaellucena31/controller/internal/tools"
+	"github.com/rafaellucena31/controller/internal/tunnel"
 )
 
 func main() {
@@ -63,6 +64,7 @@ func main() {
 	project := flag.String("project", "", "com --chat: projeto (id ou nome)")
 	session := flag.String("session", "", "com --chat: continua a conversa com este id")
 	raw := flag.Bool("raw", false, "com --chat: imprime os eventos tal como chegam (JSON por linha)")
+	proxy := flag.String("proxy", "", "abre um proxy HTTP local neste endereço (ex.: 127.0.0.1:8899) que navega através do hub (precisa do hub com --tunnel)")
 	version := flag.Bool("version", false, "mostra a versão e sai")
 	flag.Parse()
 
@@ -128,6 +130,30 @@ func main() {
 		// Uma linha de JSON no stdout: é assim que a interface descobre a porta e o token.
 		out, _ := json.Marshal(map[string]string{"url": "ws://" + addr + "/ui", "token": token, "version": protocol.Version})
 		fmt.Println(string(out))
+		<-ctx.Done()
+		return
+	}
+
+	if *proxy != "" {
+		tc := &tunnel.Client{DialHub: func(ctx context.Context) (tunnel.MsgConn, error) {
+			dctx, cancel := context.WithTimeout(ctx, 40*time.Second)
+			defer cancel()
+			return agent.DialSecure(dctx, t)
+		}}
+		defer tc.Close()
+		cctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+		err := tc.Check(cctx)
+		cancel()
+		if err != nil {
+			fail("%v", err)
+		}
+		px := tunnel.NewProxy(tc.DialContext, log.New(os.Stderr, "", log.LstdFlags).Printf)
+		addr, err := px.Listen(*proxy)
+		if err != nil {
+			fail("%v", err)
+		}
+		defer px.Close()
+		fmt.Printf("proxy: http://%s:%s@%s\n", px.User, px.Pass, addr)
 		<-ctx.Done()
 		return
 	}

@@ -9,7 +9,7 @@ const common = { bundle: true, sourcemap: true, logLevel: 'info' };
 
 await build({
   ...common,
-  entryPoints: { main: 'src/main/main.ts', preload: 'src/main/preload.ts' },
+  entryPoints: { main: 'src/main/main.ts', preload: 'src/main/preload.ts', 'viewer-preload': 'src/main/viewer-preload.ts', 'browser-preload': 'src/main/browser-preload.ts' },
   outdir: 'build',
   platform: 'node',
   format: 'cjs',
@@ -19,7 +19,7 @@ await build({
 
 await build({
   ...common,
-  entryPoints: { renderer: 'src/renderer/app.tsx' },
+  entryPoints: { renderer: 'src/renderer/app.tsx', 'browser-ui': 'src/renderer/browser-ui.ts' },
   outdir: 'build',
   platform: 'browser',
   format: 'iife',
@@ -29,3 +29,4 @@ await build({
 });
 
 cpSync('src/renderer/index.html', 'build/index.html');
+cpSync('src/renderer/browser.html', 'build/browser.html');

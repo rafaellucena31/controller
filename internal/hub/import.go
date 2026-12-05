@@ -98,6 +98,46 @@ func findTranscript(src string) (string, error) {
 	}
 }
 
+// moveTranscript leva o registo de uma conversa da pasta de um projeto para a
+// de outro, no armazenamento do Claude Code (que agrupa as sessões pela pasta
+// de trabalho). Fica com o mesmo id; a pasta de trabalho de cada entrada passa
+// a ser a nova. A pasta auxiliar da sessão (subagentes, resultados grandes),
+// se existir, vai junto. Uma conversa sem registo não tem nada a mudar.
+func moveTranscript(fromDir, toDir, id string) error {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return err
+	}
+	root := filepath.Join(home, ".claude", "projects")
+	src := filepath.Join(root, encodeDir(fromDir), id+".jsonl")
+	destDir := filepath.Join(root, encodeDir(toDir))
+	if _, err := os.Stat(src); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err := os.MkdirAll(destDir, 0o700); err != nil {
+		return err
+	}
+	dest := filepath.Join(destDir, id+".jsonl")
+	if _, err := os.Stat(dest); err == nil {
+		return fmt.Errorf("já existe um registo desta conversa em %s", destDir)
+	}
+	if _, err := copyTranscript(src, dest, id, toDir); err != nil {
+		return err
+	}
+	if aux := filepath.Join(root, encodeDir(fromDir), id); dirExists(aux) {
+		if err := os.Rename(aux, filepath.Join(destDir, id)); err != nil {
+			os.Remove(dest)
+			return err
+		}
+	}
+	return os.Remove(src)
+}
+
+func dirExists(p string) bool {
+	st, err := os.Stat(p)
+	return err == nil && st.IsDir()
+}
+
 // copyTranscript copia o registo linha a linha, trocando o id da sessão e a
 // pasta de trabalho de cada entrada pelos da cópia. Linhas que não sejam um
 // objeto JSON seguem como estão. Devolve o número de mensagens de conversa.

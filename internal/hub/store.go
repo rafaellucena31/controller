@@ -424,6 +424,52 @@ func (s *Store) TouchSessionPrefixed(id, project, firstPrompt, prefix string) er
 	return s.save()
 }
 
+// RenameProject muda o nome de um projeto da instância. A pasta não muda (tem
+// o id, não o nome), por isso as conversas continuam onde estavam.
+func (s *Store) RenameProject(id, instance, name string) (string, error) {
+	name = strings.Join(strings.Fields(name), " ")
+	if name == "" || len(name) > 80 {
+		return "", errors.New("nome do projeto inválido (1 a 80 caracteres)")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.refresh()
+	at := -1
+	for i, p := range s.data.Projects {
+		if p.Instance != instance {
+			continue
+		}
+		if p.ID == id {
+			at = i
+		} else if strings.EqualFold(p.Name, name) {
+			return "", fmt.Errorf("já existe um projeto chamado %q", name)
+		}
+	}
+	if at < 0 {
+		return "", errors.New("projeto desconhecido")
+	}
+	if s.data.Projects[at].Name == name {
+		return name, nil
+	}
+	s.data.Projects[at].Name = name
+	return name, s.save()
+}
+
+// MoveSession passa uma sessão para outro projeto, no índice. O registo da
+// conversa no Claude Code tem de ser mudado de pasta à parte (moveTranscript).
+func (s *Store) MoveSession(id, project string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.refresh()
+	for i := range s.data.Sessions {
+		if s.data.Sessions[i].ID == id {
+			s.data.Sessions[i].Project = project
+			return s.save()
+		}
+	}
+	return errors.New("sessão desconhecida")
+}
+
 // maxTitle é o tamanho máximo de um título escolhido pelo utilizador.
 const maxTitle = 120
 

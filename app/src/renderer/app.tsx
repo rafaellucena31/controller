@@ -140,17 +140,35 @@ function toolDetail(input: any): string {
  * Campo do nome da conversa. Guarda o texto em estado próprio: numa conversa
  * longa, redesenhar a app inteira a cada tecla tornava a escrita lentíssima.
  */
-function RenameInput({ initial, onDone, onCancel }: { initial: string; onDone: (title: string) => void; onCancel: () => void }) {
+function RenameInput({
+  initial,
+  onDone,
+  onCancel,
+  className = 'rename',
+  maxLength = 120,
+  label = 'Nome da conversa',
+  placeholder,
+}: {
+  initial: string;
+  onDone: (title: string) => void;
+  onCancel: () => void;
+  className?: string;
+  maxLength?: number;
+  label?: string;
+  placeholder?: string;
+}) {
   const [value, setValue] = useState(initial);
   const ended = useRef(false); // Enter/Esc já trataram; o blur que vem a seguir não grava
   return (
     <input
-      className="rename"
+      className={className}
       autoFocus
       value={value}
-      maxLength={120}
+      maxLength={maxLength}
       spellCheck={false}
-      aria-label="Nome da conversa"
+      aria-label={label}
+      placeholder={placeholder}
+      onClick={(e) => e.stopPropagation()}
       onChange={(e) => setValue(e.target.value)}
       onFocus={(e) => e.currentTarget.select()}
       onKeyDown={(e) => {
@@ -805,6 +823,12 @@ function unsplitInject(msgs: Msg[], shown: Msg): Msg[] {
 }
 const short = (t: string, n = 60) => (t.length > n ? t.slice(0, n) + '…' : t);
 
+/** Mensagens desenhadas de cada vez numa conversa longa. */
+const PAGE = 40;
+
+/** Tipo de dados de uma conversa arrastada no painel (para a mover de projeto). */
+const DRAG_SESSION = 'application/x-compilot-session';
+
 // Ícones (traço, herdam a cor do texto).
 function Svg({ children, size = 14 }: { children: ReactNode; size?: number }) {
   return (
@@ -836,6 +860,13 @@ const IconPencil = () => (
   <Svg>
     <path d="M4 20h4L19 9l-4-4L4 16v4z" />
     <path d="M13.5 6.5l4 4" />
+  </Svg>
+);
+const IconMove = () => (
+  <Svg>
+    <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+    <path d="M10 13h6" />
+    <path d="M13.5 10.5L16 13l-2.5 2.5" />
   </Svg>
 );
 const IconSidebar = () => (
@@ -891,6 +922,9 @@ function App() {
   const setToast = useCallback((text: string | null, kind: 'error' | 'info' = 'error') => setToastState(text ? { text, kind } : null), []);
   const note = useCallback((text: string) => setToast(text, 'info'), [setToast]);
   const [renaming, setRenaming] = useState<string | null>(null); // título a editar na conversa aberta
+  const [renamingProject, setRenamingProject] = useState<string | null>(null); // id do projeto a renomear
+  const [moveAt, setMoveAt] = useState<{ left: number; top: number } | null>(null); // menu «Mover para…» (posição no ecrã)
+  const [dropOn, setDropOn] = useState<string | null>(null); // projeto por baixo de uma conversa arrastada
   // Painel dos projetos e conversas: recolhe-se (Ctrl+B) e fica assim entre arranques.
   const [sideOpen, setSideOpen] = useState(() => localStorage.getItem('compilot.side') !== 'closed');
   const setSide = useCallback((open: boolean) => {
@@ -940,6 +974,13 @@ function App() {
   viewKeyRef.current = viewKey;
   const current = chats.current.get(viewKey);
   const messages = current?.msgs ?? NO_MSGS;
+  // Numa conversa longa só se desenham as últimas mensagens: desenhá-las todas
+  // de uma vez prendia a janela (nem as teclas entravam). As anteriores vêm a pedido.
+  // O número fica preso à conversa: ao trocar volta logo a PAGE, já no primeiro desenho.
+  const [shownFor, setShownFor] = useState({ key: viewKey, n: PAGE });
+  const shown = shownFor.key === viewKey ? shownFor.n : PAGE;
+  const showMore = () => setShownFor({ key: viewKey, n: shown + PAGE });
+  const hidden = Math.max(0, messages.length - shown);
   const busy = !!current?.busy;
 
   const patchChat = useCallback((key: string, fn: (c: Chat) => Chat) => {
@@ -1197,10 +1238,9 @@ function App() {
       .finally(() => view.current === v && setLoadingHistory(false));
   }
 
-  async function createProject(e: FormEvent) {
-    e.preventDefault();
-    const name = (newProject ?? '').trim();
-    if (!name || !client) return;
+  async function createProject(raw: string) {
+    const name = raw.trim();
+    if (!name || !client) return setNewProject(null);
     try {
       const p = await client.call<Project>('project.create', { name });
       setProjects((ps) => [...ps, p]);
@@ -1608,10 +1648,63 @@ function App() {
   function startRename(title: string) {
     setRenaming(title);
   }
-  // Ao trocar de conversa, a edição do nome é abandonada.
+  // O menu de mover fecha com um clique fora dele ou com Esc.
   useEffect(() => {
+    if (!moveAt) return;
+    const down = (e: MouseEvent) => {
+      if (!(e.target instanceof Element && e.target.closest('.move-wrap'))) setMoveAt(null);
+    };
+    const key = (e: globalThis.KeyboardEvent) => e.key === 'Escape' && setMoveAt(null);
+    window.addEventListener('mousedown', down);
+    window.addEventListener('keydown', key);
+    return () => {
+      window.removeEventListener('mousedown', down);
+      window.removeEventListener('keydown', key);
+    };
+  }, [moveAt]);
+
+  // Ao trocar de conversa, a edição do nome e o menu de mover são abandonados.
+  useEffect(() => {
+    setMoveAt(null);
     setRenaming(null);
   }, [sessionId]);
+
+  /** Muda o nome de um projeto (a pasta e as conversas ficam). */
+  async function renameProject(pid: string, raw: string) {
+    setRenamingProject(null);
+    const c = clientRef.current;
+    const name = raw.replace(/\s+/g, ' ').trim();
+    const old = projects.find((p) => p.id === pid)?.name ?? '';
+    if (!c || !name || name === old) return;
+    try {
+      const r = await c.call<{ name: string }>('project.rename', { project: pid, name });
+      setProjects((ps) => ps.map((p) => (p.id === pid ? { ...p, name: r.name } : p)).sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase())));
+    } catch (e) {
+      fail(e);
+    }
+  }
+
+  /** Passa uma conversa para outro projeto; se for a aberta, a vista vai com ela. */
+  async function moveSession(sid: string, to: string) {
+    setMoveAt(null);
+    const c = clientRef.current;
+    const from = projectId;
+    if (!c || !from || to === from) return;
+    const ch = chats.current.get(sid);
+    if (active(ch)) return fail(new Error('Esta conversa tem um pedido a correr: espera que acabe.'));
+    try {
+      await c.call('session.move', { session: sid, project: to });
+      if (ch) chats.current.set(sid, { ...ch, project: to });
+      note(`Conversa movida para «${projects.find((p) => p.id === to)?.name ?? 'outro projeto'}».`);
+      if (sid === sessionId) {
+        // A conversa aberta fica como está (sem recarregar o histórico); só muda o projeto à volta.
+        setSessions([]);
+        setProjectId(to);
+      } else loadSessions(from);
+    } catch (e) {
+      fail(e);
+    }
+  }
 
   /** Muda o nome da conversa no hub (e no claude.ai, se estiver em controlo remoto). */
   async function renameSession(sid: string, title: string) {
@@ -1744,18 +1837,47 @@ function App() {
             </span>
           </div>
           {newProject !== null && (
-            <form className="new-project" onSubmit={createProject}>
-              <input autoFocus value={newProject} placeholder="Nome do projeto" onChange={(e) => setNewProject(e.target.value)} onKeyDown={(e) => e.key === 'Escape' && setNewProject(null)} />
-            </form>
+            <div className="new-project">
+              <RenameInput className="" initial="" maxLength={80} label="Nome do projeto novo" placeholder="Nome do projeto" onDone={(name) => void createProject(name)} onCancel={() => setNewProject(null)} />
+            </div>
           )}
           <div className="side-list">
             {projects.map((p) => (
               <div key={p.id} className="project">
                 <div className="row">
-                  <button className={'item project-name' + (p.id === projectId ? ' sel' : '')} onClick={() => openChat(p.id, null)}>
-                    {p.name}
-                    {p.id !== projectId && projectActive(p.id) && <span className="running" title="Tem conversas a correr" />}
-                  </button>
+                  {renamingProject === p.id ? (
+                    <RenameInput className="side-rename" initial={p.name} maxLength={80} label="Nome do projeto" onDone={(n) => void renameProject(p.id, n)} onCancel={() => setRenamingProject(null)} />
+                  ) : (
+                    <button
+                      className={'item project-name' + (p.id === projectId ? ' sel' : '') + (dropOn === p.id ? ' drop' : '')}
+                      onClick={() => openChat(p.id, null)}
+                      onDoubleClick={() => connected && setRenamingProject(p.id)}
+                      title={p.id === projectId ? 'Duplo clique para mudar o nome' : `Abrir ${p.name}. Arrasta uma conversa para aqui para a mover.`}
+                      onDragOver={(e) => {
+                        if (p.id === projectId || !e.dataTransfer.types.includes(DRAG_SESSION)) return;
+                        e.preventDefault();
+                        e.dataTransfer.dropEffect = 'move';
+                        if (dropOn !== p.id) setDropOn(p.id);
+                      }}
+                      onDragLeave={() => setDropOn((d) => (d === p.id ? null : d))}
+                      onDrop={(e) => {
+                        setDropOn(null);
+                        const sid = e.dataTransfer.getData(DRAG_SESSION);
+                        if (sid && p.id !== projectId) {
+                          e.preventDefault();
+                          void moveSession(sid, p.id);
+                        }
+                      }}
+                    >
+                      {p.name}
+                      {p.id !== projectId && projectActive(p.id) && <span className="running" title="Tem conversas a correr" />}
+                    </button>
+                  )}
+                  {renamingProject !== p.id && (
+                    <button className="del edit" disabled={!connected} onClick={() => setRenamingProject(p.id)} title="Mudar o nome do projeto" aria-label={`Mudar o nome do projeto ${p.name}`}>
+                      <IconPencil />
+                    </button>
+                  )}
                   <button className="del" disabled={!connected || projectActive(p.id)} onClick={() => deleteProject(p)} title="Remover o projeto e as suas conversas" aria-label={`Remover o projeto ${p.name}`}>
                     ×
                   </button>
@@ -1775,7 +1897,17 @@ function App() {
                     ))}
                     {sessions.map((s) => (
                       <div key={s.id} className="row">
-                        <button className={'item session' + (s.id === sessionId ? ' sel' : '')} onClick={() => openChat(p.id, s.id)} title={s.title}>
+                        <button
+                          className={'item session' + (s.id === sessionId ? ' sel' : '')}
+                          onClick={() => openChat(p.id, s.id)}
+                          title={projects.length > 1 ? `${s.title}\n(arrasta para outro projeto para a mover)` : s.title}
+                          draggable={connected && projects.length > 1 && !active(chats.current.get(s.id))}
+                          onDragStart={(e) => {
+                            e.dataTransfer.setData(DRAG_SESSION, s.id);
+                            e.dataTransfer.effectAllowed = 'move';
+                          }}
+                          onDragEnd={() => setDropOn(null)}
+                        >
                           <span className="title">{s.title || 'Conversa'}</span>
                           {(chats.current.get(s.id)?.remoteUrl ?? s.remote?.url) && (
                             <span className="remote-mark" title="Controlo remoto ligado: aberta no telemóvel e no claude.ai">
@@ -1847,6 +1979,35 @@ function App() {
                   <button className="icon-btn" onClick={() => startRename(session.title)} disabled={!connected} title="Mudar o nome da conversa (também no claude.ai, se estiver em controlo remoto)" aria-label="Mudar o nome da conversa">
                     <IconPencil />
                   </button>
+                )}
+                {session && !forkOf && projects.length > 1 && (
+                  <span className="move-wrap">
+                    <button
+                      className={'icon-btn' + (moveAt ? ' on' : '')}
+                      onClick={(e) => {
+                        const r = e.currentTarget.getBoundingClientRect();
+                        setMoveAt((m) => (m ? null : { left: r.left, top: r.bottom + 4 }));
+                      }}
+                      disabled={!connected || busy || !!current?.remoteUrl}
+                      title={current?.remoteUrl ? 'Desliga o controlo remoto para mover a conversa' : busy ? 'Espera que o pedido acabe para mover a conversa' : 'Mover a conversa para outro projeto'}
+                      aria-label="Mover a conversa para outro projeto"
+                      aria-expanded={!!moveAt}
+                    >
+                      <IconMove />
+                    </button>
+                    {moveAt && (
+                      <div className="menu" role="menu" style={moveAt} onMouseLeave={() => setMoveAt(null)}>
+                        <div className="menu-title">Mover para</div>
+                        {projects
+                          .filter((p) => p.id !== projectId)
+                          .map((p) => (
+                            <button key={p.id} role="menuitem" className="menu-item" onClick={() => void moveSession(session.id, p.id)}>
+                              {p.name}
+                            </button>
+                          ))}
+                      </div>
+                    )}
+                  </span>
                 )}
                 {session && !forkOf && (
                   <button className="link fork" onClick={startFork} disabled={busy} title="Continua esta conversa numa cópia nova; a original fica como está">
@@ -1928,8 +2089,25 @@ function App() {
                 )}
               </div>
             )}
-            {messages.map((m, i) => (
-              <MessageView key={i} m={m} />
+            {hidden > 0 && (
+              <div className="earlier">
+                <button
+                  className="secondary"
+                  onClick={() => {
+                    // Mantém à vista a mensagem que lá estava, apesar das que entram por cima.
+                    const el = scroller.current;
+                    const before = el ? el.scrollHeight - el.scrollTop : 0;
+                    showMore();
+                    requestAnimationFrame(() => el && (el.scrollTop = el.scrollHeight - before));
+                  }}
+                >
+                  Mostrar {Math.min(PAGE, hidden)} mensagens anteriores
+                </button>
+                <span className="muted">{hidden} por mostrar</span>
+              </div>
+            )}
+            {messages.slice(hidden).map((m, i) => (
+              <MessageView key={hidden + i} m={m} />
             ))}
           </div>
 

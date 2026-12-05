@@ -216,6 +216,8 @@ func (h *Hub) ServeConn(c net.Conn) {
 	lc.Handle("session.history", with(h.sessionHistory))
 	lc.Handle("session.delete", with(h.sessionDelete))
 	lc.Handle("session.rename", with(h.sessionRename))
+	lc.Handle("session.move", with(h.sessionMove))
+	lc.Handle("project.rename", with(h.projectRename))
 	lc.Handle("project.delete", with(h.projectDelete))
 	lc.Handle("chat.send", func(ctx context.Context, data []byte, stream func([]byte) error) ([]byte, error) {
 		return h.chatSend(ctx, lc, pr.Instance(), data, stream)
@@ -384,6 +386,83 @@ func (h *Hub) sessionRename(inst string, data []byte) ([]byte, error) {
 	}
 	h.cfg.Log.Printf("conversa renomeada: sessão=%s", s.ID)
 	return reply(map[string]string{"title": t})
+}
+
+// sessionMove passa uma conversa para outro projeto da mesma instância. O
+// registo do Claude Code muda para a pasta do projeto novo, por isso a conversa
+// continua lá como antes (os ficheiros que criou na pasta antiga ficam onde
+// estão).
+func (h *Hub) sessionMove(inst string, data []byte) ([]byte, error) {
+	var req struct {
+		Session string `json:"session"`
+		Project string `json:"project"`
+	}
+	if err := decode(data, &req); err != nil {
+		return nil, err
+	}
+	s, ok := h.cfg.Store.Session(req.Session)
+	if !ok {
+		return nil, errors.New("sessão desconhecida")
+	}
+	from, ok := h.cfg.Store.Project(s.Project, inst)
+	if !ok {
+		return nil, errors.New("sessão desconhecida")
+	}
+	to, ok := h.cfg.Store.Project(req.Project, inst)
+	if !ok {
+		return nil, errors.New("projeto desconhecido")
+	}
+	if from.ID == to.ID {
+		return reply(map[string]string{"project": to.ID})
+	}
+	if lv := h.liveOf(s.ID, inst); lv != nil {
+		return nil, errors.New("esta conversa tem o controlo remoto ligado: desliga-o primeiro")
+	}
+	// Enquanto muda, a conversa fica ocupada: nenhum pedido começa a meio.
+	h.mu.Lock()
+	if _, busy := h.running[s.ID]; busy {
+		h.mu.Unlock()
+		return nil, errors.New("esta conversa tem um pedido em curso: espera que acabe ou cancela-o")
+	}
+	h.running[s.ID] = runningTurn{cancel: func() {}, instance: inst, project: from.ID}
+	h.mu.Unlock()
+	defer func() {
+		h.mu.Lock()
+		delete(h.running, s.ID)
+		h.mu.Unlock()
+	}()
+	if err := moveTranscript(from.Dir, to.Dir, s.ID); err != nil {
+		return nil, fmt.Errorf("não consegui mudar o registo da conversa: %w", err)
+	}
+	if err := h.cfg.Store.MoveSession(s.ID, to.ID); err != nil {
+		moveTranscript(to.Dir, from.Dir, s.ID) // volta para onde estava
+		return nil, err
+	}
+	h.cfg.Log.Printf("conversa movida: sessão=%s de %s para %s", s.ID, from.Name, to.Name)
+	return reply(map[string]string{"project": to.ID})
+}
+
+// projectRename muda o nome de um projeto. A pasta e as conversas ficam.
+func (h *Hub) projectRename(inst string, data []byte) ([]byte, error) {
+	var req struct {
+		Project string `json:"project"`
+		Name    string `json:"name"`
+	}
+	if err := decode(data, &req); err != nil {
+		return nil, err
+	}
+	old, ok := h.cfg.Store.Project(req.Project, inst)
+	if !ok {
+		return nil, errors.New("projeto desconhecido")
+	}
+	name, err := h.cfg.Store.RenameProject(req.Project, inst, req.Name)
+	if err != nil {
+		return nil, err
+	}
+	if name != old.Name {
+		h.cfg.Log.Printf("projeto renomeado: %s → %s (%s)", old.Name, name, old.ID)
+	}
+	return reply(map[string]string{"name": name})
 }
 
 // sessionDelete remove uma conversa: sai do índice e o registo no armazenamento

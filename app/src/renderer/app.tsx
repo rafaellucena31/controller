@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { AgentState, CompilotApi, CopilotInfo, Executor, PublicSettings, SettingsPatch } from '../shared';
 import { AgentClient, type AdminStatus, type HistoryMessage, type LinkStatus, type Plan, type Project, type Session, type TurnResult } from './agent';
@@ -136,7 +136,39 @@ function toolDetail(input: any): string {
   return s.length > 140 ? s.slice(0, 140) + '…' : s;
 }
 
-function MessageView({ m }: { m: Msg }) {
+/**
+ * Campo do nome da conversa. Guarda o texto em estado próprio: numa conversa
+ * longa, redesenhar a app inteira a cada tecla tornava a escrita lentíssima.
+ */
+function RenameInput({ initial, onDone, onCancel }: { initial: string; onDone: (title: string) => void; onCancel: () => void }) {
+  const [value, setValue] = useState(initial);
+  const ended = useRef(false); // Enter/Esc já trataram; o blur que vem a seguir não grava
+  return (
+    <input
+      className="rename"
+      autoFocus
+      value={value}
+      maxLength={120}
+      spellCheck={false}
+      aria-label="Nome da conversa"
+      onChange={(e) => setValue(e.target.value)}
+      onFocus={(e) => e.currentTarget.select()}
+      onKeyDown={(e) => {
+        if (e.key !== 'Enter' && e.key !== 'Escape') return;
+        ended.current = true;
+        if (e.key === 'Enter') onDone(value);
+        else onCancel();
+      }}
+      onBlur={() => {
+        if (!ended.current) onDone(value);
+      }}
+    />
+  );
+}
+
+// Memo: as mensagens antigas mantêm o mesmo objeto, por isso só se redesenha
+// (e só se volta a converter o markdown) a que mudou.
+const MessageView = memo(function MessageView({ m }: { m: Msg }) {
   if (m.role === 'user') {
     return (
       <div className="msg user">
@@ -169,7 +201,7 @@ function MessageView({ m }: { m: Msg }) {
       {m.error && <div className="msg-error">{m.error}</div>}
     </div>
   );
-}
+});
 
 // ---------------------------------------------------------------- compositor
 
@@ -859,7 +891,6 @@ function App() {
   const setToast = useCallback((text: string | null, kind: 'error' | 'info' = 'error') => setToastState(text ? { text, kind } : null), []);
   const note = useCallback((text: string) => setToast(text, 'info'), [setToast]);
   const [renaming, setRenaming] = useState<string | null>(null); // título a editar na conversa aberta
-  const renameEnded = useRef(true); // Enter/Esc já trataram; o blur que vem a seguir não grava
   // Painel dos projetos e conversas: recolhe-se (Ctrl+B) e fica assim entre arranques.
   const [sideOpen, setSideOpen] = useState(() => localStorage.getItem('compilot.side') !== 'closed');
   const setSide = useCallback((open: boolean) => {
@@ -1575,18 +1606,15 @@ function App() {
   }
 
   function startRename(title: string) {
-    renameEnded.current = false;
     setRenaming(title);
   }
   // Ao trocar de conversa, a edição do nome é abandonada.
   useEffect(() => {
-    renameEnded.current = true;
     setRenaming(null);
   }, [sessionId]);
 
   /** Muda o nome da conversa no hub (e no claude.ai, se estiver em controlo remoto). */
   async function renameSession(sid: string, title: string) {
-    renameEnded.current = true;
     setRenaming(null);
     const c = clientRef.current;
     const t = title.replace(/\s+/g, ' ').trim();
@@ -1809,25 +1837,7 @@ function App() {
               <>
                 <strong>{project.name}</strong>
                 {session && !forkOf && renaming !== null ? (
-                  <input
-                    className="rename"
-                    autoFocus
-                    value={renaming}
-                    maxLength={120}
-                    spellCheck={false}
-                    aria-label="Nome da conversa"
-                    onChange={(e) => setRenaming(e.target.value)}
-                    onFocus={(e) => e.currentTarget.select()}
-                    onKeyDown={(e) => {
-                      if (e.key !== 'Enter' && e.key !== 'Escape') return;
-                      renameEnded.current = true;
-                      if (e.key === 'Enter') void renameSession(session.id, renaming);
-                      else setRenaming(null);
-                    }}
-                    onBlur={() => {
-                      if (!renameEnded.current) void renameSession(session.id, renaming);
-                    }}
-                  />
+                  <RenameInput key={session.id} initial={renaming} onDone={(t) => void renameSession(session.id, t)} onCancel={() => setRenaming(null)} />
                 ) : (
                   <span className="muted title" onDoubleClick={() => session && !forkOf && connected && startRename(session.title)}>
                     {forkOf ? `Fork de «${sessions.find((s) => s.id === forkOf)?.title ?? 'conversa'}» — o próximo pedido cria a cópia` : session ? session.title : current?.title || 'Nova conversa'}

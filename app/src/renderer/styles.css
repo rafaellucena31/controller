@@ -927,6 +927,24 @@ button.icon-btn:hover:not(:disabled) {
   margin-top: 3px;
   color: var(--text);
 }
+.modal label select {
+  display: block;
+  width: 100%;
+  margin-top: 3px;
+  font: inherit;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 7px 10px;
+  outline: none;
+}
+.modal label select:focus {
+  border-color: var(--accent);
+}
+.modal .row.even {
+  grid-template-columns: 1fr 1fr;
+}
 .label-row {
   display: flex;
   justify-content: space-between;

@@ -243,6 +243,9 @@ function Composer(p: {
   busy: boolean;
   options: ChatOptions;
   setOptions: (o: ChatOptions) => void;
+  /** O que «omissão» quer dizer (das Definições; vazio = o do Claude Code). */
+  defaultModel: string;
+  defaultEffort: string;
   canFork: boolean;
   onFork: () => void;
   onNew: () => void;
@@ -487,7 +490,7 @@ function Composer(p: {
             <option value="plan">Plan mode</option>
           </select>
           <select value={p.options.model} onChange={(e) => p.setOptions({ ...p.options, model: e.target.value })} title="Modelo (ou /model nome)">
-            <option value="">Modelo: omissão</option>
+            <option value="">{p.defaultModel ? `Modelo: omissão (${p.defaultModel})` : 'Modelo: omissão'}</option>
             {MODELS.map((m) => (
               <option key={m} value={m}>
                 {m}
@@ -496,7 +499,7 @@ function Composer(p: {
             {customModel && <option value={p.options.model}>{p.options.model}</option>}
           </select>
           <select value={p.options.effort} onChange={(e) => p.setOptions({ ...p.options, effort: e.target.value })} title="Esforço (ou /effort nível)">
-            <option value="">Esforço: omissão</option>
+            <option value="">{p.defaultEffort ? `Esforço: omissão (${p.defaultEffort})` : 'Esforço: omissão'}</option>
             {EFFORTS.map((m) => (
               <option key={m} value={m}>
                 {m}
@@ -548,6 +551,8 @@ function SettingsModal(props: {
   const [adminMinutes, setAdminMinutes] = useState(String(s.adminMinutes));
   const [instanceId, setInstanceId] = useState(s.instanceId);
   const [sessionPrefix, setSessionPrefix] = useState(s.sessionPrefix ?? '');
+  const [defaultModel, setDefaultModel] = useState(s.defaultModel ?? '');
+  const [defaultEffort, setDefaultEffort] = useState(s.defaultEffort ?? '');
   const [executor, setExecutor] = useState<Executor>(s.executor === 'copilot' && !props.copilot.installed ? 'claude' : s.executor);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -585,6 +590,8 @@ function SettingsModal(props: {
       await props.onSave({
         instanceId: instanceId.trim(),
         sessionPrefix,
+        defaultModel,
+        defaultEffort,
         relayUrl,
         relayRoom,
         adminRoom,
@@ -651,6 +658,31 @@ function SettingsModal(props: {
           Prefixo do título
           <input value={sessionPrefix} onChange={(e) => setSessionPrefix(e.target.value)} placeholder="ex.: [WS] ou ALS ·" maxLength={40} spellCheck={false} />
         </label>
+
+        <h3>Modelo e esforço por omissão</h3>
+        <p className="hint">Usados quando o compositor está em «omissão», nos pedidos, nos planos e no controlo remoto. Vazio deixa o Claude Code escolher. Escolher outro valor no compositor (ou /model, /effort) continua a mandar.</p>
+        <div className="row even">
+          <label>
+            Modelo
+            <input value={defaultModel} onChange={(e) => setDefaultModel(e.target.value)} list="compilot-models" placeholder="o do Claude Code" maxLength={64} spellCheck={false} />
+            <datalist id="compilot-models">
+              {MODELS.map((m) => (
+                <option key={m} value={m} />
+              ))}
+            </datalist>
+          </label>
+          <label>
+            Esforço
+            <select value={defaultEffort} onChange={(e) => setDefaultEffort(e.target.value)}>
+              <option value="">o do Claude Code</option>
+              {EFFORTS.map((m) => (
+                <option key={m} value={m}>
+                  {m}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
 
         <h3>Pastas de projeto nesta máquina</h3>
         <p className="hint">São pontos de partida, não limites: a primeira é a pasta por omissão de um projeto, e escolhes a de cada projeto no cabeçalho da conversa. A partir dela o COMPILOT pode ir a qualquer pasta desta máquina. Em «Bypass permissions» pode alterar ficheiros e correr comandos; em «Só leitura» e «Plan mode» só lê.</p>
@@ -1129,6 +1161,11 @@ function App() {
     client.call('ui.prefix', { prefix: sessionPrefix }).catch(fail);
   }, [client, sessionPrefix, fail]);
 
+  // Modelo e esforço de cada pedido: os do compositor ou, em «omissão», os das
+  // Definições; vazio deixa o Claude Code escolher.
+  const model = options.model || settings?.defaultModel || '';
+  const effort = options.effort || settings?.defaultEffort || '';
+
   // syncRemote é definida mais abaixo e muda a cada render; loadSessions chama a última.
   const syncRemoteRef = useRef<(pid: string, ss: Session[]) => void>(() => {});
   const loadSessions = useCallback(
@@ -1443,7 +1480,7 @@ function App() {
         if (fork) throw new Error('Envia primeiro um pedido normal para criar a cópia; depois liga o Copilot.');
         const plan = await client.call<Plan>(
           'orch.plan.create',
-          { root, project: pid, session: from ?? undefined, request: prompt, model: options.model || undefined, effort: options.effort || undefined, executor: 'copilot' },
+          { root, project: pid, session: from ?? undefined, request: prompt, model: model || undefined, effort: effort || undefined, executor: 'copilot' },
           (ev) => {
             if (ev?.type === 'compilot_session') patch((c) => ({ ...c, hubSession: ev.session_id }));
             else if (ev?.type === 'assistant') {
@@ -1479,8 +1516,8 @@ function App() {
       session: from ?? undefined,
       fork: fork ? true : undefined,
       prompt,
-      model: options.model || undefined,
-      effort: options.effort || undefined,
+      model: model || undefined,
+      effort: effort || undefined,
       mode: options.mode === 'plan' ? 'plan' : 'bypassPermissions',
       write: options.mode === 'bypassPermissions' ? true : undefined,
       root: q.folder || undefined,
@@ -1530,8 +1567,8 @@ function App() {
   function remoteParams(pid: string) {
     const dir = folders[pid] || settings?.roots[0] || '';
     return {
-      model: options.model || undefined,
-      effort: options.effort || undefined,
+      model: model || undefined,
+      effort: effort || undefined,
       mode: options.mode === 'plan' ? 'plan' : 'bypassPermissions',
       write: options.mode === 'bypassPermissions' ? true : undefined,
       root: dir || undefined,
@@ -1954,8 +1991,8 @@ function App() {
               projectId={projectId}
               sessionId={sessionId}
               sessionTitle={session?.title ?? ''}
-              model={options.model}
-              effort={options.effort}
+              model={model}
+              effort={effort}
               defaultExecutor={settings?.executor ?? 'claude'}
               copilot={copilot.installed}
               focus={focusPlan}
@@ -2117,6 +2154,8 @@ function App() {
             busy={busy}
             options={options}
             setOptions={setOptions}
+            defaultModel={settings?.defaultModel ?? ''}
+            defaultEffort={settings?.defaultEffort ?? ''}
             canFork={!!sessionId && !forkOf && !busy}
             workflow={workflow}
             setWorkflow={setWorkflow}

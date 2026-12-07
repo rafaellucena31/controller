@@ -15,6 +15,10 @@ export interface PublicSettings {
   instanceId: string;
   /** Vai à frente do título de cada conversa nova (vazio = nenhum). */
   sessionPrefix: string;
+  /** Modelo quando o compositor está em «omissão» (vazio = o do Claude Code). */
+  defaultModel: string;
+  /** Esforço quando o compositor está em «omissão» (vazio = o do Claude Code). */
+  defaultEffort: string;
   hasToken: boolean;
   hasPassword: boolean;
   /** Os segredos ficam cifrados pelo Windows (DPAPI); false se não for possível. */
@@ -32,6 +36,8 @@ export interface SettingsPatch {
   executor?: Executor;
   instanceId?: string;
   sessionPrefix?: string;
+  defaultModel?: string;
+  defaultEffort?: string;
   relayToken?: string;
   linkPassword?: string;
 }

@@ -24,6 +24,9 @@ interface StoredSettings {
   instanceId: string;
   /** Prefixo do título das conversas novas. */
   sessionPrefix: string;
+  /** Modelo e esforço quando o compositor está em «omissão» (vazio = os do Claude Code). */
+  defaultModel: string;
+  defaultEffort: string;
   /** Segredos cifrados com safeStorage, em base64. */
   tokenEnc?: string;
   passwordEnc?: string;
@@ -39,7 +42,13 @@ const defaults: StoredSettings = {
   executor: 'claude',
   instanceId: '',
   sessionPrefix: '',
+  defaultModel: '',
+  defaultEffort: '',
 };
+
+/** O que o hub aceita (internal/hub/hub.go: modelRe e efforts). */
+const modelRe = /^[A-Za-z0-9][A-Za-z0-9._[\]-]{0,63}$/;
+const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 
 /** Tamanho máximo do prefixo (o hub recusa mais). */
 const MAX_PREFIX = 40;
@@ -63,6 +72,8 @@ function loadSettings(): void {
     const raw = JSON.parse(readFileSync(settingsPath(), 'utf8'));
     settings = { ...defaults, ...raw };
     if (!Array.isArray(settings.roots)) settings.roots = [];
+    if (typeof settings.defaultModel !== 'string' || (settings.defaultModel && !modelRe.test(settings.defaultModel))) settings.defaultModel = '';
+    if (!EFFORTS.includes(settings.defaultEffort)) settings.defaultEffort = '';
   } catch {
     settings = { ...defaults };
   }
@@ -123,6 +134,16 @@ function applyPatch(p: SettingsPatch): void {
     const prefix = p.sessionPrefix.replace(/\s+/g, ' ').trim();
     if ([...prefix].length > MAX_PREFIX) throw new Error(`O prefixo das conversas tem no máximo ${MAX_PREFIX} caracteres.`);
     settings.sessionPrefix = prefix;
+  }
+  if (typeof p.defaultModel === 'string') {
+    const m = p.defaultModel.trim();
+    if (m !== '' && !modelRe.test(m)) throw new Error('Nome de modelo inválido (ex.: opus, sonnet ou claude-opus-5-5).');
+    settings.defaultModel = m;
+  }
+  if (typeof p.defaultEffort === 'string') {
+    const e = p.defaultEffort.trim().toLowerCase();
+    if (e !== '' && !EFFORTS.includes(e)) throw new Error('Esforço inválido: use low, medium, high, xhigh ou max.');
+    settings.defaultEffort = e;
   }
   if (typeof p.instanceId === 'string' && p.instanceId.trim() !== settings.instanceId) {
     const id = p.instanceId.trim();
@@ -398,10 +419,10 @@ if (!app.requestSingleInstanceLock()) {
     ipcMain.handle('settings:get', () => publicSettings());
     ipcMain.handle('settings:set', async (_e, patch: SettingsPatch) => {
       // Só o que o agent usa pede um agent novo. As pastas (pontos de partida
-      // que a interface mostra) e o prefixo (a interface manda-o ao agent)
-      // mudam sem desligar do relay.
+      // que a interface mostra), o prefixo (a interface manda-o ao agent) e o
+      // modelo e esforço por omissão (vão em cada pedido) mudam sem desligar do relay.
       const agentView = () => {
-        const { roots, sessionPrefix, ...rest } = settings;
+        const { roots, sessionPrefix, defaultModel, defaultEffort, ...rest } = settings;
         return JSON.stringify(rest);
       };
       const before = agentView();

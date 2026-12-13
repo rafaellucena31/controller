@@ -13,6 +13,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/rafaellucena31/controller/internal/link"
+	"github.com/rafaellucena31/controller/internal/secure"
 )
 
 // O binário de testes faz de Codex CLI quando esta variável aponta para um
@@ -32,10 +35,16 @@ func fakeCodex(out string) {
 		return
 	}
 	prompt, _ := io.ReadAll(os.Stdin)
-	rec, _ := json.Marshal(map[string]any{"args": os.Args[1:], "prompt": string(prompt), "token": os.Getenv(EnvMCPToken) != ""})
+	cwd, _ := os.Getwd()
+	rec, _ := json.Marshal(map[string]any{"args": os.Args[1:], "prompt": string(prompt), "token": os.Getenv(EnvMCPToken) != "", "cwd": cwd})
 	os.WriteFile(out, rec, 0o600)
 	if strings.Contains(string(prompt), "ESPERA") {
 		time.Sleep(time.Minute) // até ser cancelado
+	}
+	if strings.Contains(string(prompt), "FALHA") {
+		fmt.Println(`{"type":"thread.started","thread_id":"t-falha"}`)
+		fmt.Println(`{"type":"turn.failed","error":{"message":"quota esgotada"}}`)
+		return
 	}
 	for _, l := range []string{
 		`{"type":"thread.started","thread_id":"t1"}`,
@@ -126,11 +135,12 @@ func TestCodexAgent(t *testing.T) {
 		Args   []string `json:"args"`
 		Prompt string   `json:"prompt"`
 		Token  bool     `json:"token"`
+		Cwd    string   `json:"cwd"`
 	}
 	b, _ := os.ReadFile(rec)
 	json.Unmarshal(b, &got)
 	line := strings.Join(got.Args, " ")
-	for _, want := range []string{"exec --json --ephemeral", "--ignore-user-config", "--sandbox read-only", `approval_policy="never"`, "-m gpt-teste", `model_reasoning_effort="low"`,
+	for _, want := range []string{"exec --json", "--ephemeral", "--ignore-user-config", `sandbox_mode="read-only"`, `approval_policy="never"`, "-m gpt-teste", `model_reasoning_effort="low"`,
 		"mcp_servers.remote.command=", "'--mcp-bridge','" + m.ln.Addr().String() + "'", "mcp_servers.remote.env_vars=['" + EnvMCPToken + "']", `default_tools_approval_mode="approve"`} {
 		if !strings.Contains(line, want) {
 			t.Errorf("falta %q na linha de comandos: %s", want, line)
@@ -189,8 +199,8 @@ func TestCodexAgent(t *testing.T) {
 	}
 	b, _ = os.ReadFile(rec)
 	json.Unmarshal(b, &got)
-	if line := strings.Join(got.Args, " "); !strings.Contains(line, "--sandbox danger-full-access") || !strings.Contains(line, "-C "+run.dir) || !strings.Contains(line, `approval_policy="never"`) {
-		t.Errorf("modo aberto: %s", line)
+	if line := strings.Join(got.Args, " "); !strings.Contains(line, `sandbox_mode="danger-full-access"`) || !sameDir(got.Cwd, run.dir) || !strings.Contains(line, `approval_policy="never"`) {
+		t.Errorf("modo aberto: %s (pasta %s)", line, got.Cwd)
 	}
 	if !strings.Contains(got.Prompt, "act on the hub machine") {
 		t.Errorf("modo aberto: pedido = %q", got.Prompt)
@@ -295,5 +305,185 @@ func TestCodexToolOverMCP(t *testing.T) {
 	all := evs.list()
 	if last := all[len(all)-1]; last["event"] != "done" || last["status"] != "stopped" {
 		t.Fatalf("último evento = %v", last)
+	}
+}
+
+// sameDir compara duas pastas sem ligar a atalhos nem a maiúsculas (Windows).
+func sameDir(a, b string) bool {
+	ra, _ := filepath.EvalSymlinks(a)
+	rb, _ := filepath.EvalSymlinks(b)
+	return ra != "" && strings.EqualFold(ra, rb)
+}
+
+// Uma conversa inteira com o Codex como motor: criar, continuar, reabrir.
+func TestCodexConversation(t *testing.T) {
+	rec := filepath.Join(t.TempDir(), "codex.json")
+	t.Setenv(envFakeCodex, rec)
+	st, err := OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	be := &fakeBackend{}
+	h := New(Config{PSK: testPSK, Store: st, Backend: be, Codex: &CodexCLI{Bin: os.Args[0]}})
+	a, b := net.Pipe()
+	go h.ServeConn(b)
+	sc, err := secure.Client(a, testPSK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lc := link.New(sc)
+	go lc.Serve()
+	t.Cleanup(func() { lc.Close() })
+
+	type record struct {
+		Args   []string `json:"args"`
+		Prompt string   `json:"prompt"`
+		Cwd    string   `json:"cwd"`
+	}
+	last := func() (record, string) {
+		var r record
+		b, _ := os.ReadFile(rec)
+		json.Unmarshal(b, &r)
+		return r, strings.Join(r.Args, " ")
+	}
+
+	var inf CodexInfo
+	if err := call(t, lc, "codex.info", nil, &inf, nil); err != nil || inf.Version != "codex-cli 9.9.9" || inf.Default != "gpt-teste" || len(inf.Models) != 2 || inf.Models[1].Slug != "gpt-rapido" {
+		t.Fatalf("codex.info = %+v (%v)", inf, err)
+	}
+
+	var p Project
+	if err := call(t, lc, "project.create", map[string]string{"name": "Codex"}, &p, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// O que o pedido não pode: modelo ou esforço que o Codex não tem, bifurcar, PDF.
+	for name, req := range map[string]ChatRequest{
+		"modelo":  {Project: p.ID, Prompt: "x", Engine: "codex", Model: "gpt-inventado"},
+		"esforço": {Project: p.ID, Prompt: "x", Engine: "codex", Model: "gpt-rapido", Effort: "ultra"},
+		"motor":   {Project: p.ID, Prompt: "x", Engine: "gemini"},
+		"pdf":     {Project: p.ID, Prompt: "x", Engine: "codex", Attachments: []Attachment{{Name: "a.pdf", MediaType: "application/pdf", Data: []byte("%PDF")}}},
+	} {
+		if err := call(t, lc, "chat.send", req, nil, nil); err == nil {
+			t.Errorf("%s: o pedido devia ter sido recusado", name)
+		}
+	}
+
+	var events []map[string]any
+	var r1 TurnResult
+	req := ChatRequest{Project: p.ID, Prompt: "Qual é o segredo?", Engine: "codex", Model: "gpt-rapido", Effort: "medium", TitlePrefix: "[WS]",
+		Attachments: []Attachment{{Name: "nota.txt", MediaType: "text/plain", Data: []byte("uma nota")}, {Name: "ecra.png", MediaType: "image/png", Data: []byte{0x89, 'P', 'N', 'G'}}}}
+	err = call(t, lc, "chat.send", req, &r1, func(c []byte) {
+		var ev map[string]any
+		json.Unmarshal(c, &ev)
+		events = append(events, ev)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r1.Text != "O segredo é AZUL." || r1.IsError || r1.SessionID == "" {
+		t.Fatalf("resultado = %+v", r1)
+	}
+	if events[0]["type"] != "compilot_session" || events[0]["engine"] != "codex" || events[0]["session_id"] != r1.SessionID {
+		t.Fatalf("primeiro evento = %v", events[0])
+	}
+	// Os eventos chegam à interface com a forma dos do Claude Code.
+	var shape []string
+	for _, ev := range events[1:] {
+		b, _ := json.Marshal(ev)
+		switch {
+		case strings.Contains(string(b), `"message_start"`):
+			shape = append(shape, "início")
+		case strings.Contains(string(b), `"text_delta"`):
+			shape = append(shape, "texto")
+		case strings.Contains(string(b), `"tool_use"`):
+			shape = append(shape, "ferramenta")
+			if strings.Contains(string(b), "não deve aparecer") {
+				t.Error("o conteúdo de um ficheiro foi para a interface")
+			}
+		default:
+			t.Errorf("evento inesperado: %s", b)
+		}
+	}
+	if got := strings.Join(shape, " "); got != "início texto ferramenta ferramenta início texto" {
+		t.Fatalf("eventos = %s", got)
+	}
+	r, line := last()
+	if strings.Contains(line, "resume") || strings.Contains(line, "--ephemeral") || !strings.Contains(line, "-m gpt-rapido") || !strings.Contains(line, `model_reasoning_effort="medium"`) ||
+		!strings.Contains(line, "developer_instructions=") || !strings.Contains(line, `sandbox_mode="read-only"`) || !strings.Contains(line, "--image ") || r.Args[len(r.Args)-1] != "-" {
+		t.Errorf("primeiro pedido: %s", line)
+	}
+	if !sameDir(r.Cwd, p.Dir) {
+		t.Errorf("o Codex correu em %s e não na pasta do projeto %s", r.Cwd, p.Dir)
+	}
+	if !strings.HasPrefix(r.Prompt, "Qual é o segredo?") || !strings.Contains(r.Prompt, `<file name="nota.txt">`) || !strings.Contains(r.Prompt, "uma nota") {
+		t.Errorf("pedido = %q", r.Prompt)
+	}
+	if len(be.turns) != 0 {
+		t.Fatal("a conversa do Codex passou pelo Claude")
+	}
+
+	var ss []Session
+	if err := call(t, lc, "session.list", map[string]string{"project": p.ID}, &ss, nil); err != nil || len(ss) != 1 {
+		t.Fatalf("session.list: %v %v", ss, err)
+	}
+	if ss[0].ID != r1.SessionID || ss[0].Engine != "codex" || ss[0].Thread != "t1" || ss[0].Title != "[WS] Qual é o segredo?" {
+		t.Fatalf("conversa no índice = %+v", ss[0])
+	}
+
+	// Continuar: retoma a conversa do Codex, e o motor é o da conversa (o do pedido não conta).
+	var r2 TurnResult
+	if err := call(t, lc, "chat.send", ChatRequest{Project: p.ID, Session: r1.SessionID, Prompt: "e agora?", Engine: "claude"}, &r2, nil); err != nil {
+		t.Fatal(err)
+	}
+	r, line = last()
+	if r2.SessionID != r1.SessionID || !strings.Contains(line, "exec resume") || len(r.Args) < 2 || r.Args[len(r.Args)-2] != "t1" || len(be.turns) != 0 {
+		t.Fatalf("continuação: %+v | %s", r2, line)
+	}
+
+	var msgs []Message
+	if err := call(t, lc, "session.history", map[string]string{"session": r1.SessionID}, &msgs, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 4 || msgs[0] != (Message{Role: "user", Text: "Qual é o segredo?"}) || msgs[1] != (Message{Role: "assistant", Text: "Vou ler o ficheiro.\n\nO segredo é AZUL."}) || msgs[2].Text != "e agora?" {
+		t.Fatalf("histórico = %+v", msgs)
+	}
+
+	if err := call(t, lc, "chat.send", ChatRequest{Project: p.ID, Session: r1.SessionID, Prompt: "cópia", Fork: true}, nil, nil); err == nil {
+		t.Error("bifurcar uma conversa do Codex devia falhar")
+	}
+	if err := call(t, lc, "remote.set", map[string]any{"session": r1.SessionID, "enabled": true}, nil, nil); err == nil || !strings.Contains(err.Error(), "Claude") {
+		t.Errorf("controlo remoto numa conversa do Codex: %v", err)
+	}
+
+	// Uma falha do Codex chega como erro, e a conversa que ele já criou fica no índice.
+	err = call(t, lc, "chat.send", ChatRequest{Project: p.ID, Prompt: "FALHA", Engine: "codex"}, nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "quota esgotada") {
+		t.Fatalf("falha do Codex: %v", err)
+	}
+	call(t, lc, "session.list", map[string]string{"project": p.ID}, &ss, nil)
+	if len(ss) != 2 {
+		t.Fatalf("depois da falha: %d conversas", len(ss))
+	}
+
+	// Uma conversa do Claude continua a ser do Claude, peça o pedido o que pedir.
+	var rc TurnResult
+	if err := call(t, lc, "chat.send", ChatRequest{Project: p.ID, Prompt: "ola"}, &rc, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := call(t, lc, "chat.send", ChatRequest{Project: p.ID, Session: rc.SessionID, Prompt: "mais", Engine: "codex"}, nil, nil); err != nil || len(be.turns) != 2 {
+		t.Fatalf("conversa do Claude: %v, %d turnos", err, len(be.turns))
+	}
+
+	// Apagar leva o registo que o hub guardava.
+	path := h.codexPath(r1.SessionID)
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("registo da conversa: %v", err)
+	}
+	if err := call(t, lc, "session.delete", map[string]string{"session": r1.SessionID}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Error("o registo da conversa ficou depois de ela ser apagada")
 	}
 }

@@ -1601,3 +1601,133 @@ button.agents-pill .ag-spin {
   font: inherit;
   max-width: 340px;
 }
+
+/* ---------------------------------------------------------------- motor da conversa */
+.composer .bar select.engine.codex {
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 45%, var(--line));
+}
+.composer .bar select.engine:disabled {
+  opacity: 0.75;
+  cursor: default;
+}
+.engine-tag,
+.engine-mark {
+  flex: none;
+  font-size: 11px;
+  line-height: 1;
+  padding: 3px 6px;
+  border-radius: 999px;
+  color: var(--ok);
+  border: 1px solid color-mix(in srgb, var(--ok) 45%, var(--line));
+}
+.engine-mark {
+  font-size: 10px;
+  padding: 2px 5px;
+}
+
+/* ---------------------------------------------------------------- bloqueio */
+button.lock-btn {
+  display: inline-flex;
+  align-items: center;
+  padding-left: 10px;
+  padding-right: 10px;
+}
+.lock {
+  position: fixed;
+  inset: 0;
+  z-index: 10000;
+  background: var(--bg); /* opaco: nada da aplicação se vê por baixo */
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+.lock-card {
+  width: min(360px, 100%);
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 12px;
+  text-align: center;
+}
+.lock-card input {
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--text);
+  font: inherit;
+  text-align: center;
+}
+.lock-card input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+.lock-card button {
+  padding: 10px 12px;
+}
+.lock-error {
+  min-height: 18px;
+  color: var(--bad);
+  font-size: 13px;
+}
+.modal label.check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  align-self: end;
+  padding-bottom: 8px;
+}
+.modal label.check input[type='checkbox'] {
+  width: auto;
+  margin: 0;
+}
+
+/* Compositor recolhido: só a caixa e o botão de enviar, numa linha. */
+.composer .fold {
+  background: none;
+  color: var(--muted);
+  border: none;
+  width: 24px;
+  height: 26px;
+  padding: 0;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  opacity: 0.7;
+}
+.composer .fold:hover {
+  color: var(--text);
+  opacity: 1;
+}
+.composer .fold.attn {
+  color: var(--warn);
+  opacity: 1;
+}
+.composer .box.compact {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 6px;
+  padding: 6px 8px 6px 10px;
+}
+.composer .box.compact .atts {
+  flex-basis: 100%;
+}
+.composer .box.compact textarea {
+  flex: 1;
+  min-width: 0;
+  width: auto;
+  padding: 5px 2px;
+}
+.composer .box.compact .bar {
+  flex: none;
+}
+.composer .box.compact .note {
+  flex: none;
+  max-width: 240px;
+}

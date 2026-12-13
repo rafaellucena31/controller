@@ -3,14 +3,14 @@
 //
 // O agent arranca com a app, mas NÃO se liga ao relay: isso só acontece quando
 // o utilizador carrega em "Ligar" na interface.
-import { app, BrowserWindow, dialog, ipcMain, protocol, safeStorage, session } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, powerMonitor, protocol, safeStorage, session } from 'electron';
 import { spawn, execFile, type ChildProcess } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { browserSettingsChanged, initBrowser, openBrowser, stopBrowser } from './browser';
-import type { AgentState, ArtifactPayload, CopilotInfo, Executor, PublicSettings, SettingsPatch } from '../shared';
+import type { AgentState, ArtifactPayload, CopilotInfo, Executor, PublicSettings, SettingsPatch, UnlockResult } from '../shared';
 
 interface StoredSettings {
   relayUrl: string;
@@ -30,6 +30,12 @@ interface StoredSettings {
   /** Segredos cifrados com safeStorage, em base64. */
   tokenEnc?: string;
   passwordEnc?: string;
+  /** Password de bloqueio: sal e resumo scrypt, em base64 («sal$resumo»). */
+  lockHash?: string;
+  /** Bloqueado: fica gravado, para fechar e reabrir a app não o tirar. */
+  locked: boolean;
+  /** Minutos sem ninguém ao computador até bloquear sozinho (0 = nunca). */
+  autoLockMinutes: number;
 }
 
 const defaults: StoredSettings = {
@@ -44,6 +50,8 @@ const defaults: StoredSettings = {
   sessionPrefix: '',
   defaultModel: '',
   defaultEffort: '',
+  locked: false,
+  autoLockMinutes: 0,
 };
 
 /** O que o hub aceita (internal/hub/hub.go: modelRe e efforts). */
@@ -74,6 +82,9 @@ function loadSettings(): void {
     if (!Array.isArray(settings.roots)) settings.roots = [];
     if (typeof settings.defaultModel !== 'string' || (settings.defaultModel && !modelRe.test(settings.defaultModel))) settings.defaultModel = '';
     if (!EFFORTS.includes(settings.defaultEffort)) settings.defaultEffort = '';
+    if (typeof settings.lockHash !== 'string' || !settings.lockHash.includes('$')) delete settings.lockHash;
+    settings.locked = settings.locked === true && !!settings.lockHash;
+    settings.autoLockMinutes = clampAutoLock(settings.autoLockMinutes);
   } catch {
     settings = { ...defaults };
   }
@@ -108,13 +119,73 @@ function decrypt(enc?: string): string {
 }
 
 function publicSettings(): PublicSettings {
-  const { tokenEnc, passwordEnc, ...rest } = settings;
+  const { tokenEnc, passwordEnc, lockHash, ...rest } = settings;
   return {
     ...rest,
     hasToken: !!tokenEnc,
     hasPassword: !!passwordEnc,
     canEncrypt: safeStorage.isEncryptionAvailable(),
+    hasLock: !!lockHash,
   };
+}
+
+// ---------------------------------------------------------------- bloqueio
+//
+// O bloqueio tapa a janela e pede a password para a destapar. É uma proteção de
+// ecrã: o agent, os pedidos em curso e o controlo remoto continuam a trabalhar.
+// O estado vive aqui (e no ficheiro de definições), não na interface, por isso
+// recarregar a janela ou reabrir a app não o tira. Não cifra nada: quem tiver
+// acesso aos ficheiros desta conta do Windows não precisa da password.
+
+const MAX_AUTO_LOCK = 24 * 60;
+function clampAutoLock(v: unknown): number {
+  return typeof v === 'number' && Number.isFinite(v) ? Math.min(MAX_AUTO_LOCK, Math.max(0, Math.round(v))) : 0;
+}
+
+function hashLock(password: string): string {
+  const salt = randomBytes(16);
+  return `${salt.toString('base64')}$${scryptSync(password, salt, 32).toString('base64')}`;
+}
+
+function checkLock(password: string): boolean {
+  const [salt, hash] = (settings.lockHash ?? '').split('$');
+  if (!salt || !hash) return false;
+  const want = Buffer.from(hash, 'base64');
+  const got = scryptSync(password, Buffer.from(salt, 'base64'), want.length);
+  return timingSafeEqual(want, got);
+}
+
+/** Tentativas erradas seguidas; a partir de 5, cada nova obriga a esperar. */
+let lockFails = 0;
+let lockWaitUntil = 0;
+/** Janelas escondidas pelo bloqueio (browser, artefactos), para voltarem ao desbloquear. */
+const hiddenByLock = new Set<BrowserWindow>();
+
+function hideForLock(w: BrowserWindow): void {
+  if (w === win || w.isDestroyed() || !w.isVisible()) return;
+  hiddenByLock.add(w);
+  w.hide();
+}
+
+function setLocked(on: boolean): void {
+  if (on && !settings.lockHash) throw new Error('Define primeiro a password de bloqueio nas Definições.');
+  if (settings.locked !== on) {
+    settings.locked = on;
+    saveSettings();
+  }
+  if (on) {
+    win?.webContents.closeDevTools();
+    for (const w of BrowserWindow.getAllWindows()) hideForLock(w);
+  } else {
+    for (const w of hiddenByLock) if (!w.isDestroyed()) w.show();
+    hiddenByLock.clear();
+  }
+  win?.webContents.send('lock:changed', publicSettings());
+}
+
+/** Bloqueia sozinho: o Windows foi bloqueado, ou ninguém mexe no computador há tempo suficiente. */
+function autoLock(): void {
+  if (!settings.locked && settings.lockHash && settings.autoLockMinutes > 0) setLocked(true);
 }
 
 function applyPatch(p: SettingsPatch): void {
@@ -145,6 +216,7 @@ function applyPatch(p: SettingsPatch): void {
     if (e !== '' && !EFFORTS.includes(e)) throw new Error('Esforço inválido: use low, medium, high, xhigh ou max.');
     settings.defaultEffort = e;
   }
+  if (p.autoLockMinutes !== undefined) settings.autoLockMinutes = clampAutoLock(p.autoLockMinutes);
   if (typeof p.instanceId === 'string' && p.instanceId.trim() !== settings.instanceId) {
     const id = p.instanceId.trim();
     if (!instanceRe.test(id)) throw new Error('O código da instância tem de ter 8 a 64 letras, dígitos ou hífenes.');
@@ -419,12 +491,13 @@ function createWindow(): void {
   // Ligações nas respostas do Claude (artefactos incluídos) abrem no browser
   // do COMPILOT, que navega pelo hub: nunca na rede local.
   win.webContents.setWindowOpenHandler(({ url }) => {
-    if (/^https?:\/\//i.test(url)) openBrowser(url);
+    if (/^https?:\/\//i.test(url) && !settings.locked) openBrowser(url);
     return { action: 'deny' };
   });
   win.webContents.on('will-navigate', (e) => e.preventDefault());
   win.webContents.on('before-input-event', (_e, input) => {
-    if (input.type === 'keyDown' && input.key === 'F12') win?.webContents.toggleDevTools();
+    // Bloqueado, as ferramentas de programador não abrem: tiravam o ecrã de bloqueio.
+    if (input.type === 'keyDown' && input.key === 'F12' && !settings.locked) win?.webContents.toggleDevTools();
   });
   win.on('closed', () => {
     win = null;
@@ -443,13 +516,57 @@ if (!app.requestSingleInstanceLock()) {
   app.whenReady().then(() => {
     loadSettings();
 
+    ipcMain.handle('lock:password', (_e, current: unknown, next: unknown) => {
+      if (settings.locked) throw new Error('O COMPILOT está bloqueado.');
+      if (settings.lockHash && !(typeof current === 'string' && checkLock(current))) throw new Error('A password de bloqueio atual não está certa.');
+      const pw = typeof next === 'string' ? next : '';
+      if (pw === '') {
+        delete settings.lockHash;
+      } else {
+        if (pw.length < 4 || pw.length > 256) throw new Error('A password de bloqueio tem de ter entre 4 e 256 caracteres.');
+        settings.lockHash = hashLock(pw);
+      }
+      saveSettings();
+      return publicSettings();
+    });
+    ipcMain.handle('lock:lock', () => {
+      setLocked(true);
+      return publicSettings();
+    });
+    ipcMain.handle('lock:unlock', (_e, password: unknown): UnlockResult => {
+      if (!settings.locked) return { ok: true, settings: publicSettings() };
+      const wait = lockWaitUntil - Date.now();
+      if (wait > 0) return { ok: false, waitMs: wait, settings: publicSettings() };
+      if (typeof password === 'string' && checkLock(password)) {
+        lockFails = 0;
+        setLocked(false);
+        return { ok: true, settings: publicSettings() };
+      }
+      lockFails++;
+      // 5 erradas seguidas: 30 s de espera, e o dobro a cada nova (até 10 minutos).
+      if (lockFails >= 5) lockWaitUntil = Date.now() + Math.min(600_000, 30_000 * 2 ** (lockFails - 5));
+      return { ok: false, waitMs: Math.max(0, lockWaitUntil - Date.now()), settings: publicSettings() };
+    });
+    // Uma janela que apareça com o COMPILOT bloqueado fica escondida até ao desbloqueio.
+    app.on('browser-window-created', (_e, w) => {
+      w.on('show', () => {
+        if (settings.locked) hideForLock(w);
+      });
+      w.on('closed', () => hiddenByLock.delete(w));
+    });
+    powerMonitor.on('lock-screen', autoLock);
+    setInterval(() => {
+      if (settings.autoLockMinutes > 0 && powerMonitor.getSystemIdleTime() >= settings.autoLockMinutes * 60) autoLock();
+    }, 15_000);
+
     ipcMain.handle('settings:get', () => publicSettings());
     ipcMain.handle('settings:set', async (_e, patch: SettingsPatch) => {
+      if (settings.locked) throw new Error('O COMPILOT está bloqueado.');
       // Só o que o agent usa pede um agent novo. As pastas (pontos de partida
       // que a interface mostra), o prefixo (a interface manda-o ao agent) e o
       // modelo e esforço por omissão (vão em cada pedido) mudam sem desligar do relay.
       const agentView = () => {
-        const { roots, sessionPrefix, defaultModel, defaultEffort, ...rest } = settings;
+        const { roots, sessionPrefix, defaultModel, defaultEffort, lockHash, locked, autoLockMinutes, ...rest } = settings;
         return JSON.stringify(rest);
       };
       const before = agentView();
@@ -465,14 +582,14 @@ if (!app.requestSingleInstanceLock()) {
     ipcMain.handle('copilot:get', () => detectCopilot());
     ipcMain.handle('log:get', () => logLines);
     ipcMain.handle('dialog:pickFolder', async () => {
-      if (!win) return null;
+      if (!win || settings.locked) return null;
       const r = await dialog.showOpenDialog(win, { properties: ['openDirectory'], title: 'Pasta do projeto que o COMPILOT pode usar' });
       return r.canceled || !r.filePaths.length ? null : r.filePaths[0];
     });
 
     // Lê um segredo de um ficheiro escolhido pelo utilizador, para preencher o campo.
     ipcMain.handle('dialog:readSecretFile', async () => {
-      if (!win) return null;
+      if (!win || settings.locked) return null;
       const r = await dialog.showOpenDialog(win, { properties: ['openFile'], title: 'Ficheiro com o segredo' });
       if (r.canceled || !r.filePaths.length) return null;
       const text = readFileSync(r.filePaths[0], 'utf8').replace(/^﻿/, '').trim();
@@ -483,7 +600,7 @@ if (!app.requestSingleInstanceLock()) {
     });
 
     const toMain = (channel: string, data: unknown) => {
-      if (!win) return;
+      if (!win || settings.locked) return;
       win.webContents.send(channel, data);
       if (win.isMinimized()) win.restore();
       win.focus();
@@ -494,8 +611,13 @@ if (!app.requestSingleInstanceLock()) {
       log: pushLog,
       openCopy: (url) => toMain('artifact:open', url),
     });
-    ipcMain.handle('browser:open', (_e, url?: string) => openBrowser(typeof url === 'string' ? url : undefined));
-    ipcMain.handle('artifact:show', (_e, a: ArtifactPayload) => showArtifact(a));
+    // Bloqueado, nada abre: nem o browser nem a janela de um artefacto que acabe de ser publicado.
+    ipcMain.handle('browser:open', (_e, url?: string) => {
+      if (!settings.locked) openBrowser(typeof url === 'string' ? url : undefined);
+    });
+    ipcMain.handle('artifact:show', (_e, a: ArtifactPayload) => {
+      if (!settings.locked) showArtifact(a);
+    });
 
     createWindow();
     void startAgent();

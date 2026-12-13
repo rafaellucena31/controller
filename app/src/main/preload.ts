@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
-import type { AgentState, CompilotApi } from '../shared';
+import type { AgentState, CompilotApi, PublicSettings } from '../shared';
 
 function subscribe<T>(channel: string, cb: (v: T) => void): () => void {
   const fn = (_: IpcRendererEvent, v: T) => cb(v);
@@ -22,6 +22,10 @@ const api: CompilotApi = {
   onArtifactOpen: (cb) => subscribe<string>('artifact:open', cb),
   onArtifactRefresh: (cb) => subscribe<string>('artifact:refresh', cb),
   openBrowser: (url) => ipcRenderer.invoke('browser:open', url),
+  setLockPassword: (current, next) => ipcRenderer.invoke('lock:password', current, next),
+  lock: () => ipcRenderer.invoke('lock:lock'),
+  unlock: (password) => ipcRenderer.invoke('lock:unlock', password),
+  onLock: (cb) => subscribe<PublicSettings>('lock:changed', cb),
 };
 
 contextBridge.exposeInMainWorld('compilot', api);

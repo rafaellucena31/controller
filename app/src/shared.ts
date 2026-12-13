@@ -23,6 +23,20 @@ export interface PublicSettings {
   hasPassword: boolean;
   /** Os segredos ficam cifrados pelo Windows (DPAPI); false se não for possível. */
   canEncrypt: boolean;
+  /** Há uma password de bloqueio definida. */
+  hasLock: boolean;
+  /** A janela está bloqueada: só a password a destapa. O trabalho em curso continua. */
+  locked: boolean;
+  /** Bloqueia sozinho ao fim destes minutos sem ninguém ao computador (0 = nunca). */
+  autoLockMinutes: number;
+}
+
+/** Resposta a uma tentativa de desbloquear. */
+export interface UnlockResult {
+  ok: boolean;
+  /** Demasiadas tentativas erradas: só aceita outra daqui a estes milissegundos. */
+  waitMs?: number;
+  settings: PublicSettings;
 }
 
 /** Alterações pedidas pela interface. Segredos vazios ou ausentes ficam como estão. */
@@ -38,6 +52,7 @@ export interface SettingsPatch {
   sessionPrefix?: string;
   defaultModel?: string;
   defaultEffort?: string;
+  autoLockMinutes?: number;
   relayToken?: string;
   linkPassword?: string;
 }
@@ -95,6 +110,14 @@ export interface CompilotApi {
   onArtifactRefresh(cb: (url: string) => void): () => void;
   /** Abre o browser que navega pelo hub (e vai a url, se houver). */
   openBrowser(url?: string): Promise<void>;
+  /** Define, muda ou (com next vazio) tira a password de bloqueio. current é a atual, se houver. */
+  setLockPassword(current: string, next: string): Promise<PublicSettings>;
+  /** Bloqueia a janela. */
+  lock(): Promise<PublicSettings>;
+  /** Tenta desbloquear com a password. */
+  unlock(password: string): Promise<UnlockResult>;
+  /** O bloqueio mudou sem ser por esta janela (bloqueio automático). */
+  onLock(cb: (s: PublicSettings) => void): () => void;
 }
 
 /** Estado do túnel do browser até ao hub. */

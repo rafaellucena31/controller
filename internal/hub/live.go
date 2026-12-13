@@ -510,6 +510,9 @@ func (h *Hub) remoteSet(lc *link.Conn, inst string, data []byte) ([]byte, error)
 	if !ok {
 		return nil, errors.New("sessão desconhecida")
 	}
+	if req.Enabled && s.Engine == EngineCodex {
+		return nil, errors.New("o controlo remoto só existe nas conversas com o Claude")
+	}
 	if !req.Enabled {
 		if lv := h.liveOf(s.ID, inst); lv != nil {
 			h.dropLive(lv)

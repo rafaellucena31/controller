@@ -233,6 +233,9 @@ func (h *Hub) ServeConn(c net.Conn) {
 	lc.Handle("remote.watch", func(ctx context.Context, data []byte, stream func([]byte) error) ([]byte, error) {
 		return h.remoteWatch(ctx, lc, pr.Instance(), data, stream)
 	})
+	lc.Handle("codex.info", func(ctx context.Context, _ []byte, _ func([]byte) error) ([]byte, error) {
+		return h.codexInfo(ctx)
+	})
 	lc.Handle("artifact.list", with(h.artifactList))
 	lc.Handle("artifact.files", with(h.artifactFiles))
 	lc.Handle("artifact.file", with(h.artifactFile))
@@ -364,7 +367,13 @@ func (h *Hub) sessionHistory(inst string, data []byte) ([]byte, error) {
 	if !ok {
 		return nil, errors.New("sessão desconhecida")
 	}
-	msgs, err := History(p.Dir, s.ID)
+	var msgs []Message
+	var err error
+	if s.Engine == EngineCodex {
+		msgs, err = h.codexHistory(s.ID)
+	} else {
+		msgs, err = History(p.Dir, s.ID)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -507,6 +516,9 @@ func (h *Hub) sessionDelete(inst string, data []byte) ([]byte, error) {
 		return nil, err
 	}
 	removeTranscript(p.Dir, s.ID)
+	if s.Engine == EngineCodex {
+		h.codexForget(s)
+	}
 	h.cfg.Log.Printf("conversa removida: projeto=%s sessão=%s", p.Name, s.ID)
 	return reply(map[string]bool{"deleted": true})
 }
@@ -553,6 +565,9 @@ func (h *Hub) projectDelete(inst string, data []byte) ([]byte, error) {
 	}
 	for _, s := range sessions {
 		removeTranscript(p.Dir, s.ID)
+		if s.Engine == EngineCodex {
+			h.codexForget(s)
+		}
 	}
 	if managed {
 		os.RemoveAll(p.Dir)
@@ -589,6 +604,9 @@ type ChatRequest struct {
 	// TitlePrefix vai à frente do título de uma conversa nova (escolhido nas
 	// definições do COMPILOT, para distinguir as conversas de cada máquina).
 	TitlePrefix string `json:"title_prefix,omitempty"`
+	// Engine escolhe o motor de uma conversa nova: vazio ou "claude" = Claude
+	// Code, "codex" = Codex CLI. Numa conversa que já existe manda o motor dela.
+	Engine string `json:"engine,omitempty"`
 }
 
 // maxPrefix é o tamanho máximo do prefixo dos títulos, em caracteres.
@@ -697,17 +715,31 @@ func (h *Hub) chatSend(ctx context.Context, lc *link.Conn, inst string, data []b
 	if !ok {
 		return nil, errors.New("projeto desconhecido")
 	}
-	t := Turn{Dir: p.Dir, Prompt: req.Prompt}
-	if err := req.options(&t); err != nil {
-		return nil, err
-	}
-	if req.Session == "" {
-		t.SessionID = NewSessionID()
-	} else {
+	// O motor: o da conversa, se ela já existe; senão o que o pedido escolhe.
+	var existing *Session
+	engine := req.Engine
+	if req.Session != "" {
 		s, ok := h.cfg.Store.Session(req.Session)
 		if !ok || s.Project != p.ID {
 			return nil, errors.New("sessão desconhecida neste projeto")
 		}
+		existing, engine = &s, s.Engine
+	}
+	switch engine {
+	case "", "claude":
+	case EngineCodex:
+		return h.codexChat(ctx, lc, inst, p, existing, req, stream)
+	default:
+		return nil, errors.New("motor inválido: use claude ou codex")
+	}
+	t := Turn{Dir: p.Dir, Prompt: req.Prompt}
+	if err := req.options(&t); err != nil {
+		return nil, err
+	}
+	if existing == nil {
+		t.SessionID = NewSessionID()
+	} else {
+		s := *existing
 		t.SessionID, t.Resume = s.ID, true
 		// Em controlo remoto a conversa já tem um processo vivo: o pedido vai
 		// para ele (um fork, que cria outra conversa, segue o caminho normal).

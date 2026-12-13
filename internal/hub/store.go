@@ -26,14 +26,19 @@ type Project struct {
 	Instance string `json:"instance,omitempty"`
 }
 
-// Session é uma conversa do Claude Code. O conteúdo vive no armazenamento do
-// próprio Claude Code; aqui fica só o índice.
+// Session é uma conversa. O conteúdo de uma conversa do Claude Code vive no
+// armazenamento do próprio Claude Code; aqui fica só o índice.
 type Session struct {
 	ID      string    `json:"id"`
 	Project string    `json:"project"`
 	Title   string    `json:"title"`
 	Created time.Time `json:"created"`
 	Updated time.Time `json:"updated"`
+	// Engine é o motor da conversa: vazio = Claude Code, "codex" = Codex CLI.
+	// Fica decidido no primeiro pedido e não muda.
+	Engine string `json:"engine,omitempty"`
+	// Thread é a conversa no Codex CLI (o id que `codex exec resume` recebe).
+	Thread string `json:"thread,omitempty"`
 	// Remote: o controlo remoto está ligado. No índice diz ao hub que o deve
 	// voltar a ligar quando arranca; em session.list só aparece se estiver mesmo
 	// a correr, com o link.
@@ -404,6 +409,21 @@ func (s *Store) TouchSession(id, project, firstPrompt string) error {
 // TouchSessionPrefixed é TouchSession com um prefixo à frente do título de uma
 // sessão nova. Numa sessão que já existe o título fica como está.
 func (s *Store) TouchSessionPrefixed(id, project, firstPrompt, prefix string) error {
+	return s.touch(id, project, firstPrompt, prefix, nil)
+}
+
+// TouchCodexSession é TouchSessionPrefixed para uma conversa do Codex: guarda
+// também o motor e a conversa do Codex CLI que a continua.
+func (s *Store) TouchCodexSession(id, project, firstPrompt, prefix, thread string) error {
+	return s.touch(id, project, firstPrompt, prefix, func(x *Session) {
+		x.Engine = EngineCodex
+		if thread != "" {
+			x.Thread = thread
+		}
+	})
+}
+
+func (s *Store) touch(id, project, firstPrompt, prefix string, set func(*Session)) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.refresh()
@@ -411,6 +431,9 @@ func (s *Store) TouchSessionPrefixed(id, project, firstPrompt, prefix string) er
 	for i := range s.data.Sessions {
 		if s.data.Sessions[i].ID == id {
 			s.data.Sessions[i].Updated = now
+			if set != nil {
+				set(&s.data.Sessions[i])
+			}
 			return s.save()
 		}
 	}
@@ -418,9 +441,11 @@ func (s *Store) TouchSessionPrefixed(id, project, firstPrompt, prefix string) er
 	if p := strings.Join(strings.Fields(prefix), " "); p != "" {
 		t = p + " " + t
 	}
-	s.data.Sessions = append(s.data.Sessions, Session{
-		ID: id, Project: project, Title: t, Created: now, Updated: now,
-	})
+	x := Session{ID: id, Project: project, Title: t, Created: now, Updated: now}
+	if set != nil {
+		set(&x)
+	}
+	s.data.Sessions = append(s.data.Sessions, x)
 	return s.save()
 }
 

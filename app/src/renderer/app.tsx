@@ -1,9 +1,10 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react';
+import { createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { AgentState, CompilotApi, CopilotInfo, Executor, PublicSettings, SettingsPatch } from '../shared';
-import { AgentClient, type AdminStatus, type HistoryMessage, type LinkStatus, type Plan, type Project, type Session, type TurnResult } from './agent';
+import { AgentClient, type AdminStatus, type CodexInfo, type HistoryMessage, type LinkStatus, type Plan, type Project, type Session, type TurnResult } from './agent';
 import { agentEvent, isAgentTool, settleAgents, toolDetail, toolName, type AgentRun } from './agents';
 import { AgentInline, AgentsBadge, AgentsCtx } from './agents-ui';
+import { IconLock, LockScreen } from './lock';
 import { Markdown } from './md';
 import { PlansView } from './plans';
 import './styles.css';
@@ -33,12 +34,22 @@ interface Att {
 }
 
 type Mode = 'bypassPermissions' | 'readonly' | 'plan';
+/** Quem conduz uma conversa: o Claude Code ou o Codex CLI. Fica decidido no primeiro pedido. */
+type Engine = 'claude' | 'codex';
 
 interface ChatOptions {
   model: string; // '' = o modelo por omissão do Claude Code
   effort: string; // '' = o esforço por omissão
   mode: Mode;
+  /** Motor das conversas novas. */
+  engine: Engine;
+  /** Modelo e esforço das conversas com o Codex ('' = os do Codex). */
+  codexModel: string;
+  codexEffort: string;
 }
+
+/** O motor da conversa que a mensagem mostra (para o nome por cima da resposta). */
+const EngineCtx = createContext<Engine>('claude');
 
 const MODELS = ['fable', 'opus', 'sonnet', 'haiku'];
 /** Valor da opção «outro…» na lista de modelos das Definições. */
@@ -48,13 +59,16 @@ const MAX_ATTACHMENTS = 10;
 const MAX_ATTACH_BYTES = 12 * 1024 * 1024;
 
 function loadOptions(): ChatOptions {
-  const def: ChatOptions = { model: '', effort: '', mode: 'bypassPermissions' };
+  const def: ChatOptions = { model: '', effort: '', mode: 'bypassPermissions', engine: 'claude', codexModel: '', codexEffort: '' };
   try {
     const o = JSON.parse(localStorage.getItem('compilot.options') ?? '{}');
     return {
       model: typeof o.model === 'string' ? o.model : '',
       effort: EFFORTS.includes(o.effort) ? o.effort : '',
       mode: o.mode === 'plan' || o.mode === 'readonly' ? o.mode : 'bypassPermissions',
+      engine: o.engine === 'codex' ? 'codex' : 'claude',
+      codexModel: typeof o.codexModel === 'string' ? o.codexModel : '',
+      codexEffort: typeof o.codexEffort === 'string' ? o.codexEffort : '',
     };
   } catch {
     return def;
@@ -190,6 +204,7 @@ function RenameInput({
 // Memo: as mensagens antigas mantêm o mesmo objeto, por isso só se redesenha
 // (e só se volta a converter o markdown) a que mudou.
 const MessageView = memo(function MessageView({ m }: { m: Msg }) {
+  const engine = useContext(EngineCtx);
   if (m.role === 'user') {
     return (
       <div className="msg user">
@@ -207,7 +222,7 @@ const MessageView = memo(function MessageView({ m }: { m: Msg }) {
   const empty = m.parts.length === 0;
   return (
     <div className="msg assistant">
-      <div className="who">COMPILOT</div>
+      <div className="who">{engine === 'codex' ? 'CODEX' : 'COMPILOT'}</div>
       {m.parts.map((p, i) =>
         p.kind === 'text' ? (
           <Markdown key={i} text={p.text} />
@@ -251,6 +266,11 @@ function Composer(p: {
   /** O que «omissão» quer dizer (das Definições; vazio = o do Claude Code). */
   defaultModel: string;
   defaultEffort: string;
+  /** O motor desta conversa, e se já não pode mudar (a conversa já começou). */
+  engine: Engine;
+  engineFixed: boolean;
+  /** O Codex do hub; null = o hub não o tem. */
+  codex: CodexInfo | null;
   canFork: boolean;
   onFork: () => void;
   onNew: () => void;
@@ -270,6 +290,25 @@ function Composer(p: {
   const [over, setOver] = useState(false);
   const ta = useRef<HTMLTextAreaElement>(null);
   const picker = useRef<HTMLInputElement>(null);
+  // Compositor recolhido: só a caixa e o botão de enviar. Fica assim entre arranques.
+  const [compact, setCompactState] = useState(() => localStorage.getItem('compilot.composer') === 'compact');
+  function setCompact(on: boolean) {
+    localStorage.setItem('compilot.composer', on ? 'compact' : 'full');
+    setCompactState(on);
+    ta.current?.focus();
+  }
+
+  // Conversa com o Codex: os modelos e os esforços são os que o Codex CLI do hub anuncia.
+  const codexOn = p.engine === 'codex';
+  const codexModels = p.codex?.models ?? [];
+  const codexModel = codexModels.find((m) => m.slug === (p.options.codexModel || p.codex?.default));
+  const codexEfforts = codexModel?.efforts ?? [];
+  /** Muda o modelo do Codex; o esforço só fica se o modelo novo o aceitar. */
+  function setCodexModel(slug: string) {
+    const next = codexModels.find((m) => m.slug === (slug || p.codex?.default));
+    const keep = p.options.codexEffort !== '' && !!next?.efforts.includes(p.options.codexEffort);
+    p.setOptions({ ...p.options, codexModel: slug, codexEffort: keep ? p.options.codexEffort : '' });
+  }
 
   useEffect(() => {
     const el = ta.current;
@@ -317,22 +356,35 @@ function Composer(p: {
     const arg = rest.join(' ').trim();
     const o = p.options;
     switch (cmd.toLowerCase()) {
-      case '/model':
-        if (arg && !/^[A-Za-z0-9][A-Za-z0-9._\[\]-]{0,63}$/.test(arg)) {
-          setNote('Nome de modelo inválido.');
+      case '/model': {
+        const unset = arg === '' || /^(default|omiss[aã]o)$/i.test(arg);
+        if (codexOn) {
+          if (!unset && !codexModels.some((m) => m.slug === arg)) {
+            setNote(`O Codex não tem esse modelo. Usa: ${codexModels.map((m) => m.slug).join(', ')}.`);
+            return true;
+          }
+          setCodexModel(unset ? '' : arg);
+        } else {
+          if (!unset && !/^[A-Za-z0-9][A-Za-z0-9._\[\]-]{0,63}$/.test(arg)) {
+            setNote('Nome de modelo inválido.');
+            return true;
+          }
+          p.setOptions({ ...o, model: unset ? '' : arg });
+        }
+        setNote(unset ? 'Modelo: o de omissão' : `Modelo: ${arg}`);
+        return true;
+      }
+      case '/effort': {
+        const e = arg.toLowerCase();
+        const allowed = codexOn ? codexEfforts : EFFORTS;
+        if (e && !allowed.includes(e)) {
+          setNote(`Esforço inválido. Usa: ${allowed.join(', ')}.`);
           return true;
         }
-        p.setOptions({ ...o, model: /^(default|omiss[aã]o)$/i.test(arg) ? '' : arg });
-        setNote(arg ? `Modelo: ${arg}` : 'Modelo: o de omissão');
+        p.setOptions(codexOn ? { ...o, codexEffort: e } : { ...o, effort: e });
+        setNote(e ? `Esforço: ${e}` : 'Esforço: o de omissão');
         return true;
-      case '/effort':
-        if (arg && !EFFORTS.includes(arg.toLowerCase())) {
-          setNote(`Esforço inválido. Usa: ${EFFORTS.join(', ')}.`);
-          return true;
-        }
-        p.setOptions({ ...o, effort: arg.toLowerCase() });
-        setNote(arg ? `Esforço: ${arg.toLowerCase()}` : 'Esforço: o de omissão');
-        return true;
+      }
       case '/plan':
         p.setOptions({ ...o, mode: 'plan' });
         setNote('Modo: planear');
@@ -396,6 +448,16 @@ function Composer(p: {
 
   const suggestions = /^\/[a-z]*$/i.test(draft) ? COMMANDS.filter((c) => c.cmd.startsWith(draft.toLowerCase())) : [];
   const customModel = p.options.model !== '' && !MODELS.includes(p.options.model);
+  // O que está escolhido, para se ver sem abrir as opções.
+  const summary = [
+    p.options.mode === 'plan' ? 'Plan mode' : p.options.mode === 'readonly' ? 'Só leitura' : 'Bypass permissions',
+    codexOn ? 'Codex' : 'Claude',
+    codexOn ? p.options.codexModel || p.codex?.default || 'modelo por omissão' : p.options.model || p.defaultModel || 'modelo por omissão',
+    codexOn ? p.options.codexEffort || codexModel?.default_effort || '' : p.options.effort || p.defaultEffort || '',
+    !codexOn && p.workflow ? 'Copilot executa' : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
 
   return (
     <div className="composer">
@@ -432,7 +494,7 @@ function Composer(p: {
         </div>
       )}
       <div
-        className={'box' + (over ? ' over' : '') + (p.disabled ? ' disabled' : '')}
+        className={'box' + (compact ? ' compact' : '') + (over ? ' over' : '') + (p.disabled ? ' disabled' : '')}
         onDragOver={(e) => {
           if (p.disabled) return;
           e.preventDefault();
@@ -475,9 +537,6 @@ function Composer(p: {
           rows={1}
         />
         <div className="bar">
-          <button className="icon" title="Anexar ficheiros (também podes colar uma imagem ou arrastar ficheiros)" disabled={p.disabled} onClick={() => picker.current?.click()}>
-            +
-          </button>
           <input
             ref={picker}
             type="file"
@@ -489,33 +548,85 @@ function Composer(p: {
               if (files.length) void addFiles(files);
             }}
           />
+          {!compact && (
+            <>
+          <button className="icon" title="Anexar ficheiros (também podes colar uma imagem ou arrastar ficheiros)" disabled={p.disabled} onClick={() => picker.current?.click()}>
+            +
+          </button>
           <select className={p.options.mode === 'plan' ? 'plan' : ''} value={p.options.mode} onChange={(e) => p.setOptions({ ...p.options, mode: e.target.value as Mode })} title="Modo de permissões">
             <option value="bypassPermissions">Bypass permissions</option>
             <option value="readonly">Só leitura</option>
             <option value="plan">Plan mode</option>
           </select>
-          <select value={p.options.model} onChange={(e) => p.setOptions({ ...p.options, model: e.target.value })} title="Modelo (ou /model nome)">
-            <option value="">{p.defaultModel ? `Modelo: omissão (${p.defaultModel})` : 'Modelo: omissão'}</option>
-            {MODELS.map((m) => (
-              <option key={m} value={m}>
-                {m}
-              </option>
-            ))}
-            {customModel && <option value={p.options.model}>{p.options.model}</option>}
-          </select>
-          <select value={p.options.effort} onChange={(e) => p.setOptions({ ...p.options, effort: e.target.value })} title="Esforço (ou /effort nível)">
-            <option value="">{p.defaultEffort ? `Esforço: omissão (${p.defaultEffort})` : 'Esforço: omissão'}</option>
-            {EFFORTS.map((m) => (
-              <option key={m} value={m}>
-                {m}
-              </option>
-            ))}
-          </select>
-          <label className={'wf' + (p.workflow ? ' on' : '')} title={'Com isto ligado, o próximo pedido desta conversa vira um plano: o COMPILOT planeia e audita, o Copilot implementa.' + (p.copilot ? '' : ' O Copilot CLI não está instalado nesta máquina.')}>
-            <input type="checkbox" checked={p.workflow} onChange={(e) => p.setWorkflow(e.target.checked)} />
-            Copilot executa
-          </label>
-          <span className="note">{note}</span>
+          {(p.codex || codexOn) && (
+            <select
+              className={'engine' + (codexOn ? ' codex' : '')}
+              value={p.engine}
+              disabled={p.engineFixed}
+              onChange={(e) => p.setOptions({ ...p.options, engine: e.target.value === 'codex' ? 'codex' : 'claude' })}
+              title={p.engineFixed ? 'O motor fica decidido no primeiro pedido da conversa. Para mudar, começa uma conversa nova.' : 'Quem conduz esta conversa nova: o Claude Code ou o Codex CLI do hub'}
+            >
+              <option value="claude">Claude</option>
+              <option value="codex">Codex</option>
+            </select>
+          )}
+          {codexOn ? (
+            <>
+              <select value={codexModel && p.options.codexModel ? p.options.codexModel : ''} onChange={(e) => setCodexModel(e.target.value)} title={codexModel?.description || 'Modelo do Codex (ou /model nome)'}>
+                <option value="">{p.codex?.default ? `Modelo: omissão (${p.codex.default})` : 'Modelo: omissão'}</option>
+                {codexModels.map((m) => (
+                  <option key={m.slug} value={m.slug} title={m.description}>
+                    {m.slug}
+                  </option>
+                ))}
+              </select>
+              <select value={codexEfforts.includes(p.options.codexEffort) ? p.options.codexEffort : ''} onChange={(e) => p.setOptions({ ...p.options, codexEffort: e.target.value })} title="Esforço (ou /effort nível): os que este modelo aceita">
+                <option value="">{codexModel?.default_effort ? `Esforço: omissão (${codexModel.default_effort})` : 'Esforço: omissão'}</option>
+                {codexEfforts.map((m) => (
+                  <option key={m} value={m}>
+                    {m}
+                  </option>
+                ))}
+              </select>
+            </>
+          ) : (
+            <>
+              <select value={p.options.model} onChange={(e) => p.setOptions({ ...p.options, model: e.target.value })} title="Modelo (ou /model nome)">
+                <option value="">{p.defaultModel ? `Modelo: omissão (${p.defaultModel})` : 'Modelo: omissão'}</option>
+                {MODELS.map((m) => (
+                  <option key={m} value={m}>
+                    {m}
+                  </option>
+                ))}
+                {customModel && <option value={p.options.model}>{p.options.model}</option>}
+              </select>
+              <select value={p.options.effort} onChange={(e) => p.setOptions({ ...p.options, effort: e.target.value })} title="Esforço (ou /effort nível)">
+                <option value="">{p.defaultEffort ? `Esforço: omissão (${p.defaultEffort})` : 'Esforço: omissão'}</option>
+                {EFFORTS.map((m) => (
+                  <option key={m} value={m}>
+                    {m}
+                  </option>
+                ))}
+              </select>
+              <label className={'wf' + (p.workflow ? ' on' : '')} title={'Com isto ligado, o próximo pedido desta conversa vira um plano: o COMPILOT planeia e audita, o Copilot implementa.' + (p.copilot ? '' : ' O Copilot CLI não está instalado nesta máquina.')}>
+                <input type="checkbox" checked={p.workflow} onChange={(e) => p.setWorkflow(e.target.checked)} />
+                Copilot executa
+              </label>
+            </>
+          )}
+            </>
+          )}
+          {(!compact || note !== '') && <span className="note">{note}</span>}
+          <button
+            className={'fold' + (compact && p.options.mode !== 'bypassPermissions' ? ' attn' : '')}
+            title={compact ? `Mostrar as opções (${summary})` : 'Esconder as opções: fica só a caixa e o botão de enviar'}
+            aria-expanded={!compact}
+            onClick={() => setCompact(!compact)}
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d={compact ? 'M6 15l6-6 6 6' : 'M6 9l6 6 6-6'} />
+            </svg>
+          </button>
           {p.busy && (
             <button className="send stop" title="Parar o pedido desta conversa" onClick={p.onCancel}>
               ■
@@ -561,6 +672,12 @@ function SettingsModal(props: {
   const [otherModel, setOtherModel] = useState(() => !!s.defaultModel && !MODELS.includes(s.defaultModel));
   const [defaultEffort, setDefaultEffort] = useState(s.defaultEffort ?? '');
   const [executor, setExecutor] = useState<Executor>(s.executor === 'copilot' && !props.copilot.installed ? 'claude' : s.executor);
+  // Bloqueio: a password só muda se se escrever uma nova (ou se se pedir para a tirar).
+  const [lockCurrent, setLockCurrent] = useState('');
+  const [lockNext, setLockNext] = useState('');
+  const [lockRepeat, setLockRepeat] = useState('');
+  const [lockRemove, setLockRemove] = useState(false);
+  const [autoLock, setAutoLock] = useState(String(s.autoLockMinutes ?? 0));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
 
@@ -591,10 +708,25 @@ function SettingsModal(props: {
       setError('O código da instância tem de ter 8 a 64 letras, dígitos ou hífenes.');
       return;
     }
+    const lockChange = lockRemove || lockNext !== '';
+    if (lockChange && !lockRemove && lockNext.length < 4) {
+      setError('A password de bloqueio tem de ter pelo menos 4 caracteres.');
+      return;
+    }
+    if (lockChange && !lockRemove && lockNext !== lockRepeat) {
+      setError('As duas passwords de bloqueio não são iguais.');
+      return;
+    }
+    if (lockChange && s.hasLock && lockCurrent === '') {
+      setError('Escreve a password de bloqueio atual para a mudar ou tirar.');
+      return;
+    }
     setSaving(true);
     setError('');
     try {
+      if (lockChange) await api.setLockPassword(lockCurrent, lockRemove ? '' : lockNext);
       await props.onSave({
+        autoLockMinutes: Number(autoLock) || 0,
         instanceId: instanceId.trim(),
         sessionPrefix,
         defaultModel,
@@ -611,7 +743,7 @@ function SettingsModal(props: {
       });
       props.onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(errText(err).replace(/^Error invoking remote method '[^']+': (Error: )?/, ''));
       setSaving(false);
     }
   }
@@ -703,6 +835,49 @@ function SettingsModal(props: {
           </label>
         </div>
 
+        <h3>Bloqueio</h3>
+        <p className="hint">
+          Com uma password de bloqueio, o botão «Bloquear» (Ctrl+L) tapa a janela até a escreveres. Os pedidos em curso e o controlo remoto continuam a trabalhar, por isso podes seguir no telemóvel com isto bloqueado. É uma proteção de ecrã: não cifra as conversas, e quem
+          tiver acesso aos ficheiros desta conta do Windows não precisa dela.
+        </p>
+        {s.hasLock && (
+          <label>
+            Password de bloqueio atual
+            <input type="password" value={lockCurrent} onChange={(e) => setLockCurrent(e.target.value)} placeholder="só para a mudar ou tirar" autoComplete="off" />
+          </label>
+        )}
+        {!lockRemove && (
+          <div className="row even">
+            <label>
+              {s.hasLock ? 'Nova password de bloqueio' : 'Password de bloqueio'}
+              <input type="password" value={lockNext} onChange={(e) => setLockNext(e.target.value)} placeholder={s.hasLock ? 'deixar vazio para manter' : 'por definir'} autoComplete="new-password" maxLength={256} />
+            </label>
+            <label>
+              Repetir
+              <input type="password" value={lockRepeat} onChange={(e) => setLockRepeat(e.target.value)} autoComplete="new-password" maxLength={256} />
+            </label>
+          </div>
+        )}
+        <div className="row even">
+          <label>
+            Bloquear sozinho
+            <select value={autoLock} onChange={(e) => setAutoLock(e.target.value)} disabled={!s.hasLock && lockNext === ''} title="Conta o tempo sem ninguém mexer no computador. Também bloqueia quando o Windows é bloqueado.">
+              <option value="0">nunca</option>
+              {[1, 5, 15, 30, 60].map((m) => (
+                <option key={m} value={m}>
+                  {m === 60 ? 'ao fim de 1 hora parado' : `ao fim de ${m} min parado`}
+                </option>
+              ))}
+            </select>
+          </label>
+          {s.hasLock && (
+            <label className="check">
+              <input type="checkbox" checked={lockRemove} onChange={(e) => setLockRemove(e.target.checked)} />
+              Tirar a password de bloqueio
+            </label>
+          )}
+        </div>
+
         <h3>Pastas de projeto nesta máquina</h3>
         <p className="hint">São pontos de partida, não limites: a primeira é a pasta por omissão de um projeto, e escolhes a de cada projeto no cabeçalho da conversa. A partir dela o COMPILOT pode ir a qualquer pasta desta máquina. Em «Bypass permissions» pode alterar ficheiros e correr comandos; em «Só leitura» e «Plan mode» só lê.</p>
         <ul className="roots">
@@ -782,6 +957,8 @@ interface Queued {
   workflow: boolean;
   options: ChatOptions;
   folder: string;
+  /** O motor da conversa a que o pedido vai. */
+  engine: Engine;
 }
 
 /** Estado de uma conversa nesta janela. */
@@ -796,6 +973,8 @@ interface Chat {
   canInject: boolean;
   /** Mensagem a caminho do pedido em curso (id do Queued), à espera da resposta do hub. */
   injecting: number | null;
+  /** O motor da conversa, enquanto o hub ainda não a tem na lista. */
+  engine?: Engine;
   /** Controlo remoto ligado: o link da conversa no claude.ai. */
   remoteUrl?: string;
   /** O pedido em curso veio do telemóvel (ou do claude.ai), não desta janela. */
@@ -1012,11 +1191,27 @@ function App() {
         e.preventDefault();
         setSide(!sideOpenRef.current);
       }
+      if (e.ctrlKey && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'l') {
+        e.preventDefault();
+        lockRef.current();
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [setSide]);
   const [showSettings, setShowSettings] = useState(false);
+  /** Bloqueia a janela; sem password definida, leva às Definições para a criar. */
+  function lockNow() {
+    if (!settings || settings.locked) return;
+    if (!settings.hasLock) {
+      note('Define primeiro a password de bloqueio, nas Definições.');
+      setShowSettings(true);
+      return;
+    }
+    api.lock().then(setSettings).catch(fail);
+  }
+  const lockRef = useRef(lockNow);
+  lockRef.current = lockNow;
   const [showActivity, setShowActivity] = useState(false);
   const [log, setLog] = useState<string[]>([]);
   const [now, setNow] = useState(Date.now());
@@ -1129,10 +1324,12 @@ function App() {
       api.getSettings().then(setSettings).catch(() => {}); // o agent reinicia quando as definições mudam
     });
     const offL = api.onLog((line) => setLog((l) => (l.length >= 500 ? [...l.slice(-499), line] : [...l, line])));
+    const offLock = api.onLock(setSettings); // bloqueio automático, decidido no processo principal
     const tick = setInterval(() => setNow(Date.now()), 20000);
     return () => {
       offA();
       offL();
+      offLock();
       clearInterval(tick);
     };
   }, [fail]);
@@ -1196,6 +1393,20 @@ function App() {
       })
       .catch(fail);
   }, [client, link.connected, fail]);
+
+  // O Codex do hub: se o tiver, as conversas novas podem ser com ele.
+  const [codex, setCodex] = useState<CodexInfo | null>(null);
+  useEffect(() => {
+    if (!client || !link.connected) return;
+    let stale = false;
+    client
+      .call<CodexInfo>('codex.info')
+      .then((inf) => !stale && setCodex(inf && Array.isArray(inf.models) ? inf : null))
+      .catch(() => !stale && setCodex(null)); // hub sem --codex, ou anterior ao Codex
+    return () => {
+      stale = true;
+    };
+  }, [client, link.connected]);
 
   // O prefixo dos títulos vive no agent local (vai em cada pedido ao hub).
   const sessionPrefix = settings?.sessionPrefix ?? '';
@@ -1432,7 +1643,8 @@ function App() {
     if (!prompt || !client || !connected || !projectId) return;
     const key = viewKeyRef.current;
     if (!chats.current.has(key)) chats.current.set(key, newChat(projectId, session?.title ?? ''));
-    const q: Queued = { id: ++keySeq, prompt, atts, fork: forkOf, workflow, options, folder };
+    const q: Queued = { id: ++keySeq, prompt, atts, fork: forkOf, workflow: workflow && engine !== 'codex', options, folder, engine };
+    patchChat(key, (c) => (c.engine === engine ? c : { ...c, engine }));
     setForkOf(null);
     stick.current = true;
     patchChat(key, (c) => ({ ...c, title: c.title || short(prompt), queue: [...c.queue, q] }));
@@ -1511,7 +1723,8 @@ function App() {
     };
 
     const shown: Msg = { ...textMsg('user', prompt), attachments: atts.map((a) => ({ name: a.name, url: a.url })) };
-    patch((c) => ({ ...c, busy: true, hubSession: from, canInject: !q.workflow, msgs:[...c.msgs, shown, { role: 'assistant', parts: [], streaming: true }] }));
+    // O Codex não recebe mensagens a meio do pedido: o que se escrever fica na fila.
+    patch((c) => ({ ...c, busy: true, hubSession: from, canInject: !q.workflow && q.engine !== 'codex', msgs:[...c.msgs, shown, { role: 'assistant', parts: [], streaming: true }] }));
 
     // Conversa com o Copilot como executor: o pedido vira um plano (o COMPILOT
     // planeia nesta mesma conversa) e segue para o ecrã de planos, para aprovar.
@@ -1561,13 +1774,15 @@ function App() {
       return;
     }
 
+    const viaCodex = q.engine === 'codex';
     const req = {
       project: pid,
       session: from ?? undefined,
       fork: fork ? true : undefined,
       prompt,
-      model: model || undefined,
-      effort: effort || undefined,
+      engine: viaCodex ? 'codex' : undefined,
+      model: (viaCodex ? options.codexModel : model) || undefined,
+      effort: (viaCodex ? options.codexEffort : effort) || undefined,
       mode: options.mode === 'plan' ? 'plan' : 'bypassPermissions',
       write: options.mode === 'bypassPermissions' ? true : undefined,
       root: q.folder || undefined,
@@ -1839,6 +2054,9 @@ function App() {
     }
   }
   const session = sessions.find((s) => s.id === sessionId) ?? null;
+  // O motor: o da conversa, se ela já começou; senão o escolhido para as novas (se o hub tiver o Codex).
+  const startedEngine: Engine | null = session ? (session.engine === 'codex' ? 'codex' : 'claude') : (current?.engine ?? (forkOf ? 'claude' : null));
+  const engine: Engine = startedEngine ?? (codex && options.engine === 'codex' ? 'codex' : 'claude');
   const adminLeft = admin.active && admin.until ? Math.max(0, Math.ceil((new Date(admin.until).getTime() - now) / 60000)) : 0;
   const unconfigured = !!settings && (!settings.relayUrl || !settings.hasToken || !settings.hasPassword);
 
@@ -1909,6 +2127,9 @@ function App() {
         </button>
         <button className="secondary" onClick={() => setShowSettings(true)} disabled={!settings}>
           Definições
+        </button>
+        <button className="secondary lock-btn" onClick={lockNow} disabled={!settings} title="Bloquear o COMPILOT (Ctrl+L): tapa a janela até escreveres a password. O trabalho em curso continua." aria-label="Bloquear">
+          <IconLock />
         </button>
       </header>
 
@@ -2009,6 +2230,11 @@ function App() {
                           onDragEnd={() => setDropOn(null)}
                         >
                           <span className="title">{s.title || 'Conversa'}</span>
+                          {s.engine === 'codex' && (
+                            <span className="engine-mark" title="Conversa com o Codex">
+                              Codex
+                            </span>
+                          )}
                           {(chats.current.get(s.id)?.remoteUrl ?? s.remote?.url) && (
                             <span className="remote-mark" title="Controlo remoto ligado: aberta no telemóvel e no claude.ai">
                               <IconPhone />
@@ -2113,12 +2339,17 @@ function App() {
                     )}
                   </span>
                 )}
-                {session && !forkOf && (
+                {engine === 'codex' && (
+                  <span className="engine-tag" title="Esta conversa é com o Codex CLI do hub. Não tem controlo remoto, bifurcação nem mensagens a meio do pedido.">
+                    Codex
+                  </span>
+                )}
+                {session && !forkOf && engine !== 'codex' && (
                   <button className="link fork" onClick={startFork} disabled={busy} title="Continua esta conversa numa cópia nova; a original fica como está">
                     fork
                   </button>
                 )}
-                {session && !forkOf && (
+                {session && !forkOf && engine !== 'codex' && (
                   <span className={'remote' + (current?.remoteUrl ? ' on' : '') + (remoteBusy ? ' wait' : '')}>
                     <button
                       className="pill"
@@ -2211,22 +2442,27 @@ function App() {
                 <span className="muted">{hidden} por mostrar</span>
               </div>
             )}
-            <AgentsCtx.Provider value={current?.agents ?? NO_AGENTS}>
-              {messages.slice(hidden).map((m, i) => (
-                <MessageView key={hidden + i} m={m} />
-              ))}
-            </AgentsCtx.Provider>
+            <EngineCtx.Provider value={engine}>
+              <AgentsCtx.Provider value={current?.agents ?? NO_AGENTS}>
+                {messages.slice(hidden).map((m, i) => (
+                  <MessageView key={hidden + i} m={m} />
+                ))}
+              </AgentsCtx.Provider>
+            </EngineCtx.Provider>
           </div>
 
           <Composer
             disabled={!connected || !project}
-            placeholder={!connected ? 'Desligado' : !project ? 'Escolhe um projeto' : 'Escreve ao COMPILOT…  ( / para comandos, Shift+Enter muda de linha )'}
+            placeholder={!connected ? 'Desligado' : !project ? 'Escolhe um projeto' : `Escreve ao ${engine === 'codex' ? 'Codex' : 'COMPILOT'}…  ( / para comandos, Shift+Enter muda de linha )`}
             busy={busy}
             options={options}
             setOptions={setOptions}
             defaultModel={settings?.defaultModel ?? ''}
             defaultEffort={settings?.defaultEffort ?? ''}
-            canFork={!!sessionId && !forkOf && !busy}
+            engine={engine}
+            engineFixed={startedEngine !== null}
+            codex={codex}
+            canFork={!!sessionId && !forkOf && !busy && engine !== 'codex'}
             workflow={workflow}
             setWorkflow={setWorkflow}
             copilot={copilot.installed}
@@ -2267,6 +2503,7 @@ function App() {
         </div>
       )}
       {showSettings && settings && <SettingsModal settings={settings} copilot={copilot} onSave={saveSettings} onClose={() => setShowSettings(false)} />}
+      {settings?.locked && <LockScreen api={api} onUnlocked={setSettings} />}
     </div>
   );
 }

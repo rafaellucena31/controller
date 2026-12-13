@@ -109,6 +109,24 @@ export interface Session {
   updated: string;
   /** Controlo remoto ligado: a conversa está aberta no claude.ai e na app do telemóvel. */
   remote?: { url: string; model?: string; effort?: string; mode?: string };
+  /** Motor da conversa: ausente = Claude Code, 'codex' = Codex CLI. */
+  engine?: string;
+}
+
+/** Um modelo do Codex, como o hub o anuncia (codex.info). */
+export interface CodexModel {
+  slug: string;
+  description: string;
+  default_effort: string;
+  efforts: string[];
+}
+
+/** O Codex do hub: só existe se o hub correr com --codex. */
+export interface CodexInfo {
+  version: string;
+  /** Modelo usado em «omissão». */
+  default: string;
+  models: CodexModel[];
 }
 
 export interface HistoryMessage {

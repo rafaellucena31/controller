@@ -2,7 +2,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState, type FormEvent
 import { createRoot } from 'react-dom/client';
 import type { AgentState, CompilotApi, CopilotInfo, Executor, PublicSettings, SettingsPatch } from '../shared';
 import { AgentClient, type AdminStatus, type HistoryMessage, type LinkStatus, type Plan, type Project, type Session, type TurnResult } from './agent';
-import { AGENT_TOOLS, agentEvent, settleAgents, toolDetail, toolName, type AgentRun } from './agents';
+import { agentEvent, isAgentTool, settleAgents, toolDetail, toolName, type AgentRun } from './agents';
 import { AgentInline, AgentsBadge, AgentsCtx } from './agents-ui';
 import { Markdown } from './md';
 import { PlansView } from './plans';
@@ -41,6 +41,8 @@ interface ChatOptions {
 }
 
 const MODELS = ['fable', 'opus', 'sonnet', 'haiku'];
+/** Valor da opção «outro…» na lista de modelos das Definições. */
+const OTHER_MODEL = '\u0000outro';
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 const MAX_ATTACHMENTS = 10;
 const MAX_ATTACH_BYTES = 12 * 1024 * 1024;
@@ -555,6 +557,8 @@ function SettingsModal(props: {
   const [instanceId, setInstanceId] = useState(s.instanceId);
   const [sessionPrefix, setSessionPrefix] = useState(s.sessionPrefix ?? '');
   const [defaultModel, setDefaultModel] = useState(s.defaultModel ?? '');
+  // «outro…»: um modelo escrito à mão (um id completo, por exemplo).
+  const [otherModel, setOtherModel] = useState(() => !!s.defaultModel && !MODELS.includes(s.defaultModel));
   const [defaultEffort, setDefaultEffort] = useState(s.defaultEffort ?? '');
   const [executor, setExecutor] = useState<Executor>(s.executor === 'copilot' && !props.copilot.installed ? 'claude' : s.executor);
   const [saving, setSaving] = useState(false);
@@ -667,12 +671,24 @@ function SettingsModal(props: {
         <div className="row even">
           <label>
             Modelo
-            <input value={defaultModel} onChange={(e) => setDefaultModel(e.target.value)} list="compilot-models" placeholder="o do Claude Code" maxLength={64} spellCheck={false} />
-            <datalist id="compilot-models">
+            {/* Uma lista e não uma caixa com sugestões: essa só mostrava as que casavam com o que já lá estava escrito. */}
+            <select
+              value={otherModel ? OTHER_MODEL : defaultModel}
+              onChange={(e) => {
+                const other = e.target.value === OTHER_MODEL;
+                setOtherModel(other);
+                setDefaultModel(other ? '' : e.target.value);
+              }}
+            >
+              <option value="">o do Claude Code</option>
               {MODELS.map((m) => (
-                <option key={m} value={m} />
+                <option key={m} value={m}>
+                  {m}
+                </option>
               ))}
-            </datalist>
+              <option value={OTHER_MODEL}>outro…</option>
+            </select>
+            {otherModel && <input value={defaultModel} onChange={(e) => setDefaultModel(e.target.value)} placeholder="nome ou id do modelo" maxLength={64} spellCheck={false} autoFocus />}
           </label>
           <label>
             Esforço
@@ -836,7 +852,7 @@ function applyClaudeEvent(ev: any, update: (fn: (m: Msg) => Msg) => void, agents
   } else if (ev?.type === 'assistant') {
     let any = !!op;
     for (const b of ev.message?.content ?? []) {
-      if (b?.type === 'tool_use' && !AGENT_TOOLS.has(b.name)) {
+      if (b?.type === 'tool_use' && !isAgentTool(b.name)) {
         update((m) => upsertTool(m, b.id, toolName(b.name), toolDetail(b.input)));
         any = true;
       }

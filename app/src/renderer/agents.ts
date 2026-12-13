@@ -7,6 +7,10 @@
 //   task_progress      o que está a fazer agora, ferramentas usadas, tokens, tempo
 //   task_updated       mudança de estado
 //   task_notification  fim, com o resumo que devolveu
+//
+// Um agente do Codex é lançado pela ferramenta mcp__agents__codex e corre no
+// hub, que conta o que ele faz em eventos compilot_agent (started, tool, said,
+// done) com o id da chamada que o lançou.
 // Aqui só se transforma isso em estado; quem desenha é agents-ui.tsx.
 
 /** Ferramenta usada por um agente. */
@@ -24,9 +28,9 @@ export interface AgentRun {
   /** Id da chamada que o lançou (é por ele que os eventos o referem). */
   id: string;
   taskId: string;
-  /** Quem o corre: 'claude' (um subagente do Claude Code). */
+  /** Quem o corre: 'claude' (um subagente do Claude Code) ou 'codex'. */
   engine: string;
-  /** Tipo de subagente (general-purpose, Explore, …). */
+  /** Tipo de subagente (general-purpose, Explore, …); num agente do Codex, o modelo. */
   type: string;
   description: string;
   prompt: string;
@@ -49,6 +53,10 @@ export interface AgentRun {
 
 /** Ferramentas do Claude Code que lançam um subagente. */
 export const AGENT_TOOLS = new Set(['Agent', 'Task']);
+/** Ferramenta do hub que lança um agente do Codex. */
+const CODEX_TOOL = 'mcp__agents__codex';
+/** A ferramenta lança um agente (do Claude ou do Codex)? */
+export const isAgentTool = (name: unknown) => typeof name === 'string' && (AGENT_TOOLS.has(name) || name === CODEX_TOOL);
 
 export const toolName = (n: string) => String(n ?? '').replace(/^mcp__[^_]+(?:_[^_]+)*__/, '');
 
@@ -108,16 +116,66 @@ function patch(list: AgentRun[], match: (a: AgentRun) => boolean, fn: (a: AgentR
   return out;
 }
 
-/** O que a chamada «Agent» diz do agente que lança. */
-function launch(a: AgentRun, input: any): AgentRun {
+/** O que a chamada que lança um agente diz dele. */
+function launch(a0: AgentRun, name: unknown, input: any): AgentRun {
+  const codex = name === CODEX_TOOL;
+  const a = codex && a0.engine !== 'codex' ? { ...a0, engine: 'codex' } : a0;
   if (!input || typeof input !== 'object') return a;
   return {
     ...a,
     description: str(input.description) || a.description,
-    type: str(input.subagent_type) || a.type,
+    type: str(codex ? input.model : input.subagent_type) || a.type,
     prompt: str(input.prompt) || a.prompt,
     background: input.run_in_background === true || a.background,
   };
+}
+
+/** Um evento do hub sobre um agente do Codex. */
+function codexEvent(ev: any): AgentOp {
+  const id = str(ev.id);
+  const op = (apply: AgentOp['apply']): AgentOp => ({ apply, launched: [], only: true });
+  if (!id) return op((l) => l);
+  const match = (a: AgentRun) => a.id === id || (a.engine === 'codex' && a.taskId === id);
+  const counts = (a: AgentRun): AgentRun => ({ ...a, tokens: num(ev.tokens) || a.tokens, toolUses: num(ev.tool_uses) || a.toolUses, durationMs: num(ev.duration_ms) || a.durationMs });
+  switch (ev.event) {
+    case 'started': {
+      const fill = (a: AgentRun): AgentRun => ({
+        ...a,
+        engine: 'codex',
+        taskId: id,
+        description: str(ev.description) || a.description,
+        prompt: str(ev.prompt) || a.prompt,
+        type: str(ev.model) || a.type,
+        status: 'running',
+      });
+      return op((l) => {
+        if (l.some(match)) return patch(l, match, fill);
+        // O hub não soube o id da chamada: é o agente do Codex que ainda espera, com este pedido.
+        const waiting = (a: AgentRun) => a.engine === 'codex' && a.taskId === '' && a.status === 'running' && a.prompt === str(ev.prompt);
+        return l.some(waiting) ? patch(l, waiting, fill) : upsert(l, id, fill);
+      });
+    }
+    case 'tool': {
+      const t = ev.tool;
+      if (!t || !str(t.id)) return op((l) => l);
+      const state: AgentTool['state'] = t.state === 'ok' || t.state === 'error' ? t.state : 'running';
+      const tool: AgentTool = { id: t.id, name: str(t.name), detail: str(t.detail), state };
+      const now = state === 'running' ? [tool.name, tool.detail].filter(Boolean).join(' ') : '';
+      return op((l) =>
+        patch(l, match, (a) => {
+          const i = a.tools.findIndex((x) => x.id === tool.id);
+          const tools = i < 0 ? [...a.tools, tool] : a.tools.map((x, j) => (j === i ? { ...tool, detail: tool.detail || x.detail } : x));
+          return counts({ ...a, tools, activity: now || a.activity });
+        }),
+      );
+    }
+    case 'said':
+      return op((l) => patch(l, match, (a) => counts({ ...a, said: str(ev.text) || a.said })));
+    case 'done':
+      return op((l) => patch(l, match, (a) => counts({ ...settle(a, taskStatus(ev.status) ?? 'completed'), summary: str(ev.summary) || a.summary })));
+    default:
+      return op((l) => l);
+  }
 }
 
 function upsertTool(tools: AgentTool[], t: AgentTool): AgentTool[] {
@@ -159,6 +217,16 @@ function usage(a: AgentRun, u: any): AgentRun {
   return { ...a, tokens: num(u.total_tokens) || a.tokens, toolUses: num(u.tool_uses) || a.toolUses, durationMs: num(u.duration_ms) || a.durationMs };
 }
 
+/** O texto de um resultado de ferramenta (string ou lista de blocos). */
+function resultText(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content
+    .map((b) => (b?.type === 'text' ? str(b.text) : ''))
+    .filter(Boolean)
+    .join('\n');
+}
+
 /** O que um evento muda nos agentes de uma conversa. */
 export interface AgentOp {
   /** A lista nova (a mesma, se nada mudou). */
@@ -171,13 +239,14 @@ export interface AgentOp {
 
 /** Lê um evento do Claude Code; devolve null se ele não tem nada a ver com agentes. */
 export function agentEvent(ev: any): AgentOp | null {
+  if (ev?.type === 'compilot_agent') return codexEvent(ev);
   const parent = str(ev?.parent_tool_use_id);
 
   if (ev?.type === 'stream_event') {
     if (parent) return { apply: (l) => l, launched: [], only: true }; // texto a meio de um agente: não é da resposta
     const b = ev.event?.type === 'content_block_start' ? ev.event.content_block : null;
-    if (b?.type === 'tool_use' && AGENT_TOOLS.has(b.name) && str(b.id)) {
-      return { apply: (l) => upsert(l, b.id, (a) => a), launched: [b.id], only: true };
+    if (b?.type === 'tool_use' && isAgentTool(b.name) && str(b.id)) {
+      return { apply: (l) => upsert(l, b.id, (a) => launch(a, b.name, null)), launched: [b.id], only: true };
     }
     return null;
   }
@@ -193,10 +262,10 @@ export function agentEvent(ev: any): AgentOp | null {
           let out = l;
           for (const b of blocks) {
             if (b?.type === 'tool_use' && str(b.id)) {
-              const nested = AGENT_TOOLS.has(b.name);
+              const nested = isAgentTool(b.name);
               const t: AgentTool = { id: b.id, name: toolName(b.name), detail: nested ? str(b.input?.description) : toolDetail(b.input), state: 'running' };
               out = patch(out, (a) => a.id === parent, (a) => ({ ...a, tools: upsertTool(a.tools, t) }));
-              if (nested) out = upsert(out, b.id, (a) => ({ ...launch(a, b.input), parent }));
+              if (nested) out = upsert(out, b.id, (a) => ({ ...launch(a, b.name, b.input), parent }));
             } else if (b?.type === 'text' && str(b.text).trim()) {
               out = patch(out, (a) => a.id === parent, (a) => ({ ...a, said: b.text }));
             }
@@ -205,12 +274,12 @@ export function agentEvent(ev: any): AgentOp | null {
         },
       };
     }
-    const mine = blocks.filter((b) => b?.type === 'tool_use' && AGENT_TOOLS.has(b.name) && str(b.id));
+    const mine = blocks.filter((b) => b?.type === 'tool_use' && isAgentTool(b.name) && str(b.id));
     if (mine.length === 0) return null;
     return {
       only: blocks.every((b) => mine.includes(b)),
       launched: mine.map((b) => b.id),
-      apply: (l) => mine.reduce((out, b) => upsert(out, b.id, (a) => launch(a, b.input)), l),
+      apply: (l) => mine.reduce((out, b) => upsert(out, b.id, (a) => launch(a, b.name, b.input)), l),
     };
   }
 
@@ -231,6 +300,28 @@ export function agentEvent(ev: any): AgentOp | null {
                 return r ? { ...t, state: r.is_error ? 'error' : 'ok' } : t;
               }),
             })),
+    };
+  }
+
+  if (ev?.type === 'user' && !ev.isReplay) {
+    // O resultado da chamada que lançou um agente do Codex: se o hub não chegou a
+    // dizer que ele acabou (a chamada foi recusada, por exemplo), acaba aqui.
+    const blocks: any[] = Array.isArray(ev.message?.content) ? ev.message.content : [];
+    const results = blocks.filter((b) => b?.type === 'tool_result' && str(b.tool_use_id));
+    if (results.length === 0) return null;
+    return {
+      only: false,
+      launched: [],
+      apply: (l) =>
+        results.reduce(
+          (out, r) =>
+            patch(
+              out,
+              (a) => a.id === r.tool_use_id && a.engine === 'codex' && a.status === 'running',
+              (a) => ({ ...settle(a, r.is_error ? 'failed' : 'completed'), summary: a.summary || resultText(r.content) }),
+            ),
+          l,
+        ),
     };
   }
 

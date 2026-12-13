@@ -18,6 +18,10 @@ import (
 // e, se ela chegar, junta-a ao mesmo resultado; cada mensagem que chegue depois
 // do resultado dá um resultado seu. Sai quando o stdin fecha.
 func TestMain(m *testing.M) {
+	if out := os.Getenv(envFakeCodex); out != "" {
+		fakeCodex(out)
+		os.Exit(0)
+	}
 	if os.Getenv("HUB_FAKE_CLAUDE") == "1" {
 		for _, a := range os.Args {
 			if a == "--replay-user-messages" {

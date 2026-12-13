@@ -79,6 +79,7 @@ type mcpServer struct {
 type mcpSession struct {
 	tools json.RawMessage // lista de ferramentas tal como o agent a devolveu
 	local *tools.Set      // ferramentas servidas pelo próprio hub (sem agent)
+	codex *codexRunner    // a ferramenta que lança agentes do Codex (ver codex.go)
 
 	// A ligação e o bilhete mudam num processo vivo (controlo remoto) quando o
 	// COMPILOT volta a ligar-se; num turno normal ficam como estão.
@@ -191,12 +192,44 @@ func (m *mcpServer) serve(c net.Conn) {
 		c.Write(append(b, '\n'))
 	}
 
+	// As chamadas em curso, para o cliente as poder cancelar (o utilizador
+	// interrompeu o pedido): sem isto um agente do Codex corria até ao fim.
+	var cmu sync.Mutex
+	calls := map[string]context.CancelFunc{}
+
 	for {
 		line, err := r.ReadBytes('\n')
 		if len(strings.TrimSpace(string(line))) > 0 {
 			var req rpcRequest
 			if json.Unmarshal(line, &req) == nil && req.Method != "" {
-				go m.handle(ctx, sess, req, send)
+				switch {
+				case req.Method == "notifications/cancelled":
+					var p struct {
+						RequestID json.RawMessage `json:"requestId"`
+					}
+					json.Unmarshal(req.Params, &p)
+					cmu.Lock()
+					cancelCall := calls[string(p.RequestID)]
+					cmu.Unlock()
+					if cancelCall != nil {
+						cancelCall()
+					}
+				case req.Method == "tools/call" && len(req.ID) > 0:
+					cctx, ccancel := context.WithCancel(ctx)
+					key := string(req.ID)
+					cmu.Lock()
+					calls[key] = ccancel
+					cmu.Unlock()
+					go func() {
+						m.handle(cctx, sess, req, send)
+						cmu.Lock()
+						delete(calls, key)
+						cmu.Unlock()
+						ccancel()
+					}()
+				default:
+					go m.handle(ctx, sess, req, send)
+				}
 			}
 		}
 		if err != nil {
@@ -229,6 +262,10 @@ func (m *mcpServer) handle(ctx context.Context, sess *mcpSession, req rpcRequest
 		var p struct {
 			Name      string          `json:"name"`
 			Arguments json.RawMessage `json:"arguments"`
+			Meta      struct {
+				// O id da chamada no Claude: liga o agente ao bloco que o mostra.
+				ToolUseID string `json:"claudecode/toolUseId"`
+			} `json:"_meta"`
 		}
 		if err := json.Unmarshal(req.Params, &p); err != nil || p.Name == "" {
 			send(rpcResponse{ID: req.ID, Error: &rpcError{Code: -32602, Message: "invalid params"}})
@@ -237,6 +274,12 @@ func (m *mcpServer) handle(ctx context.Context, sess *mcpSession, req rpcRequest
 		var text string
 		var isErr bool
 		switch {
+		case sess.codex != nil:
+			if p.Name != CodexToolName {
+				text, isErr = fmt.Sprintf("error: unknown tool %q", p.Name), true
+				break
+			}
+			text, isErr = sess.codex.run(ctx, p.Meta.ToolUseID, p.Arguments)
 		case sess.local == nil:
 			lc, scope := sess.target()
 			text, isErr = callAgentTool(ctx, lc, scope, p.Name, p.Arguments)
@@ -337,6 +380,15 @@ type turnTools struct {
 	// session, se existir, é a sessão MCP a usar para as ferramentas do agent
 	// (quem chama fica com ela para a poder redirigir). nil = uma nova.
 	session *mcpSession
+	// codex, se existir, dá ao Claude a ferramenta que lança agentes do Codex;
+	// emit leva para o COMPILOT os eventos do que cada um vai fazendo.
+	codex       *CodexCLI
+	codexModels []CodexModel // o catálogo do Codex, para o Claude escolher
+	// codexOpen: os agentes do Codex correm no hub sem sandbox nem aprovações,
+	// na pasta codexDir (o Claude deste turno também pode agir no hub).
+	codexOpen bool
+	codexDir  string
+	emit      func([]byte)
 }
 
 // mcpArgs prepara um turno: regista os segredos, escreve o ficheiro de
@@ -367,6 +419,7 @@ func (m *mcpServer) mcpArgs(tt turnTools) (args []string, cleanup func(), err er
 
 	var allowed []string
 	var prompt string
+	var remote *mcpSession // as ferramentas do agent, se as houver
 	if len(tt.names) > 0 {
 		sess := tt.session
 		if sess == nil {
@@ -374,6 +427,7 @@ func (m *mcpServer) mcpArgs(tt turnTools) (args []string, cleanup func(), err er
 		}
 		sess.tools = tt.remote
 		sess.retarget(tt.lc, tt.scope)
+		remote = sess
 		bridge(MCPServerName, sess)
 		access := "which are read-only. Use them to inspect the code before answering questions about it."
 		for _, n := range tt.names {
@@ -414,6 +468,13 @@ func (m *mcpServer) mcpArgs(tt turnTools) (args []string, cleanup func(), err er
 			"When you read an artifact, pass out_dir " + tt.artifacts + " so any saved file can be opened with mcp__" + HubServerName + "__read_file. " +
 			"The two machines do not share files: to move content between the remote machine and an artifact, read it with the tools of one side and write it with the tools of the other. " +
 			"Always give the user the artifact's link."
+	}
+
+	if tt.codex != nil {
+		bridge(AgentsServerName, &mcpSession{tools: codexSpec(tt.codexModels, tt.codex.Model),
+			codex: &codexRunner{cli: *tt.codex, models: tt.codexModels, mcp: m, remote: remote, emit: tt.emit, log: m.log, open: tt.codexOpen, dir: tt.codexDir}})
+		allowed = append(allowed, "mcp__"+AgentsServerName+"__"+CodexToolName)
+		prompt += codexGuidance()
 	}
 
 	if tt.local || tt.connectors {

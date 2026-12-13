@@ -95,7 +95,7 @@ func (h *Hub) startLive(lc *link.Conn, scope string, p Project, sessionID, title
 		h: h, id: sessionID, project: p, conf: conf, tools: &mcpSession{}, stop: stop,
 		done: make(chan struct{}), watchers: map[*link.Conn]*watcher{}, ctl: map[string]chan ctlReply{},
 	}
-	targs, cleanup, names, err := h.turnArgs(ctx, lc, scope, p.Dir, lv.tools)
+	targs, cleanup, names, err := h.turnArgs(ctx, lc, scope, p.Dir, lv.tools, lv.event, mode)
 	if err != nil {
 		stop()
 		return nil, err

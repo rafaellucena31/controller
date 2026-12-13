@@ -50,6 +50,9 @@ type Config struct {
 	ArtifactBackend Backend
 	// Tunnel liga o túnel do browser do COMPILOT, com estas regras. nil = desligado.
 	Tunnel *tunnel.Policy
+	// Codex deixa o Claude lançar agentes do Codex (OpenAI), que correm nesta
+	// máquina com a conta do dono do hub. nil = desligado.
+	Codex *CodexCLI
 }
 
 // Hub serve ligações de agents.
@@ -265,7 +268,8 @@ func decode(data []byte, v any) error {
 type Info struct {
 	Version  string `json:"version"`
 	Hostname string `json:"hostname"`
-	Claude   string `json:"claude"` // versão do Claude Code, ou o erro ao obtê-la
+	Claude   string `json:"claude"`          // versão do Claude Code, ou o erro ao obtê-la
+	Codex    string `json:"codex,omitempty"` // versão do Codex CLI; vazio = desligado
 }
 
 func (h *Hub) info(ctx context.Context, _ []byte, _ func([]byte) error) ([]byte, error) {
@@ -284,6 +288,13 @@ func (h *Hub) info(ctx context.Context, _ []byte, _ func([]byte) error) ([]byte,
 			inf.Claude = "indisponível: " + err.Error()
 		} else {
 			inf.Claude = strings.TrimSpace(string(out))
+		}
+	}
+	if h.cfg.Codex != nil {
+		if v, err := h.cfg.Codex.Version(ctx); err != nil {
+			inf.Codex = "indisponível: " + err.Error()
+		} else {
+			inf.Codex = v
 		}
 	}
 	return reply(inf)
@@ -646,9 +657,17 @@ func agentTools(ctx context.Context, lc *link.Conn, scope string) (list json.Raw
 // agent e, com os artefactos ligados, a pasta de artefactos do projeto. sess,
 // se existir, fica com as ferramentas do agent (o controlo remoto redirige-a
 // quando o COMPILOT volta a ligar-se). Sem lc o turno não tem ferramentas do agent.
-func (h *Hub) turnArgs(ctx context.Context, lc *link.Conn, scope, projectDir string, sess *mcpSession) (args []string, cleanup func(), names []string, err error) {
-	tt := turnTools{lc: lc, scope: scope, connectors: h.cfg.Connectors, local: h.cfg.LocalTools, session: sess}
+// emit recebe os eventos dos agentes do Codex lançados no turno, e mode é o
+// modo de permissões do turno (decide o que esses agentes podem fazer no hub).
+func (h *Hub) turnArgs(ctx context.Context, lc *link.Conn, scope, projectDir string, sess *mcpSession, emit func([]byte), mode string) (args []string, cleanup func(), names []string, err error) {
+	tt := turnTools{lc: lc, scope: scope, connectors: h.cfg.Connectors, local: h.cfg.LocalTools, session: sess, codex: h.cfg.Codex, emit: emit}
 	tt.remote, tt.names = agentTools(ctx, lc, scope)
+	if tt.codex != nil {
+		tt.codexModels = tt.codex.Models(ctx)
+		// O Codex nunca pode mais do que o Claude do mesmo turno: só age no hub
+		// se o Claude também puder (ferramentas embutidas ligadas, sem perguntas).
+		tt.codexOpen, tt.codexDir = h.cfg.LocalTools && mode == "bypassPermissions", projectDir
+	}
 	if h.cfg.Artifacts {
 		tt.artifacts = filepath.Join(projectDir, "artifacts")
 		if err := os.MkdirAll(tt.artifacts, 0o700); err != nil {
@@ -713,7 +732,7 @@ func (h *Hub) chatSend(ctx context.Context, lc *link.Conn, inst string, data []b
 		h.mu.Unlock()
 	}()
 
-	args, cleanup, names, err := h.turnArgs(tctx, lc, req.Scope, p.Dir, nil)
+	args, cleanup, names, err := h.turnArgs(tctx, lc, req.Scope, p.Dir, nil, func(ev []byte) { stream(ev) }, t.PermissionMode)
 	if err != nil {
 		return nil, err
 	}

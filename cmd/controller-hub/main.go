@@ -4,6 +4,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"log"
@@ -36,6 +37,9 @@ func main() {
 	tunnelOn := flag.Bool("tunnel", false, "o browser do COMPILOT pode navegar através deste hub (a rede local do hub fica sempre bloqueada)")
 	connectors := flag.Bool("connectors", false, "o Claude pode usar os conectores do claude.ai da conta desta máquina (correio, calendário, documentos, ...)")
 	model := flag.String("model", "", "modelo a usar (vazio = o padrão do Claude Code)")
+	codexOn := flag.Bool("codex", false, "o Claude pode lançar agentes do Codex (OpenAI) nesta máquina, com a conta que tem sessão iniciada no Codex CLI")
+	codexBin := flag.String("codex-bin", "", "executável do Codex CLI (vazio = procurar no PATH, no npm e na extensão do VS Code)")
+	codexModel := flag.String("codex-model", "", "modelo dos agentes do Codex quando o pedido não escolhe um (vazio = o padrão do Codex)")
 	addProject := flag.String("add-project", "", "regista uma pasta existente como projeto e sai: nome=caminho")
 	instance := flag.String("instance", "", "com --add-project e --import-session: código da instância do COMPILOT dona do projeto")
 	importSession := flag.String("import-session", "", "copia uma conversa local do Claude Code (ficheiro .jsonl ou id da sessão) para um projeto e sai; precisa de --project e --instance")
@@ -164,6 +168,9 @@ func main() {
 		pol := tunnel.DefaultPolicy()
 		cfg.Tunnel = &pol
 	}
+	if *codexOn {
+		cfg.Codex = &hub.CodexCLI{Bin: *codexBin, Model: *codexModel}
+	}
 	if withArtifacts {
 		cfg.ArtifactBackend = hub.ClaudeCLI{Bin: *claudeBin, Tools: "Artifact,ArtifactComments,ArtifactData", Env: []string{hub.ArtifactEnv}}
 	}
@@ -179,6 +186,16 @@ func main() {
 	}
 	if withArtifacts {
 		logger.Printf("artefactos ligados: quem tiver a password do link pode criar e ler artefactos do claude.ai desta conta")
+	}
+	if cfg.Codex != nil {
+		if v, err := cfg.Codex.Version(context.Background()); err != nil {
+			logger.Printf("AVISO: agentes do Codex ligados, mas o Codex CLI não responde: %v", err)
+		} else {
+			logger.Printf("agentes do Codex ligados (%s): quem tiver a password do link pode gastar a conta do Codex desta máquina", v)
+			if open {
+				logger.Printf("AVISO: com as ferramentas embutidas ligadas, os agentes do Codex também agem nesta máquina sem sandbox nem aprovações (em «Bypass permissions»)")
+			}
+		}
 	}
 	if *claudeTools == "" {
 		logger.Printf("ferramentas embutidas do Claude desligadas (--claude-tools vazio)")

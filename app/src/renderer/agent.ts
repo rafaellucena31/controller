@@ -80,6 +80,10 @@ export class AgentClient {
 export interface LinkStatus {
   connected: boolean;
   target: string;
+  /** A ligação caiu e o agent está a tentar de novo. */
+  reconnecting?: boolean;
+  attempts?: number;
+  last_error?: string;
 }
 
 export interface AdminStatus {

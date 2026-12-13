@@ -1121,7 +1121,7 @@ function App() {
         };
         c.onClose = () => {
           setClient(null);
-          setLink((l) => ({ ...l, connected: false }));
+          setLink((l) => ({ ...l, connected: false, reconnecting: false }));
         };
         setClient(c);
       })
@@ -1801,20 +1801,25 @@ function App() {
   } else if (connected) {
     statusClass = 'on';
     statusText = 'Ligado';
+  } else if (client && link.reconnecting) {
+    statusClass = 'wait';
+    statusText = link.attempts ? `A religar… (${link.attempts})` : 'A religar…';
   }
+  const reconnecting = !!client && !connected && !!link.reconnecting;
+  const statusTitle = reconnecting ? `A ligação caiu e o COMPILOT está a tentar de novo sozinho.${link.last_error ? `\nÚltimo erro: ${link.last_error}` : ''}` : link.target || agent.error || '';
 
   return (
     <div className="app">
       <header className="top">
         <div className="brand">COMPILOT</div>
-        <div className={'status ' + statusClass} title={link.target || agent.error || ''}>
+        <div className={'status ' + statusClass} title={statusTitle}>
           <span className="dot" />
           {statusText}
           {connected && settings && <span className="muted target">{settings.relayUrl.replace(/^wss?:\/\//, '')}</span>}
         </div>
         {agent.running &&
-          (connected ? (
-            <button className="secondary" onClick={disconnect}>
+          (connected || reconnecting ? (
+            <button className="secondary" onClick={disconnect} title={reconnecting ? 'Deixa de tentar ligar' : undefined}>
               Desligar
             </button>
           ) : (
@@ -1977,7 +1982,11 @@ function App() {
                   </button>
                 </>
               ) : (
-                <span>Desligado. O COMPILOT só se liga ao relay quando carregares em «Ligar ao relay».</span>
+                <span>
+                  {reconnecting
+                    ? `A ligação caiu. O COMPILOT está a tentar de novo sozinho${link.attempts ? ` (${link.attempts} tentativa${link.attempts === 1 ? '' : 's'} falhada${link.attempts === 1 ? '' : 's'})` : ''}; «Desligar» para de tentar.${link.last_error ? ` Último erro: ${link.last_error}` : ''}`
+                    : 'Desligado. O COMPILOT só se liga ao relay quando carregares em «Ligar ao relay».'}
+                </span>
               )}
             </div>
           )}

@@ -267,7 +267,8 @@ npm start                  # desenvolvimento
 npm run package            # app\dist\COMPILOT-win32-x64\COMPILOT.exe
 ```
 
-- **Ligar ao relay** é sempre um clique: a aplicação nunca se liga sozinha, nem ao arrancar.
+- **Ligar ao relay** é sempre um clique: a aplicação nunca se liga sozinha, nem ao arrancar. Depois de ligada, se a ligação cair sem se carregar em «Desligar» (rede, relay, hub reiniciado), o agent dá conta em até 40 s e tenta de novo sozinho (ao fim de 5 s, 10 s, 30 s e depois de minuto a minuto) até conseguir. Entretanto o estado mostra «A religar…», com o último erro, e «Desligar» para as tentativas.
+- **Log do agent**: além da janela «Atividade», fica em `%APPDATA%\COMPILOT\agent.log` (passados 2 MB passa a `agent.log.1`), com as quedas, as tentativas e as ferramentas usadas, para se saber depois porque é que a ligação caiu.
 - **Definições**: endereço, sala e token do relay, password do link, código da instância, prefixo do título das conversas novas (ex.: `[WS]`), modelo e esforço por omissão, pastas que o Claude pode usar, executor por omissão, modo administração. Guardar reinicia o agent (exceto se só mudarem as pastas, o prefixo, ou o modelo e esforço por omissão).
 - **Modelo e esforço por omissão**: o que «omissão» quer dizer no compositor, nos pedidos, nos planos e ao ligar o controlo remoto (ex.: `opus` e `high`). Vazio deixa o Claude Code escolher. O que se escolhe no compositor, ou com `/model` e `/effort`, continua a mandar. O compositor mostra o valor efetivo: «Modelo: omissão (opus)».
 - **Compositor**: anexar ficheiros (botão `+`, arrastar, ou colar uma imagem), modo, modelo e esforço. Modos: «Bypass permissions» (omissão; pode alterar ficheiros e correr comandos nas pastas autorizadas), «Só leitura» e «Plan mode». Comandos: `/model`, `/effort`, `/plan`, `/bypass`, `/readonly`, `/copilot`, `/fork`, `/new`.

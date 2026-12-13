@@ -1,8 +1,10 @@
 // Package agent é o lado local do COMPILOT: liga-se ao hub (diretamente ou
 // pelo relay) e expõe um WebSocket em 127.0.0.1 para a interface.
 //
-// A ligação ao hub nunca é automática: só existe depois de a interface pedir
-// "link.connect", e fecha com "link.disconnect".
+// A ligação ao hub nunca começa sozinha: só existe depois de a interface pedir
+// "link.connect", e fecha com "link.disconnect". Se cair sem ser pedido (rede,
+// relay, hub reiniciado), o agent volta a tentar até conseguir ou até a
+// interface pedir "link.disconnect".
 package agent
 
 import (
@@ -213,7 +215,20 @@ type Server struct {
 	remote map[string]func() // conversa em controlo remoto -> liberta o bilhete das ferramentas
 	// prefix vai à frente do título das conversas novas (definições do COMPILOT).
 	prefix string
+	// want: o utilizador quer estar ligado (ligou e não desligou). Se a ligação
+	// cair com want, retryLoop volta a tentar até retryCancel ser chamado.
+	want        bool
+	retryCancel context.CancelFunc
+	retryN      int    // tentativas falhadas desde a queda
+	retryErr    string // porque caiu, ou porque falhou a última tentativa
 }
+
+var (
+	// retryDelays são as esperas antes de cada nova tentativa; a última repete-se.
+	retryDelays = []time.Duration{5 * time.Second, 10 * time.Second, 30 * time.Second, time.Minute}
+	// pingEvery é o intervalo (e o prazo) do ping que descobre uma ligação morta.
+	pingEvery = 20 * time.Second
+)
 
 func (s *Server) titlePrefix() string {
 	s.mu.Lock()
@@ -276,6 +291,10 @@ func (u *uiConn) send(o uiOut) {
 type Status struct {
 	Connected bool   `json:"connected"`
 	Target    string `json:"target"`
+	// Reconnecting: a ligação caiu e o agent está a tentar de novo.
+	Reconnecting bool   `json:"reconnecting,omitempty"`
+	Attempts     int    `json:"attempts,omitempty"`
+	LastError    string `json:"last_error,omitempty"`
 }
 
 // Listen abre o WebSocket local numa porta livre e devolve o endereço e o token
@@ -370,7 +389,11 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 func (s *Server) status() Status {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return Status{Connected: s.lc != nil, Target: s.Target.Describe()}
+	st := Status{Connected: s.lc != nil, Target: s.Target.Describe()}
+	if s.retryCancel != nil {
+		st.Reconnecting, st.Attempts, st.LastError = true, s.retryN, s.retryErr
+	}
+	return st
 }
 
 func (s *Server) statusEvent() uiOut { return event("link.status", s.status()) }
@@ -397,27 +420,35 @@ func (s *Server) connect(ctx context.Context) error {
 		lc.Close()
 		return nil
 	}
+	if err := ctx.Err(); err != nil { // desligado (ou a interface fechou) enquanto ligava
+		s.mu.Unlock()
+		lc.Close()
+		return err
+	}
 	s.lc = lc
+	s.want = true
 	s.mu.Unlock()
 	s.Log.Printf("ligado ao hub: %s", s.Target.Describe())
 	s.broadcastStatus()
 
-	// Vigia a ligação: se cair, a interface fica a saber.
+	// Vigia a ligação: se cair sem ser pedido, volta a tentar.
 	go func() {
 		for {
-			time.Sleep(20 * time.Second)
+			time.Sleep(pingEvery)
 			s.mu.Lock()
 			cur := s.lc
 			s.mu.Unlock()
 			if cur != lc {
 				return
 			}
-			pctx, c := context.WithTimeout(context.Background(), 20*time.Second)
+			pctx, c := context.WithTimeout(context.Background(), pingEvery)
 			_, err := lc.Call(pctx, "hub.ping", nil, nil)
 			c()
 			if err != nil {
 				s.Log.Printf("ligação ao hub caiu: %v", err)
-				s.drop(lc)
+				if s.drop(lc) {
+					s.startRetry(err)
+				}
 				return
 			}
 		}
@@ -425,25 +456,88 @@ func (s *Server) connect(ctx context.Context) error {
 	return nil
 }
 
-func (s *Server) drop(lc *link.Conn) {
+// startRetry começa a voltar a ligar, se o utilizador quer estar ligado e
+// ainda não há tentativas a correr.
+func (s *Server) startRetry(reason error) {
+	s.mu.Lock()
+	if !s.want || s.retryCancel != nil || s.lc != nil {
+		s.mu.Unlock()
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	s.retryCancel, s.retryN, s.retryErr = cancel, 0, reason.Error()
+	s.mu.Unlock()
+	s.Log.Printf("a voltar a ligar ao hub dentro de %s", retryDelays[0])
+	s.broadcastStatus()
+	go s.retryLoop(ctx)
+}
+
+// stopRetryLocked acaba com as tentativas (ligou, ou o utilizador desligou).
+// Chamar com s.mu.
+func (s *Server) stopRetryLocked() {
+	if s.retryCancel != nil {
+		s.retryCancel()
+		s.retryCancel = nil
+	}
+	s.retryN, s.retryErr = 0, ""
+}
+
+func (s *Server) retryLoop(ctx context.Context) {
+	for i := 0; ; i++ {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(retryDelays[min(i, len(retryDelays)-1)]):
+		}
+		err := s.connect(ctx)
+		if ctx.Err() != nil {
+			return // o utilizador desligou, ou ligou à mão entretanto
+		}
+		if err == nil {
+			s.mu.Lock()
+			s.stopRetryLocked()
+			s.mu.Unlock()
+			s.Log.Printf("ligação ao hub restabelecida (tentativa %d)", i+1)
+			s.broadcastStatus()
+			return
+		}
+		s.mu.Lock()
+		s.retryN, s.retryErr = i+1, err.Error()
+		s.mu.Unlock()
+		next := retryDelays[min(i+1, len(retryDelays)-1)]
+		s.Log.Printf("tentativa %d de voltar a ligar falhou: %v; nova tentativa dentro de %s", i+1, err, next)
+		s.broadcastStatus()
+	}
+}
+
+// drop fecha lc se ainda for a ligação atual; diz se fechou.
+func (s *Server) drop(lc *link.Conn) bool {
 	s.mu.Lock()
 	if s.lc != lc {
 		s.mu.Unlock()
-		return
+		return false
 	}
 	s.lc = nil
 	s.mu.Unlock()
 	lc.Close()
 	s.broadcastStatus()
+	return true
 }
 
+// disconnect é o «Desligar» do utilizador: fecha a ligação e para as tentativas.
 func (s *Server) disconnect() {
 	s.mu.Lock()
+	s.want = false
+	retrying := s.retryCancel != nil
+	s.stopRetryLocked()
 	lc := s.lc
 	s.mu.Unlock()
 	if lc != nil {
 		s.drop(lc)
 		s.Log.Printf("desligado do hub")
+	} else if retrying {
+		s.Log.Printf("deixou de tentar ligar ao hub")
+		s.broadcastStatus()
 	}
 }
 
@@ -462,6 +556,10 @@ func (s *Server) handle(u *uiConn, m uiMsg) {
 			fail(err)
 			return
 		}
+		s.mu.Lock()
+		s.stopRetryLocked() // ligou à mão a meio das tentativas
+		s.mu.Unlock()
+		s.broadcastStatus()
 		ok(s.status())
 		return
 	case "link.disconnect":

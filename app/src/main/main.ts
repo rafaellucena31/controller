@@ -6,7 +6,7 @@
 import { app, BrowserWindow, dialog, ipcMain, protocol, safeStorage, session } from 'electron';
 import { spawn, execFile, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { browserSettingsChanged, initBrowser, openBrowser, stopBrowser } from './browser';
@@ -166,7 +166,32 @@ function agentPath(): string {
   return join(app.getAppPath(), '..', 'bin', os, exe);
 }
 
+/**
+ * O log do agent também fica em disco (%APPDATA%\COMPILOT\agent.log), para se
+ * saber depois porque é que a ligação caiu. Passados 2 MB, o atual passa a
+ * agent.log.1 (substitui o anterior) e começa-se outro.
+ */
+const LOG_MAX = 2 * 1024 * 1024;
+const logPath = () => join(app.getPath('userData'), 'agent.log');
+
+/** Data e hora como o Go as escreve nas linhas do agent: 2026/12/13 19:27:37. */
+function stamp(d = new Date()): string {
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}/${p(d.getMonth() + 1)}/${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+function fileLog(line: string): void {
+  try {
+    const p = logPath();
+    if (existsSync(p) && statSync(p).size > LOG_MAX) renameSync(p, p + '.1');
+    appendFileSync(p, line + '\n', { mode: 0o600 });
+  } catch {
+    // sem disco para o log: fica só o da memória
+  }
+}
+
 function pushLog(line: string): void {
+  fileLog(line);
   logLines.push(line);
   if (logLines.length > 500) logLines.splice(0, logLines.length - 500);
   win?.webContents.send('agent:log', line);
@@ -237,6 +262,7 @@ function startAgent(): Promise<AgentState> {
       try {
         const info = JSON.parse(line);
         if (info.url && info.token) {
+          fileLog(`${stamp()} COMPILOT: agent ${info.version ?? ''} a correr (pid ${proc.pid})`);
           settled = true;
           resolve(done({ running: true, url: info.url, token: info.token, version: info.version }));
         }
@@ -256,6 +282,7 @@ function startAgent(): Promise<AgentState> {
     proc.on('exit', (code) => {
       if (child === proc) child = null;
       const reason = lastErr.replace(/^erro:\s*/, '') || `o agent terminou (código ${code})`;
+      fileLog(`${stamp()} COMPILOT: agent (pid ${proc.pid}) terminou, código ${code}${gen === generation ? '' : ' (substituído)'}`);
       if (!settled) {
         settled = true;
         resolve(done({ running: false, error: reason }));

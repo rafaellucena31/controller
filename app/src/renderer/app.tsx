@@ -2,6 +2,8 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState, type FormEvent
 import { createRoot } from 'react-dom/client';
 import type { AgentState, CompilotApi, CopilotInfo, Executor, PublicSettings, SettingsPatch } from '../shared';
 import { AgentClient, type AdminStatus, type HistoryMessage, type LinkStatus, type Plan, type Project, type Session, type TurnResult } from './agent';
+import { AGENT_TOOLS, agentEvent, settleAgents, toolDetail, toolName, type AgentRun } from './agents';
+import { AgentInline, AgentsBadge, AgentsCtx } from './agents-ui';
 import { Markdown } from './md';
 import { PlansView } from './plans';
 import './styles.css';
@@ -17,7 +19,9 @@ const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 // ---------------------------------------------------------------- mensagens
 
-type Part = { kind: 'text'; text: string } | { kind: 'tool'; id: string; name: string; detail: string };
+// Um agente lançado pela resposta fica como { kind: 'agent' }: o que ele faz está
+// na conversa (Chat.agents), para não se perder nem redesenhar a mensagem toda.
+type Part = { kind: 'text'; text: string } | { kind: 'tool'; id: string; name: string; detail: string } | { kind: 'agent'; id: string };
 
 /** Anexo de um pedido: o conteúdo vai em base64 até ao hub. */
 interface Att {
@@ -123,17 +127,14 @@ function upsertTool(m: Msg, id: string, name: string, detail: string): Msg {
   return { ...m, parts };
 }
 
-const toolName = (n: string) => String(n ?? '').replace(/^mcp__[^_]+(?:_[^_]+)*__/, '');
-
-function toolDetail(input: any): string {
-  if (!input || typeof input !== 'object') return '';
-  const bits: string[] = [];
-  if (Array.isArray(input.args)) bits.push(input.args.join(' '));
-  for (const k of ['name', 'pattern', 'path', 'glob']) {
-    if (typeof input[k] === 'string' && input[k]) bits.push(input[k]);
-  }
-  const s = bits.join(' · ');
-  return s.length > 140 ? s.slice(0, 140) + '…' : s;
+/** Põe na resposta o bloco do agente id (no lugar da etiqueta da ferramenta que o lançou, se já lá estiver). */
+function agentPart(m: Msg, id: string): Msg {
+  const i = m.parts.findIndex((p) => p.kind !== 'text' && p.id === id);
+  if (i >= 0 && m.parts[i].kind === 'agent') return m;
+  const parts = m.parts.slice();
+  if (i >= 0) parts[i] = { kind: 'agent', id };
+  else parts.push({ kind: 'agent', id });
+  return { ...m, parts };
 }
 
 /**
@@ -208,6 +209,8 @@ const MessageView = memo(function MessageView({ m }: { m: Msg }) {
       {m.parts.map((p, i) =>
         p.kind === 'text' ? (
           <Markdown key={i} text={p.text} />
+        ) : p.kind === 'agent' ? (
+          <AgentInline key={p.id} id={p.id} />
         ) : (
           <div key={i} className="tool" title="O COMPILOT usou isto nesta máquina">
             <span className="tool-name">{p.name}</span>
@@ -781,6 +784,8 @@ interface Chat {
   remoteUrl?: string;
   /** O pedido em curso veio do telemóvel (ou do claude.ai), não desta janela. */
   remoteTurn?: boolean;
+  /** Agentes lançados nesta conversa desde que a janela abriu (não vêm no histórico do hub). */
+  agents: AgentRun[];
 }
 
 /** Texto de uma mensagem do utilizador repetida pelo Claude (string ou blocos). */
@@ -797,8 +802,18 @@ function replayText(content: unknown): string {
 /** Mensagem escrita no telemóvel ou no claude.ai (o Claude repete-a com origin human). */
 const fromPhone = (ev: any) => ev?.type === 'user' && ev.isReplay && ev.origin?.kind === 'human';
 
-/** Junta à resposta em curso um evento do Claude com texto ou ferramenta. Diz se havia. */
-function applyClaudeEvent(ev: any, update: (fn: (m: Msg) => Msg) => void): boolean {
+/**
+ * Junta à conversa um evento do Claude: texto e ferramentas vão para a resposta
+ * em curso (update); o que é de um agente vai para a lista de agentes (agents),
+ * e a resposta só ganha o bloco de cada agente que lança. Diz se havia algo.
+ */
+function applyClaudeEvent(ev: any, update: (fn: (m: Msg) => Msg) => void, agents: (fn: (list: AgentRun[]) => AgentRun[]) => void): boolean {
+  const op = agentEvent(ev);
+  if (op) {
+    agents(op.apply);
+    for (const id of op.launched) update((m) => agentPart(m, id));
+    if (op.only) return true;
+  }
   if (ev?.type === 'stream_event') {
     const e = ev.event;
     if (e?.type === 'content_block_delta' && e.delta?.type === 'text_delta') {
@@ -809,10 +824,19 @@ function applyClaudeEvent(ev: any, update: (fn: (m: Msg) => Msg) => void): boole
       update((m) => upsertTool(m, e.content_block.id, toolName(e.content_block.name), ''));
       return true;
     }
+    if (e?.type === 'message_start') {
+      // Outra mensagem do Claude no mesmo pedido (por exemplo depois de um agente
+      // em segundo plano acabar): o texto dela começa noutro parágrafo.
+      update((m) => {
+        const last = m.parts[m.parts.length - 1];
+        return last?.kind === 'text' && last.text.trim() !== '' && !last.text.endsWith('\n\n') ? appendText(m, '\n\n') : m;
+      });
+      return false;
+    }
   } else if (ev?.type === 'assistant') {
-    let any = false;
+    let any = !!op;
     for (const b of ev.message?.content ?? []) {
-      if (b?.type === 'tool_use') {
+      if (b?.type === 'tool_use' && !AGENT_TOOLS.has(b.name)) {
         update((m) => upsertTool(m, b.id, toolName(b.name), toolDetail(b.input)));
         any = true;
       }
@@ -830,11 +854,12 @@ function closeReply(m: Msg, text: string, isError: boolean): Msg {
 }
 
 const NO_MSGS: Msg[] = [];
+const NO_AGENTS: AgentRun[] = [];
 let keySeq = 0;
 /** Chave provisória de uma conversa que ainda não tem id no hub. */
 const newKey = () => `~${++keySeq}`;
 const isTemp = (k: string) => k.startsWith('~');
-const newChat = (project: string, title = ''): Chat => ({ project, title, msgs: [], busy: false, hubSession: null, queue: [], canInject: false, injecting: null });
+const newChat = (project: string, title = ''): Chat => ({ project, title, msgs: [], busy: false, hubSession: null, queue: [], canInject: false, injecting: null, agents: [] });
 
 /** Separa a resposta em curso: a mensagem enviada a meio fica a seguir ao que já chegou. */
 function splitForInject(msgs: Msg[], shown: Msg): Msg[] {
@@ -1018,7 +1043,9 @@ function App() {
   const patchChat = useCallback((key: string, fn: (c: Chat) => Chat) => {
     const c = chats.current.get(key);
     if (!c) return;
-    chats.current.set(key, fn(c));
+    const next = fn(c);
+    if (next === c) return; // nada mudou: não redesenha
+    chats.current.set(key, next);
     setChatsVer((n) => n + 1);
   }, []);
 
@@ -1445,6 +1472,11 @@ function App() {
         msgs[i] = fn(c.msgs[i]);
         return { ...c, msgs };
       });
+    const agents = (fn: (list: AgentRun[]) => AgentRun[]) =>
+      patch((c) => {
+        const list = fn(c.agents);
+        return list === c.agents ? c : { ...c, agents: list };
+      });
     /** A conversa ganhou id no hub: passa a ser conhecida por ele (e a fila vai com ela). */
     const rekey = (id: string) => {
       const old = run.key;
@@ -1468,7 +1500,9 @@ function App() {
     // Conversa com o Copilot como executor: o pedido vira um plano (o COMPILOT
     // planeia nesta mesma conversa) e segue para o ecrã de planos, para aprovar.
     const finish = () => {
-      patch((c) => ({ ...c, busy: false, hubSession: null, canInject: false }));
+      // Um agente que ainda apareça a correr foi interrompido com o pedido (só os de
+      // segundo plano continuam, e só com o processo vivo do controlo remoto).
+      patch((c) => ({ ...c, busy: false, hubSession: null, canInject: false, agents: settleAgents(c.agents, !!c.remoteUrl) }));
       if (projectRef.current === pid) loadSessions(pid);
       drain();
     };
@@ -1534,7 +1568,7 @@ function App() {
           const text = replayText(ev.message?.content);
           if (text) patch((c) => ({ ...c, msgs: splitForInject(c.msgs, textMsg('user', text)) }));
         } else {
-          applyClaudeEvent(ev, update);
+          applyClaudeEvent(ev, update, agents);
         }
       });
       update((m) => closeReply(m, res.text, res.is_error));
@@ -1590,6 +1624,13 @@ function App() {
         msgs[msgs.length - 1] = fn(msgs[msgs.length - 1]);
         return { ...ch, msgs, ...remoteBusyState };
       });
+    // Os agentes mudam sem mexer na resposta: um de segundo plano pode acabar
+    // depois do pedido, e isso não é um pedido novo.
+    const agents = (fn: (list: AgentRun[]) => AgentRun[]) =>
+      patch((ch) => {
+        const list = fn(ch.agents);
+        return list === ch.agents ? ch : { ...ch, agents: list };
+      });
     // Um pedido desta janela recebe os seus eventos pelo chat.send.
     const ownTurn = () => {
       const ch = chats.current.get(sid);
@@ -1619,12 +1660,12 @@ function App() {
           const msgs = ch.msgs.slice();
           const i = msgs.length - 1;
           if (i >= 0 && msgs[i].role === 'assistant') msgs[i] = closeReply(msgs[i], ev.result ?? '', !!ev.is_error);
-          return { ...ch, msgs, busy: false, remoteTurn: false, hubSession: null, canInject: false };
+          return { ...ch, msgs, busy: false, remoteTurn: false, hubSession: null, canInject: false, agents: settleAgents(ch.agents, true) };
         });
         if (projectRef.current === pid) loadSessions(pid);
         drain();
       } else {
-        applyClaudeEvent(ev, update);
+        applyClaudeEvent(ev, update, agents);
       }
     })
       .catch(() => {})
@@ -1633,6 +1674,7 @@ function App() {
         patch((ch) => ({
           ...ch,
           remoteUrl: undefined,
+          agents: ch.busy && !ch.remoteTurn ? ch.agents : settleAgents(ch.agents, false), // o processo vivo acabou
           ...(ch.remoteTurn ? { busy: false, remoteTurn: false, hubSession: null, canInject: false, msgs: ch.msgs.map((m) => (m.streaming ? { ...m, streaming: false } : m)) } : {}),
         }));
       });
@@ -2095,6 +2137,7 @@ function App() {
                     )}
                   </span>
                 )}
+                <AgentsBadge key={viewKey} agents={current?.agents ?? NO_AGENTS} />
               </>
             ) : (
               <span className="muted">Sem projeto escolhido</span>
@@ -2152,9 +2195,11 @@ function App() {
                 <span className="muted">{hidden} por mostrar</span>
               </div>
             )}
-            {messages.slice(hidden).map((m, i) => (
-              <MessageView key={hidden + i} m={m} />
-            ))}
+            <AgentsCtx.Provider value={current?.agents ?? NO_AGENTS}>
+              {messages.slice(hidden).map((m, i) => (
+                <MessageView key={hidden + i} m={m} />
+              ))}
+            </AgentsCtx.Provider>
           </div>
 
           <Composer

@@ -237,12 +237,6 @@ func (h *Hub) codexChat(ctx context.Context, lc *link.Conn, inst string, p Proje
 	if msg := (&codexRunner{cli: *cli, models: models}).check(codexCall{Model: model, Effort: req.Effort}); msg != "" {
 		return nil, errors.New(codexCheckPT(msg))
 	}
-	extra, images, cleanImages, err := codexAttachments(req.Attachments)
-	if err != nil {
-		return nil, err
-	}
-	defer cleanImages()
-
 	id, thread := NewSessionID(), ""
 	if s != nil {
 		id, thread = s.ID, s.Thread
@@ -250,27 +244,24 @@ func (h *Hub) codexChat(ctx context.Context, lc *link.Conn, inst string, p Proje
 			return nil, errors.New("esta conversa com o Codex ficou sem registo no Codex CLI: começa uma nova")
 		}
 	}
-
-	tctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	h.mu.Lock()
-	if _, busy := h.running[id]; busy {
-		h.mu.Unlock()
-		return nil, errors.New("esta sessão já tem um pedido em curso")
-	}
-	// Sem inbox: o Codex não recebe mensagens a meio do pedido (a interface
-	// guarda-as para o pedido seguinte).
-	h.running[id] = runningTurn{cancel: cancel, instance: inst, project: p.ID}
-	h.mu.Unlock()
-	defer func() {
-		h.mu.Lock()
-		delete(h.running, id)
-		h.mu.Unlock()
-	}()
-
 	h.mcpOnce.Do(func() { h.mcp, h.mcpErr = newMCPServer(h.cfg.Log.Printf) })
 	if h.mcpErr != nil {
 		return nil, fmt.Errorf("servidor MCP indisponível: %w", h.mcpErr)
+	}
+	extra, images, cleanImages, err := codexAttachments(req.Attachments)
+	if err != nil {
+		return nil, err
+	}
+
+	// Como no Claude: o pedido corre à parte de quem o fez e, com "detach",
+	// sobrevive à ligação (ver detach.go). Sem inbox: o Codex não recebe
+	// mensagens a meio do pedido (a interface guarda-as para o seguinte).
+	run := newTurnRun(id, inst, p.ID, EngineCodex, req.Prompt, req.Detach)
+	tctx, cancel := h.turnContext(ctx, req.Detach)
+	if err := h.startRun(run, runningTurn{cancel: cancel}); err != nil {
+		cancel()
+		cleanImages()
+		return nil, err
 	}
 	x := codexExec{
 		Dir: p.Dir, Thread: thread, Model: model, Effort: req.Effort, Images: images, Prompt: req.Prompt + extra,
@@ -279,24 +270,38 @@ func (h *Hub) codexChat(ctx context.Context, lc *link.Conn, inst string, p Proje
 	}
 	names := []string(nil)
 	if list, n := agentTools(tctx, lc, req.Scope); len(n) > 0 {
-		sess := &mcpSession{tools: list}
+		sess := &mcpSession{tools: list, patient: req.Detach}
 		sess.retarget(lc, req.Scope)
 		x.Remote, names = sess, n
+		run.tools, run.write = sess, hasName(n, "write_file")
 	}
 	x.Instructions = codexInstructions(x.Open, x.hasRemote())
 	if mode == "plan" {
 		x.Instructions += " Plan mode: do not change any file or run commands that change anything. Investigate as needed and answer with the plan only."
 	}
 
-	first, _ := json.Marshal(map[string]any{"type": "compilot_session", "session_id": id, "remote_tools": len(names), "engine": EngineCodex})
-	stream(first)
+	first := map[string]any{"type": "compilot_session", "session_id": id, "remote_tools": len(names), "engine": EngineCodex}
+	if run.keep {
+		first["turn"] = run.id
+	}
+	ev, _ := json.Marshal(first)
+	run.emit(ev)
 
+	go func() {
+		defer cancel()
+		defer cleanImages()
+		out, err := h.codexTurn(tctx, cli, run, p, s, req, x, model, mode, len(names))
+		h.endRun(run, out, err)
+	}()
+	return h.followRun(ctx, run, stream)
+}
+
+// codexTurn corre o pedido no Codex até ao fim e devolve o que chat.send
+// responde. tctx é o contexto do pedido (cancelado = pedido cancelado).
+func (h *Hub) codexTurn(tctx context.Context, cli *CodexCLI, run *turnRun, p Project, s *Session, req ChatRequest, x codexExec, model, mode string, tools int) ([]byte, error) {
+	id := run.session
 	start := time.Now()
-	st := &codexChatState{emit: func(ev []byte) {
-		if stream(ev) != nil {
-			cancel() // o agent foi-se embora: não vale a pena continuar o turno
-		}
-	}}
+	st := &codexChatState{emit: run.emit}
 	stderr, werr := cli.exec(tctx, h.mcp, x, st.see)
 	text, failure, said := st.result()
 
@@ -320,7 +325,7 @@ func (h *Hub) codexChat(ctx context.Context, lc *link.Conn, inst string, p Proje
 	case failure != "" || text == "":
 		outcome = "falhou"
 	}
-	h.cfg.Log.Printf("turno Codex: projeto=%s sessão=%s modelo=%s esforço=%s modo=%s anexos=%d ferramentas=%d dur=%s %s", p.Name, id, orDefault(model), orDefault(req.Effort), mode, len(req.Attachments), len(names), time.Since(start).Round(time.Millisecond), outcome)
+	h.cfg.Log.Printf("turno Codex: projeto=%s sessão=%s modelo=%s esforço=%s modo=%s anexos=%d ferramentas=%d dur=%s %s", p.Name, id, orDefault(model), orDefault(req.Effort), mode, len(req.Attachments), tools, time.Since(start).Round(time.Millisecond), outcome)
 	switch outcome {
 	case "cancelado":
 		return nil, errors.New("turno cancelado")

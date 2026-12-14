@@ -228,5 +228,8 @@ func (c *Conn) shutdown(err error) {
 	}
 }
 
+// Done fecha quando a ligação acaba (por qualquer das pontas).
+func (c *Conn) Done() <-chan struct{} { return c.ctx.Done() }
+
 // Close fecha o canal subjacente. Serve devolve logo a seguir.
 func (c *Conn) Close() error { return c.sc.Close() }

@@ -1,7 +1,7 @@
 import { createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { AgentState, CompilotApi, CopilotInfo, Executor, PublicSettings, SettingsPatch } from '../shared';
-import { AgentClient, type AdminStatus, type CodexInfo, type HistoryMessage, type LinkStatus, type Plan, type Project, type Session, type TurnResult } from './agent';
+import { AgentClient, type AdminStatus, type AttachResult, type CodexInfo, type HistoryMessage, type LinkStatus, type Plan, type Project, type Session, type TurnResult } from './agent';
 import { agentEvent, isAgentTool, settleAgents, toolDetail, toolName, type AgentRun } from './agents';
 import { AgentInline, AgentsBadge, AgentsCtx } from './agents-ui';
 import { IconLock, LockScreen } from './lock';
@@ -121,7 +121,24 @@ interface Msg {
   attachments?: { name: string; url?: string }[];
   streaming?: boolean;
   error?: string;
+  /** Aviso que não é erro (a ligação caiu e o pedido continua no hub, por exemplo). */
+  note?: string;
 }
+
+/** Um pedido a correr no hub, para o retomar: a conversa, o id dele e quantos eventos já chegaram. */
+interface Track {
+  sid: string;
+  turn: string;
+  seen: number;
+}
+
+/** Um pedido retomado que acabou mal: o erro é dele, não da ligação. */
+class TurnError extends Error {}
+
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+const NOTE_OFFLINE = 'Sem ligação ao hub. O pedido continua a correr lá; o COMPILOT volta a acompanhá-lo quando a ligação voltar.';
+const NOTE_LIVE = 'A ligação caiu a meio. Com o controlo remoto ligado o pedido continua no hub; o resto aparece aqui quando a ligação voltar.';
 
 const textMsg = (role: Msg['role'], text: string): Msg => ({ role, parts: [{ kind: 'text', text }] });
 
@@ -236,6 +253,7 @@ const MessageView = memo(function MessageView({ m }: { m: Msg }) {
         ),
       )}
       {m.streaming && <div className="typing">{empty ? 'A pensar…' : '▍'}</div>}
+      {m.note && <div className="msg-note">{m.note}</div>}
       {m.error && <div className="msg-error">{m.error}</div>}
     </div>
   );
@@ -1376,6 +1394,21 @@ function App() {
   const connected = !!client && link.connected;
   const connectedRef = useRef(connected);
   connectedRef.current = connected;
+  // Quem espera pela ligação ao hub (os pedidos que continuam lá depois de ela
+  // cair). A época muda de cada vez que a ligação cai ou volta.
+  const linkEpoch = useRef(0);
+  const linkWaiters = useRef<(() => void)[]>([]);
+  useEffect(() => {
+    linkEpoch.current++;
+    if (connected) for (const wake of linkWaiters.current.splice(0)) wake();
+  }, [connected]);
+  const untilConnected = () => (connectedRef.current ? Promise.resolve() : new Promise<void>((r) => linkWaiters.current.push(r)));
+  /** O pedido falhou porque a ligação ao hub caiu (e não por um erro dele)? */
+  async function linkDropped(epoch: number, e: unknown): Promise<boolean> {
+    if (/ligação fechada|sem ligação ao hub|ligação ao agent local/i.test(errText(e))) return true;
+    await sleep(1500); // o estado da ligação chega por outro caminho
+    return linkEpoch.current !== epoch || !connectedRef.current;
+  }
   // O que ficou na fila sem ligação segue quando ela volta.
   useEffect(() => {
     if (connected) drain();
@@ -1422,6 +1455,7 @@ function App() {
 
   // syncRemote é definida mais abaixo e muda a cada render; loadSessions chama a última.
   const syncRemoteRef = useRef<(pid: string, ss: Session[]) => void>(() => {});
+  const syncRunningRef = useRef<(pid: string, ss: Session[]) => void>(() => {});
   const loadSessions = useCallback(
     (pid: string) => {
       if (!client) return;
@@ -1430,11 +1464,14 @@ function App() {
         .then((ss) => {
           if (projectRef.current === pid) setSessions(ss ?? []);
           syncRemoteRef.current(pid, ss ?? []);
+          syncRunningRef.current(pid, ss ?? []);
         })
         .catch(fail);
     },
     [client, fail],
   );
+  const loadSessionsRef = useRef(loadSessions);
+  loadSessionsRef.current = loadSessions;
 
   useEffect(() => {
     if (!connected || !projectId) return;
@@ -1787,28 +1824,172 @@ function App() {
       write: options.mode === 'bypassPermissions' ? true : undefined,
       root: q.folder || undefined,
       attachments: atts.length ? atts.map((a) => ({ name: a.name, media_type: a.mediaType, data: a.data })) : undefined,
+      // O pedido não morre com a ligação: continua no hub e retoma-se de onde ficou.
+      detach: true,
+    };
+    // O que é preciso para o retomar: o id que o hub lhe deu e quantos eventos já chegaram.
+    const track: Track = { sid: '', turn: '', seen: 0 };
+    const live = !!chats.current.get(run.key)?.remoteUrl; // em controlo remoto o processo já sobrevive
+    const waiting = waitNote(update);
+    const onEvent = (ev: any) => {
+      track.seen++;
+      if (ev?.type === 'compilot_session') {
+        track.sid = ev.session_id;
+        track.turn = typeof ev.turn === 'string' ? ev.turn : '';
+        if (track.turn) following.current.add(track.sid);
+        patch((c) => ({ ...c, hubSession: ev.session_id })); // num fork é o id de origem; o novo vem no resultado
+        if (!fork) rekey(ev.session_id);
+        tryInject(run.key); // o que foi escrito antes de o hub dar o id
+      } else if (ev?.type === 'compilot_gap') {
+        update((m) => appendText(m, '\n\n_(parte desta resposta perdeu-se com a queda da ligação; reabre a conversa no fim para a ver inteira)_\n\n'));
+      } else if (fromPhone(ev)) {
+        // Em controlo remoto: escrito no telemóvel a meio deste pedido.
+        const text = replayText(ev.message?.content);
+        if (text) patch((c) => ({ ...c, msgs: splitForInject(c.msgs, textMsg('user', text)) }));
+      } else {
+        applyClaudeEvent(ev, update, agents);
+      }
     };
     try {
-      const res = await client.call<TurnResult>('chat.send', req, (ev) => {
-        if (ev?.type === 'compilot_session') {
-          patch((c) => ({ ...c, hubSession: ev.session_id })); // num fork é o id de origem; o novo vem no resultado
-          if (!fork) rekey(ev.session_id);
-          tryInject(run.key); // o que foi escrito antes de o hub dar o id
-        } else if (fromPhone(ev)) {
-          // Em controlo remoto: escrito no telemóvel a meio deste pedido.
-          const text = replayText(ev.message?.content);
-          if (text) patch((c) => ({ ...c, msgs: splitForInject(c.msgs, textMsg('user', text)) }));
-        } else {
-          applyClaudeEvent(ev, update, agents);
+      const epoch = linkEpoch.current;
+      let res: TurnResult;
+      try {
+        res = await client.call<TurnResult>('chat.send', req, onEvent);
+      } catch (e) {
+        if (!(track.turn || live) || !(await linkDropped(epoch, e))) throw e;
+        if (!track.turn) {
+          // Controlo remoto: o processo vivo continua; quem o vigia mostra o resto.
+          update((m) => ({ ...m, streaming: false, note: NOTE_LIVE }));
+          return;
         }
-      });
+        res = await followTurn(track, { write: req.write, root: req.root }, onEvent, waiting, true);
+      }
       update((m) => closeReply(m, res.text, res.is_error));
       if (res.session_id) rekey(res.session_id);
     } catch (e) {
-      update((m) => ({ ...m, streaming: false, error: errText(e) }));
+      update((m) => ({ ...m, streaming: false, note: undefined, error: errText(e) }));
       if (!inView()) fail(e);
     } finally {
+      if (track.sid) following.current.delete(track.sid);
       finish();
+    }
+  }
+
+  // Pedidos que continuam no hub sem a ligação. Um pedido feito aqui é retomado
+  // por quem o fez (runTurn); um que ficou a correr sem esta janela (a app
+  // fechou, o Windows reiniciou) é apanhado na lista de conversas (syncRunning).
+  const following = useRef(new Set<string>()); // conversas com um pedido acompanhado aqui
+  const skipTurns = useRef(new Set<string>()); // pedidos que não se voltam a tentar retomar
+
+  /** Mostra (e tira) na resposta em curso o aviso de que se está à espera da ligação. */
+  function waitNote(update: (fn: (m: Msg) => Msg) => void) {
+    let on = false;
+    return (w: boolean) => {
+      if (w === on) return;
+      on = w;
+      update((m) => ({ ...m, note: w ? NOTE_OFFLINE : undefined }));
+    };
+  }
+
+  /**
+   * Acompanha até ao resultado um pedido que está a correr no hub: espera pela
+   * ligação, retoma-o com chat.attach a partir do último evento recebido, e
+   * repete se a ligação voltar a cair. dropped: chega-se aqui por a ligação ter
+   * caído (mostra logo o aviso).
+   */
+  async function followTurn(track: Track, params: { write?: boolean; root?: string }, onEvent: (ev: any) => void, waiting: (w: boolean) => void, dropped: boolean): Promise<TurnResult> {
+    for (let first = true; ; first = false) {
+      if (dropped || !first || !connectedRef.current) waiting(true);
+      await untilConnected();
+      const c = clientRef.current;
+      if (!c) {
+        await sleep(500);
+        continue;
+      }
+      const epoch = linkEpoch.current;
+      try {
+        const r = await c.call<AttachResult>('chat.attach', { session: track.sid, turn: track.turn, from: track.seen, ...params }, (ev) => {
+          waiting(false);
+          onEvent(ev);
+        });
+        waiting(false);
+        if (r?.state === 'done' && r.result) return r.result;
+        skipTurns.current.add(track.turn);
+        if (r?.state === 'failed') throw new TurnError(r.error || 'O pedido falhou.');
+        if (r?.state === 'replaced') throw new TurnError('Este pedido passou a ser acompanhado noutra janela do COMPILOT.');
+        throw new TurnError('A ligação caiu e o hub já não tem este pedido (pode ter sido reiniciado). Vê o que ficou feito e pede para continuar.');
+      } catch (e) {
+        if (e instanceof TurnError || !(await linkDropped(epoch, e))) throw e;
+      }
+    }
+  }
+
+  /** Depois de session.list: retoma os pedidos que ficaram a correr no hub sem esta janela. */
+  function syncRunning(pid: string, ss: Session[]) {
+    const c = clientRef.current;
+    if (!c) return;
+    let pending = false;
+    for (const s of ss) {
+      const info = s.running;
+      if (!info || s.remote || following.current.has(s.id) || skipTurns.current.has(info.turn)) continue;
+      const all = [...chats.current.values()];
+      if (chats.current.get(s.id)?.busy || all.some((x) => x.busy && x.hubSession === s.id)) continue; // é um pedido desta janela
+      // Um pedido daqui que ainda não recebeu o id do hub pode ser este: vê-se daqui a pouco.
+      if (all.some((x) => x.busy && !x.hubSession)) {
+        pending = true;
+        continue;
+      }
+      void followRunning(c, s, pid);
+    }
+    if (pending) setTimeout(() => projectRef.current === pid && loadSessionsRef.current(pid), 2000);
+  }
+  syncRunningRef.current = syncRunning;
+
+  /** Mostra e acompanha um pedido que já estava a correr no hub quando esta janela o encontrou. */
+  async function followRunning(c: AgentClient, s: Session, pid: string) {
+    const sid = s.id;
+    const info = s.running!;
+    following.current.add(sid);
+    const eng: Engine = s.engine === 'codex' ? 'codex' : 'claude';
+    chats.current.set(sid, { ...(chats.current.get(sid) ?? newChat(pid, s.title)), project: pid, engine: eng, busy: true, hubSession: sid, canInject: eng !== 'codex', msgs: [{ role: 'assistant', parts: [], streaming: true }] });
+    setChatsVer((n) => n + 1);
+    const patch = (fn: (ch: Chat) => Chat) => patchChat(sid, fn);
+    const update = (fn: (m: Msg) => Msg) =>
+      patch((ch) => {
+        const i = ch.msgs.length - 1;
+        if (i < 0 || ch.msgs[i].role !== 'assistant') return ch;
+        const msgs = ch.msgs.slice();
+        msgs[i] = fn(ch.msgs[i]);
+        return { ...ch, msgs };
+      });
+    const agents = (fn: (list: AgentRun[]) => AgentRun[]) =>
+      patch((ch) => {
+        const list = fn(ch.agents);
+        return list === ch.agents ? ch : { ...ch, agents: list };
+      });
+    const track: Track = { sid, turn: info.turn, seen: 0 };
+    const onEvent = (ev: any) => {
+      track.seen++;
+      if (ev?.type === 'compilot_session') return;
+      if (ev?.type === 'compilot_gap') update((m) => appendText(m, '_(o início desta resposta já não está no hub; reabre a conversa no fim para a ver inteira)_\n\n'));
+      else applyClaudeEvent(ev, update, agents);
+    };
+    try {
+      // O hub corta o histórico antes deste pedido: o que ele já fez vem pelos eventos.
+      const ms = await c.call<HistoryMessage[]>('session.history', { session: sid }).catch(() => [] as HistoryMessage[]);
+      const hist = (ms ?? []).filter((m) => m.text.trim() !== '').map((m) => textMsg(m.role, m.text));
+      patch((ch) => ({ ...ch, msgs: [...hist, textMsg('user', info.prompt), ...ch.msgs] }));
+      const root = folders[pid] || settings?.roots[0] || '';
+      const res = await followTurn(track, { write: info.write || undefined, root: root || undefined }, onEvent, waitNote(update), false);
+      update((m) => closeReply(m, res.text, res.is_error));
+    } catch (e) {
+      skipTurns.current.add(info.turn);
+      update((m) => ({ ...m, streaming: false, note: undefined, error: errText(e) }));
+    } finally {
+      following.current.delete(sid);
+      patch((ch) => ({ ...ch, busy: false, hubSession: null, canInject: false, agents: settleAgents(ch.agents, !!ch.remoteUrl) }));
+      if (projectRef.current === pid) loadSessions(pid);
+      drain();
     }
   }
 
@@ -1870,6 +2051,8 @@ function App() {
     c.call('remote.watch', { session: sid }, (ev) => {
       if (ev?.type === 'compilot_remote') {
         patch((ch) => ({ ...ch, remoteUrl: ev.state === 'on' ? ev.url : undefined }));
+        // Já vai um pedido a meio (do telemóvel, ou daqui antes de a ligação cair): o resto aparece aqui.
+        if (ev.state === 'on' && ev.busy && !chats.current.get(sid)?.busy) update((m) => m);
         return;
       }
       // Mudaram-lhe o nome no telemóvel ou no claude.ai (o hub já o gravou).

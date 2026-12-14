@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -67,6 +68,7 @@ type Hub struct {
 	fails       int
 	lockedUntil time.Time
 	running     map[string]runningTurn  // sessão -> turno em curso
+	finished    map[string]*turnRun     // sessão -> pedido acabado há pouco, à espera de quem o retome
 	live        map[string]*liveSession // sessão -> processo vivo (controlo remoto)
 	arts        *artifactCache
 }
@@ -78,6 +80,7 @@ type runningTurn struct {
 	project  string
 	inbox    *Inbox       // mensagens enviadas a meio do turno
 	live     *liveSession // o turno corre no processo vivo da conversa
+	run      *turnRun     // o pedido e os seus eventos (chat.send fora do controlo remoto)
 }
 
 // peer é o que o hub sabe de uma ligação. A instância é dita uma vez, em
@@ -106,7 +109,7 @@ func New(cfg Config) *Hub {
 	if cfg.Lockout <= 0 {
 		cfg.Lockout = 10 * time.Minute
 	}
-	return &Hub{cfg: cfg, running: map[string]runningTurn{}, live: map[string]*liveSession{}, arts: newArtifactCache(filepath.Join(cfg.Store.dir, "artifacts"))}
+	return &Hub{cfg: cfg, running: map[string]runningTurn{}, finished: map[string]*turnRun{}, live: map[string]*liveSession{}, arts: newArtifactCache(filepath.Join(cfg.Store.dir, "artifacts"))}
 }
 
 // Serve aceita ligações de ln até ele fechar.
@@ -225,6 +228,9 @@ func (h *Hub) ServeConn(c net.Conn) {
 	lc.Handle("chat.send", func(ctx context.Context, data []byte, stream func([]byte) error) ([]byte, error) {
 		return h.chatSend(ctx, lc, pr.Instance(), data, stream)
 	})
+	lc.Handle("chat.attach", func(ctx context.Context, data []byte, stream func([]byte) error) ([]byte, error) {
+		return h.chatAttach(ctx, lc, pr.Instance(), data, stream)
+	})
 	lc.Handle("chat.cancel", with(h.chatCancel))
 	lc.Handle("chat.inject", with(h.chatInject))
 	lc.Handle("remote.set", func(_ context.Context, data []byte, _ func([]byte) error) ([]byte, error) {
@@ -337,8 +343,10 @@ func (h *Hub) sessionList(inst string, data []byte) ([]byte, error) {
 	list := h.cfg.Store.Sessions(req.Project)
 	// O controlo remoto só aparece ligado se o processo estiver mesmo a correr.
 	h.mu.Lock()
+	listed := map[string]bool{}
 	for i := range list {
-		list[i].Remote = nil
+		listed[list[i].ID] = true
+		list[i].Remote, list[i].Running = nil, nil
 		if lv := h.live[list[i].ID]; lv != nil {
 			lv.mu.Lock()
 			if lv.url != "" {
@@ -346,9 +354,21 @@ func (h *Hub) sessionList(inst string, data []byte) ([]byte, error) {
 			}
 			lv.mu.Unlock()
 		}
+		if r := h.running[list[i].ID].run; r != nil && r.keep && r.instance == inst {
+			list[i].Running = r.info()
+		}
+	}
+	// Uma conversa nova só entra no índice quando o primeiro pedido acaba:
+	// enquanto ele corre aparece aqui, para poder ser retomada.
+	var fresh []Session
+	for id, rt := range h.running {
+		if r := rt.run; r != nil && r.keep && !listed[id] && r.project == req.Project && r.instance == inst {
+			fresh = append(fresh, Session{ID: id, Project: r.project, Title: title(r.prompt), Created: r.started, Updated: r.started, Engine: r.engine, Running: r.info()})
+		}
 	}
 	h.mu.Unlock()
-	return reply(list)
+	sort.Slice(fresh, func(i, j int) bool { return fresh[i].Updated.After(fresh[j].Updated) })
+	return reply(append(fresh, list...))
 }
 
 func (h *Hub) sessionHistory(inst string, data []byte) ([]byte, error) {
@@ -358,8 +378,12 @@ func (h *Hub) sessionHistory(inst string, data []byte) ([]byte, error) {
 	if err := decode(data, &req); err != nil {
 		return nil, err
 	}
+	run := h.runOf(req.Session, inst, false)
 	s, ok := h.cfg.Store.Session(req.Session)
 	if !ok {
+		if run != nil { // conversa nova, com o primeiro pedido ainda a correr
+			return reply([]Message{})
+		}
 		return nil, errors.New("sessão desconhecida")
 	}
 	// Uma conversa de outra instância responde como se não existisse.
@@ -376,6 +400,14 @@ func (h *Hub) sessionHistory(inst string, data []byte) ([]byte, error) {
 	}
 	if err != nil {
 		return nil, err
+	}
+	// Com um pedido retomável a correr, o histórico acaba antes dele: o que o
+	// pedido já fez chega por chat.attach, e assim não aparece duas vezes.
+	if run != nil && run.base >= 0 && len(msgs) > run.base {
+		msgs = msgs[:run.base]
+	}
+	if msgs == nil {
+		msgs = []Message{}
 	}
 	return reply(msgs)
 }
@@ -515,6 +547,9 @@ func (h *Hub) sessionDelete(inst string, data []byte) ([]byte, error) {
 	if err := h.cfg.Store.DeleteSession(s.ID); err != nil {
 		return nil, err
 	}
+	h.mu.Lock()
+	delete(h.finished, s.ID)
+	h.mu.Unlock()
 	removeTranscript(p.Dir, s.ID)
 	if s.Engine == EngineCodex {
 		h.codexForget(s)
@@ -607,6 +642,10 @@ type ChatRequest struct {
 	// Engine escolhe o motor de uma conversa nova: vazio ou "claude" = Claude
 	// Code, "codex" = Codex CLI. Numa conversa que já existe manda o motor dela.
 	Engine string `json:"engine,omitempty"`
+	// Detach: o pedido não morre com a ligação de quem o fez. Continua a correr
+	// no hub e pode ser retomado com chat.attach (ver detach.go). Não se aplica
+	// às conversas em controlo remoto, que já têm um processo vivo.
+	Detach bool `json:"detach,omitempty"`
 }
 
 // maxPrefix é o tamanho máximo do prefixo dos títulos, em caracteres.
@@ -748,51 +787,95 @@ func (h *Hub) chatSend(ctx context.Context, lc *link.Conn, inst string, data []b
 		}
 	}
 
-	tctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	h.mu.Lock()
-	if _, busy := h.running[t.SessionID]; busy {
-		h.mu.Unlock()
-		return nil, errors.New("esta sessão já tem um pedido em curso")
-	}
+	// O pedido corre à parte de quem o fez. Com "detach" sobrevive à ligação;
+	// sem ele acaba com ela, como sempre.
+	run := newTurnRun(t.SessionID, inst, p.ID, "", req.Prompt, req.Detach)
+	tctx, cancel := h.turnContext(ctx, req.Detach)
 	t.Inbox = &Inbox{}
-	h.running[t.SessionID] = runningTurn{cancel: cancel, instance: inst, project: p.ID, inbox: t.Inbox}
-	h.mu.Unlock()
-	defer func() {
-		h.mu.Lock()
-		delete(h.running, t.SessionID)
-		h.mu.Unlock()
-	}()
-
-	args, cleanup, names, err := h.turnArgs(tctx, lc, req.Scope, p.Dir, nil, func(ev []byte) { stream(ev) }, t.PermissionMode)
-	if err != nil {
+	if err := h.startRun(run, runningTurn{cancel: cancel, inbox: t.Inbox}); err != nil {
+		cancel()
 		return nil, err
 	}
-	defer cleanup()
+	if existing != nil && !req.Fork && req.Detach {
+		if before, err := History(p.Dir, t.SessionID); err == nil {
+			run.base = len(before)
+		}
+	}
+	sess := &mcpSession{patient: req.Detach}
+	args, cleanup, names, err := h.turnArgs(tctx, lc, req.Scope, p.Dir, sess, run.emit, t.PermissionMode)
+	if err != nil {
+		cancel()
+		h.endRun(run, nil, err)
+		return nil, err
+	}
 	t.ExtraArgs = args
 	h.permissionMode(&t)
+	run.tools, run.write = sess, hasName(names, "write_file")
 
-	// O agent precisa do id logo no início, para poder cancelar uma sessão nova.
-	first, _ := json.Marshal(map[string]any{"type": "compilot_session", "session_id": t.SessionID, "remote_tools": len(names)})
-	stream(first)
+	// O agent precisa do id logo no início, para poder cancelar uma sessão nova;
+	// "turn" identifica este pedido, para o retomar com chat.attach.
+	first := map[string]any{"type": "compilot_session", "session_id": t.SessionID, "remote_tools": len(names)}
+	if run.keep {
+		first["turn"] = run.id
+	}
+	ev, _ := json.Marshal(first)
+	run.emit(ev)
 
-	start := time.Now()
-	watch := &artifactWatcher{cache: h.arts, dir: t.Dir, log: h.cfg.Log.Printf}
-	res, err := h.cfg.Backend.Run(tctx, t, func(ev []byte) {
-		watch.see(ev)
-		if stream(ev) != nil {
-			cancel() // o agent foi-se embora: não vale a pena continuar o turno
+	go func() {
+		defer cancel()
+		defer cleanup()
+		start := time.Now()
+		watch := &artifactWatcher{cache: h.arts, dir: t.Dir, log: h.cfg.Log.Printf}
+		res, err := h.cfg.Backend.Run(tctx, t, func(ev []byte) {
+			watch.see(ev)
+			run.emit(ev)
+		})
+		if err != nil {
+			h.cfg.Log.Printf("turno falhou: projeto=%s sessão=%s: %v", p.Name, t.SessionID, err)
+			h.endRun(run, nil, err)
+			return
 		}
-	})
-	if err != nil {
-		h.cfg.Log.Printf("turno falhou: projeto=%s sessão=%s: %v", p.Name, t.SessionID, err)
-		return nil, err
+		if err := h.cfg.Store.TouchSessionPrefixed(res.SessionID, p.ID, req.Prompt, req.TitlePrefix); err != nil {
+			h.cfg.Log.Printf("gravar índice: %v", err)
+		}
+		h.cfg.Log.Printf("turno: projeto=%s sessão=%s modelo=%s esforço=%s modo=%s anexos=%d fork=%v dur=%s erro=%v", p.Name, res.SessionID, orDefault(t.Model), orDefault(t.Effort), t.PermissionMode, len(t.Attachments), t.Fork, time.Since(start).Round(time.Millisecond), res.IsError)
+		out, err := reply(res)
+		h.endRun(run, out, err)
+	}()
+	return h.followRun(ctx, run, stream)
+}
+
+// turnContext é o contexto de um pedido: o da ligação (o pedido acaba com
+// ela) ou, com detach, um que só o cancelamento fecha.
+func (h *Hub) turnContext(ctx context.Context, detach bool) (context.Context, context.CancelFunc) {
+	if detach {
+		ctx = context.Background()
 	}
-	if err := h.cfg.Store.TouchSessionPrefixed(res.SessionID, p.ID, req.Prompt, req.TitlePrefix); err != nil {
-		h.cfg.Log.Printf("gravar índice: %v", err)
+	return context.WithCancel(ctx)
+}
+
+// followRun acompanha, na ligação que fez o chat.send, o pedido desde o
+// início. Se a ligação cair, um pedido com detach continua sozinho; os outros
+// são cancelados com ela, e só se devolve depois de terem mesmo acabado.
+func (h *Hub) followRun(ctx context.Context, run *turnRun, stream func([]byte) error) ([]byte, error) {
+	out, err := run.follow(ctx, 0, stream)
+	if ctx.Err() != nil {
+		if run.keep {
+			h.cfg.Log.Printf("a ligação caiu a meio do pedido: sessão=%s continua a correr no hub", run.session)
+		} else {
+			<-run.done
+		}
 	}
-	h.cfg.Log.Printf("turno: projeto=%s sessão=%s modelo=%s esforço=%s modo=%s anexos=%d fork=%v dur=%s erro=%v", p.Name, res.SessionID, orDefault(t.Model), orDefault(t.Effort), t.PermissionMode, len(t.Attachments), t.Fork, time.Since(start).Round(time.Millisecond), res.IsError)
-	return reply(res)
+	return out, err
+}
+
+func hasName(names []string, name string) bool {
+	for _, n := range names {
+		if n == name {
+			return true
+		}
+	}
+	return false
 }
 
 // permissionMode: com os artefactos o Claude tem o Read embutido. Em vez de

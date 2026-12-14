@@ -86,6 +86,32 @@ type mcpSession struct {
 	mu    sync.Mutex
 	lc    *link.Conn
 	scope string // bilhete do agent para este turno (pode ser vazio)
+
+	// patient: o pedido sobrevive à queda da ligação ao COMPILOT. Uma chamada
+	// feita com a ligação em baixo espera que ele volte (até reconnectWait
+	// depois da queda) em vez de falhar logo.
+	patient bool
+	changed chan struct{} // fechado a cada retarget, para acordar quem espera
+	downAt  time.Time     // quando se deu pela queda da ligação atual
+}
+
+// reconnectWait é quanto tempo, a contar da queda da ligação, as ferramentas
+// de um pedido esperam que o COMPILOT volte a ligar-se. Passado isso falham
+// logo, até ele voltar.
+var reconnectWait = 15 * time.Minute
+
+const (
+	toolOffline = "error: COMPILOT lost its connection to the hub and has not come back, so the remote machine cannot be reached right now. Do not guess what is in its files or what its commands would print: finish what does not need it and tell the user what is left to do."
+	toolDropped = "error: the connection to the remote machine dropped while this call was running, and it is back now. The call may or may not have completed there: check its effect before repeating it."
+)
+
+func linkDown(lc *link.Conn) bool {
+	select {
+	case <-lc.Done():
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *mcpSession) target() (*link.Conn, string) {
@@ -98,7 +124,68 @@ func (s *mcpSession) target() (*link.Conn, string) {
 func (s *mcpSession) retarget(lc *link.Conn, scope string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.lc, s.scope = lc, scope
+	s.lc, s.scope, s.downAt = lc, scope, time.Time{}
+	if s.changed != nil {
+		close(s.changed)
+	}
+	s.changed = make(chan struct{})
+}
+
+// await espera que as ferramentas voltem a ter uma ligação viva ao agent.
+func (s *mcpSession) await(ctx context.Context) (*link.Conn, string, bool) {
+	for {
+		s.mu.Lock()
+		lc, scope := s.lc, s.scope
+		if lc != nil && !linkDown(lc) {
+			s.mu.Unlock()
+			return lc, scope, true
+		}
+		if s.downAt.IsZero() {
+			s.downAt = time.Now()
+		}
+		if s.changed == nil {
+			s.changed = make(chan struct{})
+		}
+		ch, left := s.changed, time.Until(s.downAt.Add(reconnectWait))
+		s.mu.Unlock()
+		if lc == nil || left <= 0 {
+			return nil, "", false
+		}
+		t := time.NewTimer(left)
+		select {
+		case <-ch:
+			t.Stop()
+		case <-t.C:
+			return nil, "", false
+		case <-ctx.Done():
+			t.Stop()
+			return nil, "", false
+		}
+	}
+}
+
+// invoke chama uma ferramenta do agent. Num pedido que sobrevive à queda da
+// ligação, espera que o COMPILOT volte; se a ligação cair com a chamada a
+// meio não a repete (pode ter corrido): diz ao modelo para confirmar.
+func (s *mcpSession) invoke(ctx context.Context, name string, args json.RawMessage) (string, bool) {
+	lc, scope := s.target()
+	if !s.patient || lc == nil {
+		return callAgentTool(ctx, lc, scope, name, args)
+	}
+	if linkDown(lc) {
+		var ok bool
+		if lc, scope, ok = s.await(ctx); !ok {
+			return toolOffline, true
+		}
+	}
+	text, isErr := callAgentTool(ctx, lc, scope, name, args)
+	if isErr && linkDown(lc) && ctx.Err() == nil {
+		if _, _, ok := s.await(ctx); ok {
+			return toolDropped, true
+		}
+		return toolOffline, true
+	}
+	return text, isErr
 }
 
 func newMCPServer(logf func(string, ...any)) (*mcpServer, error) {
@@ -281,8 +368,7 @@ func (m *mcpServer) handle(ctx context.Context, sess *mcpSession, req rpcRequest
 			}
 			text, isErr = sess.codex.run(ctx, p.Meta.ToolUseID, p.Arguments)
 		case sess.local == nil:
-			lc, scope := sess.target()
-			text, isErr = callAgentTool(ctx, lc, scope, p.Name, p.Arguments)
+			text, isErr = sess.invoke(ctx, p.Name, p.Arguments)
 		case hubFileTools[p.Name]:
 			text, isErr = sess.local.Invoke(ctx, p.Name, p.Arguments)
 		default:

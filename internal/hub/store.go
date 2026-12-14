@@ -43,6 +43,9 @@ type Session struct {
 	// voltar a ligar quando arranca; em session.list só aparece se estiver mesmo
 	// a correr, com o link.
 	Remote *RemoteConf `json:"remote,omitempty"`
+	// Running só existe em session.list (nunca no índice): a conversa tem um
+	// pedido a correr no hub que pode ser retomado com chat.attach.
+	Running *RunInfo `json:"running,omitempty"`
 }
 
 // RemoteConf é o controlo remoto de uma conversa: o link do claude.ai e as

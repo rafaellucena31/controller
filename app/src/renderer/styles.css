@@ -625,6 +625,11 @@ button.icon-btn:hover:not(:disabled) {
   margin-top: 6px;
   color: var(--bad);
 }
+.msg-note {
+  margin-top: 6px;
+  color: var(--warn);
+  font-size: 13px;
+}
 .tool {
   display: inline-flex;
   max-width: 100%;

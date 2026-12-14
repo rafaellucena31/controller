@@ -53,6 +53,10 @@ type Target struct {
 	Scopes *Scopes
 }
 
+// scopeGrace é quanto tempo o bilhete de um pedido sobrevive à interface que
+// o fez (o pedido continua a correr no hub e ela pode voltar para o retomar).
+const scopeGrace = 15 * time.Minute
+
 // Scopes são os bilhetes em vigor. Um bilhete é emitido nesta máquina para um
 // pedido, viaja com ele até ao hub e volta em cada chamada de ferramenta; o
 // que ele permite fica decidido aqui, não no hub.
@@ -612,13 +616,24 @@ func (s *Server) handle(u *uiConn, m uiMsg) {
 		ok(res)
 		return
 	}
-	if m.Method == "chat.send" {
+	// chat.attach retoma um pedido depois de a ligação ao hub cair: o bilhete do
+	// chat.send acabou com ela, por isso leva um novo, com as mesmas opções.
+	if m.Method == "chat.send" || m.Method == "chat.attach" {
 		params, release, err := s.scopeChat(m.Params)
 		if err != nil {
 			fail(err)
 			return
 		}
-		defer release()
+		// Se a interface se for embora a meio (a janela recarregou), o pedido
+		// continua no hub com esta ligação: o bilhete fica mais algum tempo, até
+		// ela o retomar com outro.
+		defer func() {
+			if u.ctx.Err() != nil {
+				time.AfterFunc(scopeGrace, release)
+			} else {
+				release()
+			}
+		}()
 		m.Params = params
 	}
 	// O controlo remoto mantém um processo vivo no hub: o bilhete das

@@ -481,6 +481,9 @@ function createWindow(): void {
     backgroundColor: '#15171c',
     title: 'COMPILOT',
     autoHideMenuBar: true,
+    // Só aparece depois de «win» estar atribuída: ao abrir bloqueado, o bloqueio
+    // esconde todas as janelas que não sejam esta.
+    show: false,
     webPreferences: {
       preload: join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -489,6 +492,7 @@ function createWindow(): void {
     },
   });
   win.removeMenu();
+  win.show();
   win.loadFile(join(__dirname, 'index.html'));
   // Ligações nas respostas do Claude (artefactos incluídos) abrem no browser
   // do COMPILOT, que navega pelo hub: nunca na rede local.
@@ -512,6 +516,7 @@ if (!app.requestSingleInstanceLock()) {
   app.on('second-instance', () => {
     if (!win) return;
     if (win.isMinimized()) win.restore();
+    if (!win.isVisible()) win.show();
     win.focus();
   });
 

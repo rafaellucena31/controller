@@ -269,13 +269,20 @@ func (h *Hub) codexChat(ctx context.Context, lc *link.Conn, inst string, p Proje
 		Open: h.cfg.LocalTools && mode == "bypassPermissions",
 	}
 	names := []string(nil)
-	if list, n := agentTools(tctx, lc, req.Scope); len(n) > 0 {
-		sess := &mcpSession{tools: list, patient: req.Detach}
+	files, err := h.hubFiles(p.Dir, mode)
+	if err != nil {
+		cancel()
+		cleanImages()
+		h.endRun(run, nil, err)
+		return nil, err
+	}
+	if list, n := agentTools(tctx, lc, req.Scope, files != nil); len(n) > 0 {
+		sess := &mcpSession{tools: list, files: files, patient: req.Detach}
 		sess.retarget(lc, req.Scope)
 		x.Remote, names = sess, n
 		run.tools, run.write = sess, hasName(n, "write_file")
 	}
-	x.Instructions = codexInstructions(x.Open, x.hasRemote())
+	x.Instructions = codexInstructions(x.Open, x.Remote)
 	if mode == "plan" {
 		x.Instructions += " Plan mode: do not change any file or run commands that change anything. Investigate as needed and answer with the plan only."
 	}
@@ -291,6 +298,9 @@ func (h *Hub) codexChat(ctx context.Context, lc *link.Conn, inst string, p Proje
 		defer cancel()
 		defer cleanImages()
 		out, err := h.codexTurn(tctx, cli, run, p, s, req, x, model, mode, len(names))
+		if x.Remote != nil {
+			x.Remote.endCopies()
+		}
 		h.endRun(run, out, err)
 	}()
 	return h.followRun(ctx, run, stream)

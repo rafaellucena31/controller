@@ -167,3 +167,73 @@ func TestReconnectAfterDrop(t *testing.T) {
 		t.Fatalf("desligar à mão não devia religar: %+v", got)
 	}
 }
+
+// Ao abrir, a interface pede a ligação com keep: se a rede ainda não estiver
+// pronta, o agent fica a tentar, e «Desligar» acaba com as tentativas.
+func TestConnectKeepsTrying(t *testing.T) {
+	oldDelays := retryDelays
+	retryDelays = []time.Duration{50 * time.Millisecond, 100 * time.Millisecond}
+	t.Cleanup(func() { retryDelays = oldDelays })
+
+	st, err := hub.OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := hub.New(hub.Config{PSK: testPSK, Store: st, Backend: echoBackend{}})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go h.Serve(ln)
+	px := newCutProxy(t, ln.Addr().String())
+	px.cut()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := &Server{Target: Target{HubAddr: px.ln.Addr().String(), PSK: testPSK}}
+	addr, token, err := s.Listen(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws, _, err := websocket.Dial(ctx, "ws://"+addr+"/ui?token="+token, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ws.CloseNow()
+	u := &ui{t: t, ws: ws}
+
+	// Sem keep (o botão «Ligar»), o erro aparece e não fica nada a tentar.
+	if _, f := u.do("link.connect", nil); f.Error == "" {
+		t.Fatal("sem rede devia falhar")
+	}
+	if got := s.status(); got.Reconnecting {
+		t.Fatalf("sem keep não devia ficar a tentar: %+v", got)
+	}
+
+	keep := map[string]any{"keep": true}
+	if _, f := u.do("link.connect", keep); f.Error != "" {
+		t.Fatalf("com keep não devia dar erro: %s", f.Error)
+	}
+	if got := s.status(); !got.Reconnecting || got.LastError == "" {
+		t.Fatalf("com keep devia ficar a tentar: %+v", got)
+	}
+	if _, f := u.do("link.disconnect", nil); f.Error != "" {
+		t.Fatal(f.Error)
+	}
+	if got := s.status(); got.Reconnecting {
+		t.Fatalf("«Desligar» devia parar as tentativas: %+v", got)
+	}
+
+	if _, f := u.do("link.connect", keep); f.Error != "" {
+		t.Fatal(f.Error)
+	}
+	px.restore()
+	deadline := time.Now().Add(10 * time.Second)
+	for !s.status().Connected {
+		if time.Now().After(deadline) {
+			t.Fatalf("a rede voltou e não ligou: %+v", s.status())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}

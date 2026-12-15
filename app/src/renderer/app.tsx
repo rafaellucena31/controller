@@ -98,6 +98,44 @@ function saveWorkflows(w: Record<string, boolean>): Record<string, boolean> {
   return w;
 }
 
+/** Conversas em controlo remoto na última vez que se viu a lista (projeto -> ids). */
+function loadRemotes(): Record<string, string[]> {
+  try {
+    const o = JSON.parse(localStorage.getItem('compilot.remotes') ?? '{}');
+    const out: Record<string, string[]> = {};
+    for (const k of Object.keys(o ?? {})) if (Array.isArray(o[k]) && o[k].length) out[k] = o[k];
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function saveRemotes(r: Record<string, string[]>): void {
+  try {
+    localStorage.setItem('compilot.remotes', JSON.stringify(r));
+  } catch {
+    /* sem armazenamento: ao abrir é preciso ligar à mão */
+  }
+}
+
+/** Guarda se o utilizador quer estar ligado ao hub («Desligar» vale também para a próxima abertura). */
+function saveLinkWanted(on: boolean): void {
+  try {
+    localStorage.setItem('compilot.link', on ? 'on' : 'off');
+  } catch {
+    /* sem armazenamento: ao abrir é preciso ligar à mão */
+  }
+}
+
+/** Ao abrir liga-se sozinho? Só se ficou ligado e com conversas em controlo remoto. */
+function linksOnOpen(): boolean {
+  try {
+    return localStorage.getItem('compilot.link') === 'on' && Object.keys(loadRemotes()).length > 0;
+  } catch {
+    return false;
+  }
+}
+
 function saveOptions(o: ChatOptions): void {
   try {
     localStorage.setItem('compilot.options', JSON.stringify(o));
@@ -855,7 +893,7 @@ function SettingsModal(props: {
 
         <h3>Bloqueio</h3>
         <p className="hint">
-          Com uma password de bloqueio, o botão «Bloquear» (Ctrl+L) tapa a janela até a escreveres. Os pedidos em curso e o controlo remoto continuam a trabalhar, por isso podes seguir no telemóvel com isto bloqueado. É uma proteção de ecrã: não cifra as conversas, e quem
+          Com uma password de bloqueio, o COMPILOT abre sempre bloqueado, e o botão «Bloquear» (Ctrl+L) tapa a janela até a escreveres. Os pedidos em curso e o controlo remoto continuam a trabalhar, por isso podes seguir no telemóvel com isto bloqueado. É uma proteção de ecrã: não cifra as conversas, e quem
           tiver acesso aos ficheiros desta conta do Windows não precisa dela.
         </p>
         {s.hasLock && (
@@ -1423,9 +1461,36 @@ function App() {
         const list = ps ?? [];
         setProjects(list);
         setProjectId((cur) => (cur && list.some((p) => p.id === cur) ? cur : (list[0]?.id ?? null)));
+        saveRemotes(Object.fromEntries(Object.entries(loadRemotes()).filter(([pid]) => list.some((p) => p.id === pid))));
+        // O controlo remoto volta em todos os projetos, não só no que está à vista
+        // (esse trata-o loadSessions).
+        for (const p of list) {
+          if (p.id === projectRef.current) continue;
+          client
+            .call<Session[]>('session.list', { project: p.id })
+            .then((ss) => syncRemoteRef.current(p.id, ss ?? []))
+            .catch(() => {}); // fica para quando se abrir o projeto
+        }
       })
       .catch(fail);
   }, [client, link.connected, fail]);
+
+  // Ao abrir (mesmo bloqueado), se ficou ligado e com conversas em controlo
+  // remoto, liga-se sozinho, para elas voltarem a ter as ferramentas desta máquina.
+  const opened = useRef(false);
+  useEffect(() => {
+    if (!client || !settings || opened.current) return;
+    opened.current = true;
+    if (!linksOnOpen()) return;
+    setConnecting(true);
+    client
+      .call('link.connect', { keep: true })
+      .catch(fail)
+      .finally(() => setConnecting(false));
+  }, [client, settings, fail]);
+  useEffect(() => {
+    if (connected) saveLinkWanted(true);
+  }, [connected]);
 
   // O Codex do hub: se o tiver, as conversas novas podem ser com ele.
   const [codex, setCodex] = useState<CodexInfo | null>(null);
@@ -1503,6 +1568,7 @@ function App() {
 
   async function disconnect() {
     if (!client) return;
+    saveLinkWanted(false);
     try {
       await client.call('link.disconnect');
     } catch (e) {
@@ -2004,9 +2070,18 @@ function App() {
   // receber as ferramentas desta máquina (o hub pode ter reiniciado sem elas).
   const watching = useRef(new Set<string>());
   const reattached = useRef(new Set<string>());
+  /** Conversas cujo remote.set ainda não respondeu: o hub pode estar a relançar o processo. */
+  const reattaching = useRef(new Set<string>());
   const [remoteBusy, setRemoteBusy] = useState(false);
+  /** Por projeto: quantas vezes já se esperou pelas que o hub ainda não reabriu, e a espera em curso. */
+  const lateTries = useRef(new Map<string, number>());
+  const lateTimers = useRef(new Map<string, number>());
   useEffect(() => {
-    if (!connected) reattached.current.clear();
+    if (connected) return;
+    reattached.current.clear();
+    lateTries.current.clear();
+    for (const t of lateTimers.current.values()) window.clearTimeout(t);
+    lateTimers.current.clear();
   }, [connected]);
 
   /** Opções do processo vivo: as do próximo pedido nesta conversa. */
@@ -2098,15 +2173,49 @@ function App() {
   function syncRemote(pid: string, ss: Session[]) {
     const c = clientRef.current;
     if (!c) return;
+    const { [pid]: known = [], ...others } = loadRemotes();
+    const ids = ss.filter((s) => s.remote).map((s) => s.id);
+    // Um hub acabado de arrancar ainda está a reabrir estas no claude.ai: volta a
+    // ver daqui a pouco, antes de as dar por desligadas.
+    const late = known.filter((id) => !reattached.current.has(id) && ss.some((s) => s.id === id && !s.remote));
+    const tries = lateTries.current.get(pid) ?? 0;
+    if (late.length && tries < 12) {
+      ids.push(...late);
+      if (!lateTimers.current.has(pid)) {
+        lateTries.current.set(pid, tries + 1);
+        const look = () => {
+          lateTimers.current.delete(pid);
+          if (clientRef.current !== c || !connectedRef.current) return;
+          c.call<Session[]>('session.list', { project: pid })
+            .then((again) => {
+              if (projectRef.current === pid) setSessions(again ?? []);
+              syncRemoteRef.current(pid, again ?? []);
+            })
+            .catch(() => {});
+        };
+        lateTimers.current.set(pid, window.setTimeout(look, 5000));
+      }
+    }
+    saveRemotes(ids.length ? { ...others, [pid]: ids } : others);
     for (const s of ss) {
       if (!s.remote) continue;
       if (!reattached.current.has(s.id)) {
         reattached.current.add(s.id);
         // Com as opções com que foi ligado: assim o hub não relança o processo.
         const p = { ...remoteParams(pid), model: s.remote.model || undefined, effort: s.remote.effort || undefined, mode: s.remote.mode || undefined };
-        c.call('remote.set', { session: s.id, enabled: true, ...p }).catch(fail);
-      }
-      watchRemote(c, s.id, pid);
+        // Se as ferramentas mudaram, o hub relança o processo na mesma. Só se vigia
+        // depois: a vigia do antigo acabava com ele e o botão ficava em «desligado».
+        const { url } = s.remote;
+        if (!chats.current.has(s.id)) chats.current.set(s.id, newChat(pid));
+        patchChat(s.id, (ch) => ({ ...ch, remoteUrl: url }));
+        reattaching.current.add(s.id);
+        c.call('remote.set', { session: s.id, enabled: true, ...p })
+          .catch(fail)
+          .finally(() => {
+            reattaching.current.delete(s.id);
+            watchRemote(c, s.id, pid);
+          });
+      } else if (!reattaching.current.has(s.id)) watchRemote(c, s.id, pid);
     }
   }
   syncRemoteRef.current = syncRemote;

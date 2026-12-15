@@ -414,7 +414,8 @@ func (m *Manager) runTask(ctx context.Context, r *run, t *Task, prev string) err
 			return fmt.Errorf("tarefa %s: o executor %s falhou: %v", t.ID, execLabel(executor), err)
 		}
 
-		if _, err := git(ctx, wt, "add", "-A"); err != nil {
+		// Um temporário de uma cópia interrompida não entra no commit.
+		if _, err := git(ctx, wt, "add", "-A", "--", ".", ":(exclude,glob)**/"+tools.TransferTempGlob); err != nil {
 			return err
 		}
 		stat, err := git(ctx, wt, "diff", "--cached", "--stat", t.Base)

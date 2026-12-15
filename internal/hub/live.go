@@ -463,6 +463,7 @@ func (lv *liveSession) finish(werr error) {
 	lv.watchers = map[*link.Conn]*watcher{}
 	lv.owner = nil
 	lv.mu.Unlock()
+	lv.tools.endCopies()
 	lv.cleanup()
 	lv.stop()
 	lv.h.dropLive(lv)
@@ -538,7 +539,7 @@ func (h *Hub) remoteSet(lc *link.Conn, inst string, data []byte) ([]byte, error)
 		return nil, errors.New("esta conversa tem um pedido em curso: espera que acabe")
 	}
 	if lv != nil {
-		_, names := agentTools(context.Background(), lc, req.Scope)
+		_, names := agentTools(context.Background(), lc, req.Scope, h.canCopy(modes[req.Mode]))
 		same := strings.Join(names, ",") == lv.names && lv.conf.Model == conf.Model && lv.conf.Effort == conf.Effort && lv.conf.Mode == conf.Mode
 		if same || lv.isBusy() {
 			// O mesmo processo (a meio de um turno não se relança): só muda a

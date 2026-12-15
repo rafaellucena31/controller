@@ -25,7 +25,7 @@ export interface PublicSettings {
   canEncrypt: boolean;
   /** Há uma password de bloqueio definida. */
   hasLock: boolean;
-  /** A janela está bloqueada: só a password a destapa. O trabalho em curso continua. */
+  /** A janela está bloqueada: só a password a destapa. O trabalho em curso continua. Com password, a app abre assim. */
   locked: boolean;
   /** Bloqueia sozinho ao fim destes minutos sem ninguém ao computador (0 = nunca). */
   autoLockMinutes: number;

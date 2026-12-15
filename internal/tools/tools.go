@@ -52,7 +52,7 @@ type Spec struct {
 type Set struct {
 	Roots  []string          // pastas autorizadas; a primeira é a base dos caminhos relativos
 	Checks map[string]string // nome -> comando pré-definido que run_check pode correr
-	// Write acrescenta write_file, edit_file e run_command. Quem cria o Set
+	// Write acrescenta write_file, edit_file, run_command e upload_file. Quem cria o Set
 	// decide: o agent só o liga em pedidos que o utilizador autorizou a escrever.
 	Write bool
 	// Unrestricted tira o limite das pastas: Roots[0] passa a ser só o ponto de
@@ -127,8 +127,10 @@ func (s *Set) List() []Spec {
 		specs = append(specs, Spec{"run_check", "Run one of the predefined build/test commands on the remote machine and return its output and exit code. Available checks: " + strings.Join(names, ", ") + ".",
 			schema(`"name":{"type":"string","description":"Name of the predefined check."}`, "name")})
 	}
+	specs = append(specs, transferSpec(DownloadTool, where))
 	if s.Write {
 		specs = append(specs, writeSpecs(where)...)
+		specs = append(specs, transferSpec(UploadTool, where))
 	}
 	return specs
 }
@@ -167,7 +169,14 @@ func (s *Set) Invoke(ctx context.Context, name string, args json.RawMessage) (te
 		default:
 			out, err = s.runCommand(ctx, args)
 		}
+	case UploadTool, DownloadTool:
+		// O hub trata destas duas; se a chamada chega aqui, ele ainda não as conhece.
+		err = fmt.Errorf("%s needs a newer controller-hub: the hub has to be updated before files can be copied", name)
 	default:
+		if op, ok := strings.CutPrefix(name, TransferPrefix); ok {
+			out, err = s.transfer(op, args)
+			break
+		}
 		err = fmt.Errorf("unknown tool %q", name)
 	}
 	if err != nil {

@@ -1,8 +1,9 @@
 // Processo principal do COMPILOT: guarda as definições, lança o controller-agent
 // e abre a janela. A interface fala com o agent por WebSocket em 127.0.0.1.
 //
-// O agent arranca com a app, mas NÃO se liga ao relay: isso só acontece quando
-// o utilizador carrega em "Ligar" na interface.
+// O agent arranca com a app, mas NÃO se liga ao relay: é a interface que o pede,
+// quando o utilizador carrega em "Ligar" ou, ao abrir, se ficou ligada e com
+// conversas em controlo remoto.
 import { app, BrowserWindow, dialog, ipcMain, powerMonitor, protocol, safeStorage, session } from 'electron';
 import { spawn, execFile, type ChildProcess } from 'node:child_process';
 import { randomBytes, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto';
@@ -83,7 +84,8 @@ function loadSettings(): void {
     if (typeof settings.defaultModel !== 'string' || (settings.defaultModel && !modelRe.test(settings.defaultModel))) settings.defaultModel = '';
     if (!EFFORTS.includes(settings.defaultEffort)) settings.defaultEffort = '';
     if (typeof settings.lockHash !== 'string' || !settings.lockHash.includes('$')) delete settings.lockHash;
-    settings.locked = settings.locked === true && !!settings.lockHash;
+    // Com password de bloqueio, a app abre sempre bloqueada.
+    settings.locked = !!settings.lockHash;
     settings.autoLockMinutes = clampAutoLock(settings.autoLockMinutes);
   } catch {
     settings = { ...defaults };

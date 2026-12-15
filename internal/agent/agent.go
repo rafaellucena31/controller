@@ -184,8 +184,11 @@ func (t Target) registerTools(lc *link.Conn) {
 		} else if call.Scope != "" {
 			res.Text = "the permission for this request has ended"
 		}
-		if t.Logf != nil {
+		if t.Logf != nil && (res.IsError || !tools.TransferBlockOp(call.Name)) {
 			args := string(call.Arguments)
+			if text, ok := tools.TransferLog(call.Name, call.Arguments); ok {
+				args = text // sem o conteúdo do ficheiro
+			}
 			if r := []rune(args); len(r) > 200 {
 				args = string(r[:200]) + "…"
 			}
@@ -556,8 +559,23 @@ func (s *Server) handle(u *uiConn, m uiMsg) {
 		ok(s.status())
 		return
 	case "link.connect":
+		// keep: se falhar, fica a tentar como depois de uma queda (a interface
+		// pede-o ao abrir, quando a rede pode ainda não estar pronta).
+		var p struct {
+			Keep bool `json:"keep"`
+		}
+		json.Unmarshal(m.Params, &p)
 		if err := s.connect(u.ctx); err != nil {
-			fail(err)
+			if !p.Keep || u.ctx.Err() != nil {
+				fail(err)
+				return
+			}
+			s.Log.Printf("não ligou ao hub: %v", err)
+			s.mu.Lock()
+			s.want = true
+			s.mu.Unlock()
+			s.startRetry(err)
+			ok(s.status())
 			return
 		}
 		s.mu.Lock()

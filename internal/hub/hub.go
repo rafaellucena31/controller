@@ -688,9 +688,10 @@ func (r ChatRequest) options(t *Turn) error {
 	return nil
 }
 
-// agentTools pergunta ao agent que ferramentas oferece. Sem ferramentas (ou
-// com um agent que não as suporta) devolve nil.
-func agentTools(ctx context.Context, lc *link.Conn, scope string) (list json.RawMessage, names []string) {
+// agentTools pergunta ao agent que ferramentas oferece. Sem copies, as de
+// cópia de ficheiros ficam de fora (o pedido não tem acesso a ficheiros do
+// hub). Sem ferramentas (ou com um agent que não as suporta) devolve nil.
+func agentTools(ctx context.Context, lc *link.Conn, scope string, copies bool) (list json.RawMessage, names []string) {
 	if lc == nil {
 		return nil, nil
 	}
@@ -703,6 +704,9 @@ func agentTools(ctx context.Context, lc *link.Conn, scope string) (list json.Raw
 	out, err := lc.Call(lctx, "tool.list", ask, nil)
 	if err != nil {
 		return nil, nil
+	}
+	if !copies {
+		out = dropCopyTools(out)
 	}
 	if names = toolNames(out); len(names) == 0 {
 		return nil, nil
@@ -718,7 +722,10 @@ func agentTools(ctx context.Context, lc *link.Conn, scope string) (list json.Raw
 // modo de permissões do turno (decide o que esses agentes podem fazer no hub).
 func (h *Hub) turnArgs(ctx context.Context, lc *link.Conn, scope, projectDir string, sess *mcpSession, emit func([]byte), mode string) (args []string, cleanup func(), names []string, err error) {
 	tt := turnTools{lc: lc, scope: scope, connectors: h.cfg.Connectors, local: h.cfg.LocalTools, session: sess, codex: h.cfg.Codex, emit: emit}
-	tt.remote, tt.names = agentTools(ctx, lc, scope)
+	if tt.files, err = h.hubFiles(projectDir, mode); err != nil {
+		return nil, nil, nil, err
+	}
+	tt.remote, tt.names = agentTools(ctx, lc, scope, tt.files != nil)
 	if tt.codex != nil {
 		tt.codexModels = tt.codex.Models(ctx)
 		// O Codex nunca pode mais do que o Claude do mesmo turno: só age no hub
@@ -830,6 +837,7 @@ func (h *Hub) chatSend(ctx context.Context, lc *link.Conn, inst string, data []b
 			watch.see(ev)
 			run.emit(ev)
 		})
+		sess.endCopies()
 		if err != nil {
 			h.cfg.Log.Printf("turno falhou: projeto=%s sessão=%s: %v", p.Name, t.SessionID, err)
 			h.endRun(run, nil, err)

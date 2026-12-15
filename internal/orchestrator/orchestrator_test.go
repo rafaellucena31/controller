@@ -131,6 +131,11 @@ func (f *fakeClaude) chat(ctx context.Context, req hub.ChatRequest, onEvent func
 		if out, isErr := set.Invoke(ctx, "write_file", args); isErr {
 			f.t.Errorf("write_file falhou: %s", out)
 		}
+		// O que sobra de uma cópia interrompida.
+		for _, dir := range []string{"", "sub"} {
+			os.MkdirAll(filepath.Join(set.Roots[0], dir), 0o755)
+			os.WriteFile(filepath.Join(set.Roots[0], dir, ".compilot-0011-22.part"), []byte("meio"), 0o644)
+		}
 		onEvent([]byte(`{"type":"assistant","message":{"content":[{"type":"tool_use","name":"mcp__remote__write_file","input":{"path":"hello.txt"}}]}}`))
 		res.Text = "Feito."
 	}
@@ -233,7 +238,7 @@ func TestPlanRun(t *testing.T) {
 	if got := gitT(t, root, "show", t2.Branch+":copilot.txt"); !strings.Contains(got, "feito pelo copilot") {
 		t.Errorf("copilot.txt = %q", got)
 	}
-	if files := gitT(t, root, "ls-tree", "-r", "--name-only", t2.Branch); strings.Contains(files, taskFile) || strings.Contains(files, ".controller") {
+	if files := gitT(t, root, "ls-tree", "-r", "--name-only", t2.Branch); strings.Contains(files, taskFile) || strings.Contains(files, ".part") || strings.Contains(files, ".controller") {
 		t.Errorf("ficheiros internos foram para o commit:\n%s", files)
 	}
 	if _, err := os.Stat(filepath.Join(root, "hello.txt")); err == nil {

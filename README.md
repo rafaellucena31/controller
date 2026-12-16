@@ -191,6 +191,7 @@ Notas:
 - Pelo relay não há IP de origem, por isso `--allow` não se aplica e o bloqueio por password errada conta para o caminho do relay como um todo.
 - Com `--relay-pin`, uma rede com inspeção TLS (que troca o certificado) faz a ligação falhar com uma mensagem a dizê-lo. Nesse caso use `--tls acme` no relay.
 - `GET /healthz` no relay responde `ok` sem token, para testar se a porta está alcançável.
+- Para testar a partir de redes mais restritas (por exemplo, atrás de um proxy de empresa que bloqueia domínios por categoria), use `https://191-45-2-163.sslip.io/healthz`: um nome `sslip.io` pode passar onde um domínio próprio é bloqueado. Se responder `ok`, a rede chega ao relay; se um nome próprio do mesmo relay não responder, o bloqueio é ao nome e não à ligação.
 
 ## COMPILOT: conversar com o Claude a partir de outra máquina
 

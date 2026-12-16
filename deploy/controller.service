@@ -10,13 +10,17 @@
 #   systemctl --user daemon-reload
 #   systemctl --user enable --now controller
 # Ajuste --port e --allow na linha ExecStart.
+#
+# Relay: o servidor vigia ~/.config/controller/relay.json (url, room, token).
+# Sem esse ficheiro fica só na rede local; quando ele aparece ou muda, liga-se
+# ao relay indicado, sem reiniciar. O COMPILOT escreve-o nas Definições.
 
 [Unit]
 Description=controller: servidor de comandos remoto
 After=network-online.target
 
 [Service]
-ExecStart=%h/.local/bin/controller-server --port 5599 --password-file %h/.config/controller/password --log -
+ExecStart=%h/.local/bin/controller-server --port 5599 --password-file %h/.config/controller/password --relay-config %h/.config/controller/relay.json --log -
 Restart=on-failure
 RestartSec=5
 

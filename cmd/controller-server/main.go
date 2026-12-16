@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"log"
@@ -47,6 +48,8 @@ func main() {
 	relayRoom := flag.String("relay-room", envOr(relay.EnvRoom, "admin"), "sala no relay (ou "+relay.EnvRoom+")")
 	relayTokenFile := flag.String("relay-token-file", "", "ficheiro com o token do relay (alternativa a "+relay.EnvToken+")")
 	relayPin := flag.String("relay-pin", os.Getenv(relay.EnvPin), "SHA-256 do certificado do relay, para certificados autoassinados (ou "+relay.EnvPin+")")
+	relayConfig := flag.String("relay-config", "", "em vez de --relay: ficheiro JSON com url, room e token do relay. É vigiado: "+
+		"sem ficheiro o relay fica à espera, e uma alteração muda de relay sem reiniciar")
 	version := flag.Bool("version", false, "mostra a versão e sai")
 	flag.Parse()
 
@@ -86,6 +89,17 @@ func main() {
 
 	// Depois do --daemon: o processo filho ainda precisa de herdar o token do ambiente.
 	var relayOpts relay.Options
+	if *relayConfig != "" && *relayURL != "" {
+		fatal("use --relay ou --relay-config, não os dois")
+	}
+	// No ficheiro, a sala por omissão é o nome da máquina: cada servidor
+	// precisa da sua, e "admin" é a do modo administração do COMPILOT.
+	fileRoom := hostRoom()
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "relay-room" {
+			fileRoom = *relayRoom
+		}
+	})
 	if *relayURL != "" {
 		token, err := relay.LoadToken(*relayTokenFile)
 		if err != nil {
@@ -145,6 +159,12 @@ func main() {
 		logger.Printf("relay ativo: %s, sala %q (ligações de saída; a password continua a ser exigida)", relayOpts.URL, relayOpts.Room)
 		go srv.ServeRelay(rl)
 	}
+	if *relayConfig != "" {
+		ctx, stop := context.WithCancel(context.Background())
+		defer stop()
+		logger.Printf("configuração do relay em %s (a password continua a ser exigida)", *relayConfig)
+		go relay.Follow(ctx, *relayConfig, fileRoom, relay.FollowEvery, logger.Printf, func(ln net.Listener) { srv.ServeRelay(ln) })
+	}
 	if *noTray {
 		logger.Printf("modo sem tray: a correr até receber um sinal de paragem")
 		runHeadless(serveErr)
@@ -154,6 +174,26 @@ func main() {
 
 	logger.Printf("a encerrar")
 	srv.Close()
+}
+
+// hostRoom devolve o nome da máquina em minúsculas, só com os caracteres que
+// uma sala do relay aceita.
+func hostRoom() string {
+	h, _ := os.Hostname()
+	h = strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '-', r == '_', r == '.':
+			return r
+		}
+		return '-'
+	}, strings.ToLower(h))
+	if h == "" {
+		return "servidor"
+	}
+	if len(h) > 64 {
+		h = h[:64]
+	}
+	return h
 }
 
 func envOr(key, def string) string {

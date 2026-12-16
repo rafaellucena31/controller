@@ -1749,6 +1749,11 @@ button.lock-btn {
   width: auto;
   margin: 0;
 }
+/* Um caminho de ficheiro numa explicação: quebra a linha em vez de alargar a janela. */
+.modal .hint code {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 
 /* Compositor recolhido: só a caixa e o botão de enviar, numa linha. */
 .composer .fold {

@@ -7,7 +7,8 @@
 import { app, BrowserWindow, dialog, ipcMain, powerMonitor, protocol, safeStorage, session } from 'electron';
 import { spawn, execFile, type ChildProcess } from 'node:child_process';
 import { randomBytes, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { accessSync, appendFileSync, closeSync, constants, existsSync, ftruncateSync, mkdirSync, openSync, readFileSync, renameSync, statSync, writeFileSync, writeSync } from 'node:fs';
+import { homedir, hostname } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { browserSettingsChanged, initBrowser, openBrowser, stopBrowser } from './browser';
@@ -19,6 +20,9 @@ interface StoredSettings {
   adminRoom: string;
   adminTarget: string;
   adminMinutes: number;
+  /** O controller-server desta máquina usa o relay daqui (ver writeServerRelay). */
+  serverRelay: boolean;
+  serverRoom: string;
   roots: string[];
   executor: Executor;
   /** Código da instância; gerado na primeira execução. */
@@ -45,6 +49,8 @@ const defaults: StoredSettings = {
   adminRoom: 'admin',
   adminTarget: '127.0.0.1:3000',
   adminMinutes: 30,
+  serverRelay: false,
+  serverRoom: '',
   roots: [],
   executor: 'claude',
   instanceId: '',
@@ -120,10 +126,98 @@ function decrypt(enc?: string): string {
   }
 }
 
+// ------------------------------------------------- relay do controller-server
+//
+// O controller-server desta máquina (--relay-config) vigia um ficheiro com o
+// endereço, a sala e o token do relay: sem endereço fica só na rede local, e
+// quando o ficheiro muda passa para o relay novo sem reiniciar. É por aqui que
+// as Definições mandam no relay do servidor. O caminho é o mesmo que o
+// instalador usa (deploy/install-server.ps1, deploy/controller.service).
+
+const roomRe = /^[A-Za-z0-9._-]{1,64}$/;
+
+function serverRelayFile(): string {
+  if (process.platform === 'win32') return join(process.env.ProgramData || 'C:\\ProgramData', 'controller', 'relay.json');
+  if (process.platform === 'darwin') return join(homedir(), 'Library', 'Application Support', 'controller', 'relay.json');
+  return join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'controller', 'relay.json');
+}
+
+/** A sala por omissão do servidor: o nome da máquina, como no controller-server (hostRoom). */
+function serverRoomDefault(): string {
+  return hostname().toLowerCase().replace(/[^a-z0-9._-]/g, '-').slice(0, 64) || 'servidor';
+}
+
+/**
+ * No Windows o servidor corre como SYSTEM e o ficheiro tem o token: é o
+ * instalador que o cria, só com acesso para esta conta. Criá-lo aqui deixava-o
+ * legível por qualquer conta da máquina. Nos outros sistemas o servidor corre
+ * nesta conta e o ficheiro pode nascer aqui.
+ */
+function serverRelayReady(): boolean {
+  if (process.platform !== 'win32') return true;
+  try {
+    accessSync(serverRelayFile(), constants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** O que vai para o ficheiro; muda quando o servidor tem de mudar de relay. */
+function serverRelayJson(): string {
+  if (!settings.serverRelay) return '{}';
+  return JSON.stringify({ url: settings.relayUrl, room: settings.serverRoom || serverRoomDefault(), token: decrypt(settings.tokenEnc) });
+}
+
+function readServerRelay(): string | null {
+  try {
+    return readFileSync(serverRelayFile(), 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+function writeServerRelay(): void {
+  const file = serverRelayFile();
+  if (settings.serverRelay) {
+    const room = settings.serverRoom || serverRoomDefault();
+    if (!settings.relayUrl) throw new Error('Para ligar o servidor ao relay falta o endereço do relay.');
+    if (!decrypt(settings.tokenEnc)) throw new Error('Para ligar o servidor ao relay falta o token do relay.');
+    if (!roomRe.test(room)) throw new Error('A sala do servidor só pode ter letras, dígitos, «.», «_» e «-» (até 64).');
+    if (room === settings.relayRoom || room === settings.adminRoom) {
+      throw new Error('A sala do servidor tem de ser diferente da sala do relay e da do modo administração.');
+    }
+  }
+  if (process.platform !== 'win32') {
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    if (!existsSync(file)) writeFileSync(file, '{}', { mode: 0o600 });
+  }
+  let fd: number;
+  try {
+    // Abre o que existe, sem criar: mantém as permissões postas pelo instalador.
+    fd = openSync(file, 'r+');
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') {
+      throw new Error(`Não encontro ${file}: o controller-server desta máquina tem de ser instalado (ou reinstalado) com o install-server.ps1 atual.`);
+    }
+    throw new Error(`Não consigo escrever em ${file} (${code ?? err}): o controller-server foi instalado para outra conta? Reinstala-o com -RelayUser.`);
+  }
+  try {
+    ftruncateSync(fd);
+    writeSync(fd, serverRelayJson());
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function publicSettings(): PublicSettings {
   const { tokenEnc, passwordEnc, lockHash, ...rest } = settings;
   return {
     ...rest,
+    serverRoomDefault: serverRoomDefault(),
+    serverRelayFile: serverRelayFile(),
+    serverRelayReady: serverRelayReady(),
     hasToken: !!tokenEnc,
     hasPassword: !!passwordEnc,
     canEncrypt: safeStorage.isEncryptionAvailable(),
@@ -199,6 +293,8 @@ function applyPatch(p: SettingsPatch): void {
   if (typeof p.adminMinutes === 'number' && Number.isFinite(p.adminMinutes)) {
     settings.adminMinutes = Math.min(240, Math.max(1, Math.round(p.adminMinutes)));
   }
+  if (typeof p.serverRelay === 'boolean') settings.serverRelay = p.serverRelay;
+  settings.serverRoom = str(p.serverRoom, settings.serverRoom);
   if (Array.isArray(p.roots)) {
     settings.roots = [...new Set(p.roots.filter((r) => typeof r === 'string' && r.trim() !== '').map((r) => r.trim()))];
   }
@@ -573,15 +669,32 @@ if (!app.requestSingleInstanceLock()) {
       // que a interface mostra), o prefixo (a interface manda-o ao agent) e o
       // modelo e esforço por omissão (vão em cada pedido) mudam sem desligar do relay.
       const agentView = () => {
-        const { roots, sessionPrefix, defaultModel, defaultEffort, lockHash, locked, autoLockMinutes, ...rest } = settings;
+        const { roots, sessionPrefix, defaultModel, defaultEffort, lockHash, locked, autoLockMinutes, serverRelay, serverRoom, ...rest } = settings;
         return JSON.stringify(rest);
       };
       const before = agentView();
+      const serverBefore = { on: settings.serverRelay, room: settings.serverRoom };
       applyPatch(patch ?? {});
+      // Com o relay do servidor ligado (ou acabado de desligar), o ficheiro fica
+      // igual às definições. Desligado antes e depois, não é tocado: pode ter
+      // sido o instalador a pô-lo lá.
+      let serverErr: Error | null = null;
+      if (settings.serverRelay || serverBefore.on) {
+        try {
+          if (readServerRelay() !== serverRelayJson()) writeServerRelay();
+        } catch (err) {
+          serverErr = err as Error;
+          // O ficheiro ficou como estava: as definições do servidor também.
+          settings.serverRelay = serverBefore.on;
+          settings.serverRoom = serverBefore.room;
+        }
+      }
       saveSettings();
-      if (agentState.running && agentView() === before) return publicSettings();
-      await startAgent(); // as definições só valem num agent novo; a ligação ao relay cai
-      browserSettingsChanged();
+      if (!agentState.running || agentView() !== before) {
+        await startAgent(); // as definições só valem num agent novo; a ligação ao relay cai
+        browserSettingsChanged();
+      }
+      if (serverErr) throw serverErr;
       return publicSettings();
     });
     ipcMain.handle('agent:get', () => agentState);

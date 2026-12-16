@@ -9,6 +9,16 @@ export interface PublicSettings {
   adminRoom: string;
   adminTarget: string;
   adminMinutes: number;
+  /** O controller-server desta máquina fica sempre ligado ao relay das Definições. */
+  serverRelay: boolean;
+  /** Sala do controller-server no relay (vazio = serverRoomDefault). */
+  serverRoom: string;
+  /** Nome desta máquina em minúsculas: a sala do servidor por omissão. */
+  serverRoomDefault: string;
+  /** Ficheiro que o controller-server vigia; é onde o COMPILOT escreve o relay. */
+  serverRelayFile: string;
+  /** O ficheiro pode ser escrito: no Windows, só depois de o install-server.ps1 o criar. */
+  serverRelayReady: boolean;
   roots: string[];
   executor: Executor;
   /** Código da instância: máquinas com o mesmo código partilham projetos e conversas. */
@@ -46,6 +56,8 @@ export interface SettingsPatch {
   adminRoom?: string;
   adminTarget?: string;
   adminMinutes?: number;
+  serverRelay?: boolean;
+  serverRoom?: string;
   roots?: string[];
   executor?: Executor;
   instanceId?: string;

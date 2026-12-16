@@ -619,6 +619,8 @@ function SettingsModal(props: {
   const [adminRoom, setAdminRoom] = useState(s.adminRoom);
   const [adminTarget, setAdminTarget] = useState(s.adminTarget);
   const [adminMinutes, setAdminMinutes] = useState(String(s.adminMinutes));
+  const [serverRelay, setServerRelay] = useState(!!s.serverRelay);
+  const [serverRoom, setServerRoom] = useState(s.serverRoom ?? '');
   const [instanceId, setInstanceId] = useState(s.instanceId);
   const [sessionPrefix, setSessionPrefix] = useState(s.sessionPrefix ?? '');
   const [defaultModel, setDefaultModel] = useState(s.defaultModel ?? '');
@@ -690,6 +692,8 @@ function SettingsModal(props: {
         adminRoom,
         adminTarget,
         adminMinutes: Number(adminMinutes) || 30,
+        serverRelay,
+        serverRoom,
         roots,
         executor,
         relayToken: relayToken || undefined,
@@ -874,6 +878,24 @@ function SettingsModal(props: {
           <label>
             Prazo (min)
             <input type="number" min={1} max={240} value={adminMinutes} onChange={(e) => setAdminMinutes(e.target.value)} />
+          </label>
+        </div>
+
+        <h3>Servidor desta máquina</h3>
+        <p className="hint">
+          Liga o controller desta máquina ao relay de cima, de forma permanente e sem passar pelo COMPILOT: continua ligado com o COMPILOT fechado. O servidor lê o endereço, a sala e o token de <code>{s.serverRelayFile}</code> e muda de relay sozinho, em segundos, quando os mudares aqui.
+        </p>
+        {!s.serverRelayReady && (
+          <p className="warn">Não consigo escrever nesse ficheiro: o controller-server desta máquina tem de ser instalado (ou reinstalado) com o install-server.ps1 atual, para esta conta.</p>
+        )}
+        <div className="row">
+          <label className="check">
+            <input type="checkbox" checked={serverRelay} disabled={!s.serverRelayReady && !serverRelay} onChange={(e) => setServerRelay(e.target.checked)} />
+            Ligar o servidor ao relay
+          </label>
+          <label>
+            Sala do servidor
+            <input value={serverRoom} onChange={(e) => setServerRoom(e.target.value)} placeholder={s.serverRoomDefault} disabled={!serverRelay} spellCheck={false} />
           </label>
         </div>
 

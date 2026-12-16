@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -226,12 +227,18 @@ func (s *Server) handle(c net.Conn) {
 const relayHost = "relay"
 
 // ServeRelay aceita ligações vindas de um relay (ver internal/relay) até Close
-// ser chamado. A lista --allow não se aplica: o acesso ao relay é controlado
-// pelo token, e a password continua a ser exigida no handshake.
+// ser chamado ou ln ser fechado (quando a configuração do relay muda). A lista
+// --allow não se aplica: o acesso ao relay é controlado pelo token, e a
+// password continua a ser exigida no handshake.
 func (s *Server) ServeRelay(ln net.Listener) error {
 	s.mu.Lock()
 	s.extra = append(s.extra, ln)
 	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.extra = slices.DeleteFunc(s.extra, func(l net.Listener) bool { return l == ln })
+		s.mu.Unlock()
+	}()
 	for {
 		c, err := ln.Accept()
 		if err != nil {

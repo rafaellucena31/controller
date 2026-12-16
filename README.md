@@ -150,7 +150,7 @@ controller-relay --listen :443 --token-file /etc/controller-relay/token --tls se
 | `--tls` | Quando usar | Nos clientes |
 |---|---|---|
 | `selfsigned` (padrão) | O relay só tem IP. Cria um certificado próprio e mostra o seu SHA-256 no log | `--relay-pin <sha256>` |
-| `acme --acme-host <nome>` | Há um nome DNS, por exemplo `203-0-113-10.sslip.io`. Let's Encrypt; exige a porta 443 | nada |
+| `acme --acme-host <nomes>` | Há um nome DNS, por exemplo `203-0-113-10.sslip.io`. Vários nomes separam-se por vírgula; `*.exemplo.com` aceita cada subdomínio que tenha DNS, com um certificado por nome. Let's Encrypt; exige a porta 443 | nada |
 | `files --tls-cert --tls-key` | Certificado obtido por outra ferramenta | nada |
 | `off` | Atrás de um proxy que termina o TLS | nada |
 
@@ -170,6 +170,20 @@ controller-server.exe --port 5599 --password-file pw.txt --relay wss://203.0.113
 # cliente: --relay substitui --host e --port; o resto é igual
 controller-client --relay wss://203.0.113.10 --relay-token-file relay-token.txt --relay-pin <sha256> --info
 ```
+
+**Relay configurado por ficheiro (servidor):** com `--relay-config <ficheiro>` em vez de `--relay`, o servidor lê o relay de um ficheiro JSON e relê-o de 5 em 5 segundos. Sem ficheiro, ou sem `url` nele, fica só na rede local, à espera. Quando o ficheiro muda, passa para o relay novo sem reiniciar; as sessões já abertas não são cortadas. Um ficheiro inválido é ignorado e vale a última configuração boa.
+
+```json
+{ "url": "wss://relay.exemplo", "room": "minha-maquina", "token": "..." }
+```
+
+Sem `room`, a sala é o nome da máquina em minúsculas. `pin` é opcional. O COMPILOT escreve este ficheiro a partir das Definições («Servidor desta máquina»), no caminho que os instaladores usam:
+
+| Sistema | Ficheiro | Quem o cria |
+|---|---|---|
+| Windows | `C:\ProgramData\controller\relay.json` | [deploy/install-server.ps1](deploy/install-server.ps1), só com acesso para SYSTEM, Administradores e a conta que usa o COMPILOT |
+| Linux | `~/.config/controller/relay.json` | o COMPILOT, ou à mão |
+| macOS | `~/Library/Application Support/controller/relay.json` | o COMPILOT, ou à mão |
 
 Notas:
 

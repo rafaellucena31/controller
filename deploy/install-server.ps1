@@ -7,24 +7,33 @@
 #   powershell -ExecutionPolicy Bypass -File install-server.ps1
 #   powershell -ExecutionPolicy Bypass -File install-server.ps1 -Port 3000
 #
-# Relay (opcional, para chegar a esta maquina de fora da rede local):
-#   ... -File install-server.ps1 -Relay wss://relay.exemplo
-#   ... -File install-server.ps1 -Relay wss://203.0.113.10 -RelayPin <sha256> -RelayRoom minha-sala
-# O token do relay vem de 'relay-token.txt' ao lado deste script, ou de
-# -RelayTokenFile. A sala, por omissao, e o nome desta maquina em minusculas:
-# cada servidor precisa da sua sala no mesmo relay.
+# Relay (para chegar a esta maquina de fora da rede local): o servidor le-o de
+# C:\ProgramData\controller\relay.json (url, room, token) e vigia esse ficheiro.
+# Sem endereco la, fica so na rede local, a espera; quando o ficheiro muda,
+# passa para o relay novo sem reiniciar. Quem o escreve:
+#   - o COMPILOT desta maquina, nas Definicoes ("Servidor desta maquina"); ou
+#   - este script, com -Relay:
+#       ... -File install-server.ps1 -Relay wss://relay.exemplo
+#       ... -File install-server.ps1 -Relay wss://203.0.113.10 -RelayPin <sha256> -RelayRoom minha-sala
+#     O token vem de 'relay-token.txt' ao lado deste script, ou de
+#     -RelayTokenFile. A sala, por omissao, e o nome desta maquina em
+#     minusculas: cada servidor precisa da sua sala no mesmo relay.
+# So SYSTEM, os Administradores e -RelayUser podem ler e escrever o ficheiro
+# (tem o token). -RelayUser e, por omissao, quem corre este script: tem de ser
+# a conta que usa o COMPILOT.
 #
 # Password: se houver um 'controller.txt' ao lado deste script, e essa (e o
 # ficheiro e apagado daqui no fim); senao mantem a instalada ou gera uma nova.
 # Correr outra vez atualiza o executavel.
-# Sem -Relay, uma reinstalacao deixa o servidor so na rede local.
+# Sem -Relay, uma reinstalacao mantem o relay que estava configurado.
 param(
     [int]$Port = 3000,
     [string]$Allow = '127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16',
     [string]$Relay = '',
     [string]$RelayRoom = '',
     [string]$RelayTokenFile = '',
-    [string]$RelayPin = ''
+    [string]$RelayPin = '',
+    [string]$RelayUser = ''
 )
 $ErrorActionPreference = 'Stop'
 if ($Relay -and -not $RelayRoom) { $RelayRoom = $env:COMPUTERNAME.ToLower() }
@@ -35,7 +44,9 @@ $idn = [Security.Principal.WindowsIdentity]::GetCurrent()
 $prc = New-Object Security.Principal.WindowsPrincipal($idn)
 if (-not $prc.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     Write-Host "A pedir elevacao (vai aparecer o aviso do UAC)..."
-    $fwd = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Port $Port -Allow `"$Allow`""
+    # Quem pede a elevacao e quem usa a maquina; elevado, pode ser outra conta.
+    if (-not $RelayUser) { $RelayUser = $idn.Name }
+    $fwd = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Port $Port -Allow `"$Allow`" -RelayUser `"$RelayUser`""
     if ($Relay) {
         $fwd += " -Relay `"$Relay`" -RelayRoom `"$RelayRoom`" -RelayTokenFile `"$RelayTokenFile`""
         if ($RelayPin) { $fwd += " -RelayPin `"$RelayPin`"" }
@@ -51,6 +62,7 @@ $pwF     = Join-Path $dir 'controller.txt'
 $tokF    = Join-Path $dir 'relay-token.txt'
 $logDir  = 'C:\ProgramData\controller'
 $log     = Join-Path $logDir 'controller.log'
+$cfgF    = Join-Path $logDir 'relay.json'
 $task    = 'controller-server'
 $upTask  = 'controller-update'
 $fwRule  = 'controller'
@@ -70,10 +82,27 @@ try {
     $gitBash = @("$env:ProgramFiles\Git\bin\bash.exe", "${env:ProgramFiles(x86)}\Git\bin\bash.exe") |
         Where-Object { Test-Path $_ } | Select-Object -First 1
     $shell = if ($gitBash) { 'bash' } else { 'powershell' }
-    $arg = "--port $Port --password-file `"$pwF`" --allow $Allow --shell $shell --no-tray --log `"$log`""
-    if ($Relay) {
-        $arg += " --relay $Relay --relay-room $RelayRoom --relay-token-file `"$tokF`""
-        if ($RelayPin) { $arg += " --relay-pin $RelayPin" }
+    $arg = "--port $Port --password-file `"$pwF`" --allow $Allow --shell $shell --no-tray --log `"$log`" --relay-config `"$cfgF`""
+
+    # Ja elevado de origem (por exemplo, pelo proprio controller): o utilizador
+    # da maquina e o dono do explorer.exe.
+    if (-not $RelayUser) {
+        $shellProc = Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" | Select-Object -First 1
+        if ($shellProc) {
+            $o = Invoke-CimMethod -InputObject $shellProc -MethodName GetOwner
+            if ($o.User) { $RelayUser = "$($o.Domain)\$($o.User)" }
+        }
+    }
+
+    # Uma instalacao antiga tinha o relay nos argumentos da tarefa: passa para o ficheiro.
+    $old = $null
+    if (-not $Relay -and -not (Test-Path $cfgF) -and (Test-Path $tokF)) {
+        $oldArgs = (Get-ScheduledTask -TaskName $task -EA SilentlyContinue).Actions | ForEach-Object { $_.Arguments }
+        if ("$oldArgs" -match '--relay (\S+)') {
+            $old = @{ url = $Matches[1]; room = $env:COMPUTERNAME.ToLower(); pin = '' }
+            if ("$oldArgs" -match '--relay-room (\S+)') { $old.room = $Matches[1] }
+            if ("$oldArgs" -match '--relay-pin (\S+)') { $old.pin = $Matches[1] }
+        }
     }
 
     Write-Host "1) A criar $dir e $logDir ..."
@@ -109,14 +138,37 @@ try {
         $pw = -join ($bytes | ForEach-Object { $chars[$_ % $chars.Length] })
         [IO.File]::WriteAllText($pwF, $pw, [Text.Encoding]::ASCII)
     }
-    if ($Relay -and (Test-Path $RelayTokenFile)) {
-        Write-Host "   A copiar o token do relay..."
-        Copy-Item $RelayTokenFile $tokF -Force
-    }
 
     Write-Host "5) A restringir permissoes (so SYSTEM e Administradores)..."
     # SIDs em vez de nomes, para funcionar em Windows noutra lingua.
     icacls $dir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+
+    Write-Host "   A preparar a configuracao do relay em $cfgF ..."
+    $cfg = $null
+    if ($Relay) {
+        $tokSrc = if (Test-Path $RelayTokenFile) { $RelayTokenFile } else { $tokF }
+        $cfg = [ordered]@{ url = $Relay; room = $RelayRoom; token = (Get-Content $tokSrc -Raw).Trim() }
+        if ($RelayPin) { $cfg.pin = $RelayPin }
+    } elseif ($old) {
+        $cfg = [ordered]@{ url = $old.url; room = $old.room; token = (Get-Content $tokF -Raw).Trim() }
+        if ($old.pin) { $cfg.pin = $old.pin }
+        Write-Host "   Relay da instalacao anterior: $($old.url), sala $($old.room)."
+    } elseif (-not (Test-Path $cfgF)) {
+        $cfg = [ordered]@{}   # sem relay: o servidor fica a espera
+    } else {
+        Write-Host "   Ja existia; fica a mesma."
+    }
+    if ($null -ne $cfg) {
+        # Sem BOM. Escreve por cima, para manter as permissoes de um ficheiro que ja exista.
+        [IO.File]::WriteAllText($cfgF, ($cfg | ConvertTo-Json -Compress), (New-Object Text.UTF8Encoding($false)))
+    }
+    # O ficheiro tem o token: so SYSTEM, Administradores e quem usa o COMPILOT.
+    $grant = @('*S-1-5-18:F', '*S-1-5-32-544:F')
+    if ($RelayUser) { $grant += "${RelayUser}:M" }
+    icacls $cfgF /inheritance:r /grant:r $grant | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Nao consegui definir as permissoes de $cfgF (o utilizador '$RelayUser' existe?)." }
+    if ($RelayUser) { Write-Host "   $RelayUser pode alterar o relay (pelo COMPILOT)." }
+    else { Write-Host "   Sem -RelayUser: so um administrador pode alterar o relay." -ForegroundColor Yellow }
 
     Write-Host "6) A registar a tarefa do servidor (SYSTEM, arranque, shell $shell)..."
     $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
@@ -165,17 +217,21 @@ try {
         if (Test-Path $srcPw) { Write-Host "Apague o 'controller.txt' de ${PSScriptRoot}: ja esta copiado para $dir." -ForegroundColor Yellow }
         else { Write-Host "O 'controller.txt' foi apagado de $PSScriptRoot (era uma pasta partilhada)." }
     }
-    if ($Relay) {
-        Write-Host "`n--- Pelo relay ---" -ForegroundColor Green
-        "CONTROLLER_RELAY      = $Relay"
-        "CONTROLLER_RELAY_ROOM = $RelayRoom"
-        if ($RelayPin) { "CONTROLLER_RELAY_PIN  = $RelayPin" }
-        "token: o mesmo de $tokF (no cliente: --relay-token-file ou CONTROLLER_RELAY_TOKEN)"
-        $relayLog = Select-String -Path $log -Pattern 'relay' -EA SilentlyContinue | Select-Object -Last 3
-        if ($relayLog) { "ultimas linhas do log sobre o relay:"; $relayLog | ForEach-Object { "  " + $_.Line } }
-        if (Test-Path (Join-Path $PSScriptRoot 'relay-token.txt')) {
-            Write-Host "Apague o 'relay-token.txt' de ${PSScriptRoot}: ja esta copiado para $dir." -ForegroundColor Yellow
-        }
+    Write-Host "`n--- Pelo relay ---" -ForegroundColor Green
+    $now = Get-Content $cfgF -Raw | ConvertFrom-Json
+    if ($now.url) {
+        "CONTROLLER_RELAY      = $($now.url)"
+        "CONTROLLER_RELAY_ROOM = $(if ($now.room) { $now.room } else { $env:COMPUTERNAME.ToLower() })"
+        if ($now.pin) { "CONTROLLER_RELAY_PIN  = $($now.pin)" }
+        "token: o de $cfgF (no cliente: --relay-token-file ou CONTROLLER_RELAY_TOKEN)"
+    } else {
+        "sem relay: o servidor esta so na rede local, a espera de $cfgF"
+        "(no COMPILOT desta maquina: Definicoes > Servidor desta maquina)"
+    }
+    $relayLog = Select-String -Path $log -Pattern 'relay' -EA SilentlyContinue | Select-Object -Last 3
+    if ($relayLog) { "ultimas linhas do log sobre o relay:"; $relayLog | ForEach-Object { "  " + $_.Line } }
+    if ($Relay -and (Test-Path (Join-Path $PSScriptRoot 'relay-token.txt'))) {
+        Write-Host "Apague o 'relay-token.txt' de ${PSScriptRoot}: ja esta copiado para $cfgF." -ForegroundColor Yellow
     }
 } catch {
     Write-Host "`nERRO: $($_.Exception.Message)" -ForegroundColor Red

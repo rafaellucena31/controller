@@ -1,14 +1,18 @@
 // O ícone dos atalhos afixados na barra de tarefas do Windows.
 //
-// Ao afixar o COMPILOT, o Windows cria um atalho em «User Pinned\TaskBar» com o
-// ícone do COMPILOT.exe, e o botão afixado mostra esse ícone, não o da janela.
-// Aqui grava-se o ícone escolhido num .ico e aponta-se para ele cada atalho
-// afixado que abre este exe: ao arrancar, ao mudar o ícone, e quando aparece
-// um atalho novo na pasta (afixar com a app aberta).
+// O botão afixado mostra o ícone do atalho em «User Pinned\TaskBar», não o da
+// janela. Duas partes:
+// - as janelas dizem ao Windows que ícone pôr no atalho ao afixar (main.ts,
+//   setAppDetails com o .ico daqui): o pin já nasce com o ícone escolhido;
+// - os atalhos que já existem passam a apontar para o .ico: ao arrancar, ao
+//   mudar o ícone, e quando aparece um atalho novo na pasta. Algumas versões
+//   do Windows (25H2) só os redesenham quando o Explorer reinicia.
+// O .ico tem sempre o mesmo caminho e é regravado quando o ícone muda: os pins
+// guardam o caminho, e um ficheiro apagado deixava-os sem ícone. O Windows pode
+// continuar a mostrar o antigo até refazer a cache (reiniciar a sessão).
 
 import { execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, rmSync, watch, writeFileSync, type FSWatcher } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, watch, writeFileSync, type FSWatcher } from 'node:fs';
 import { join } from 'node:path';
 import type { NativeImage } from 'electron';
 
@@ -45,9 +49,9 @@ $want = $env:COMPILOT_ICO + ',0'
 $changed = @()
 foreach ($f in Get-ChildItem -LiteralPath $env:COMPILOT_PINS -Filter *.lnk) {
   $l = $sh.CreateShortcut($f.FullName)
-  if ($l.TargetPath -ne $env:COMPILOT_EXE -or $l.IconLocation -eq $want) { continue }
-  $l.IconLocation = $want
-  $l.Save()
+  if ($l.TargetPath -ne $env:COMPILOT_EXE) { continue }
+  if ($l.IconLocation -ne $want) { $l.IconLocation = $want; $l.Save() }
+  elseif (-not $env:COMPILOT_ICO_CHANGED) { continue } # o .ico mudou: só avisar
   $changed += $f.FullName
 }
 if ($changed) {
@@ -68,6 +72,25 @@ export interface PinnedDeps {
   /** O ícone escolhido agora. */
   icon: () => NativeImage;
   log: (line: string) => void;
+}
+
+let icoChanged = false; // o .ico foi regravado e os atalhos ainda não souberam
+
+/** Grava o .ico da imagem (se mudou) e devolve o caminho; null se não der. */
+export function writeTaskbarIcon(iconDir: string, img: NativeImage): string | null {
+  if (img.isEmpty()) return null;
+  try {
+    const data = icoFromImage(img);
+    const file = join(iconDir, 'taskbar.ico');
+    if (!existsSync(file) || !readFileSync(file).equals(data)) {
+      mkdirSync(iconDir, { recursive: true });
+      writeFileSync(file, data);
+      icoChanged = true;
+    }
+    return file;
+  } catch {
+    return null;
+  }
 }
 
 let deps: PinnedDeps | null = null;
@@ -109,36 +132,23 @@ export function syncPinned(): void {
   }
   const d = deps;
   if (!existsSync(d.pinsDir)) return;
-  let ico: string;
-  let name: string;
-  try {
-    const img = d.icon();
-    if (img.isEmpty()) return;
-    const data = icoFromImage(img);
-    // O nome muda com o ícone: o Explorer guarda as imagens por caminho.
-    name = `taskbar-${createHash('sha256').update(data).digest('hex').slice(0, 12)}.ico`;
-    ico = join(d.iconDir, name);
-    mkdirSync(d.iconDir, { recursive: true });
-    if (!existsSync(ico)) writeFileSync(ico, data);
-  } catch (err) {
-    d.log(`ícone dos atalhos afixados: ${(err as Error).message}`);
-    return;
-  }
+  const ico = writeTaskbarIcon(d.iconDir, d.icon());
+  if (!ico) return;
+  const changed = icoChanged;
+  icoChanged = false;
   running = true;
   execFile(
     'powershell.exe',
     ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', SCRIPT],
-    { env: { ...process.env, COMPILOT_PINS: d.pinsDir, COMPILOT_EXE: d.exe, COMPILOT_ICO: ico }, windowsHide: true, timeout: 60_000 },
+    { env: { ...process.env, COMPILOT_PINS: d.pinsDir, COMPILOT_EXE: d.exe, COMPILOT_ICO: ico, COMPILOT_ICO_CHANGED: changed ? '1' : '' }, windowsHide: true, timeout: 60_000 },
     (err, stdout, stderr) => {
       running = false;
-      if (err) d.log(`ícone dos atalhos afixados: ${(stderr || err.message).trim().split('\n')[0]}`);
-      else {
+      if (err) {
+        if (changed) icoChanged = true; // tenta outra vez da próxima
+        d.log(`ícone dos atalhos afixados: ${(stderr || err.message).trim().split('\n')[0]}`);
+      } else {
         const n = Number(stdout.trim()) || 0;
-        if (n) d.log(`ícone dos atalhos afixados: ${n} atalho(s) passaram a ${name}`);
-        // Os .ico antigos já não são usados por nenhum atalho deste exe.
-        for (const f of readdirSync(d.iconDir)) {
-          if (/^taskbar-[0-9a-f]{12}\.ico$/.test(f) && f !== name) rmSync(join(d.iconDir, f), { force: true });
-        }
+        if (n) d.log(`ícone dos atalhos afixados: ${n} atalho(s) com o taskbar.ico atual`);
       }
       if (again) {
         again = false;

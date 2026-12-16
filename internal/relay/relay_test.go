@@ -241,3 +241,44 @@ func TestValidate(t *testing.T) {
 		}
 	}
 }
+
+// Quem chama cancela o seu ctx mal o Dial devolve (é o que o defer cancel()
+// faz): a ligação já emparelhada não pode cair por isso.
+func TestDialSurvivesCallerCancel(t *testing.T) {
+	o := startHub(t, nil)
+	l := listen(t, o)
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() { io.Copy(c, c); c.Close() }()
+		}
+	}()
+	for i := 0; i < 40; i++ {
+		var c net.Conn
+		var err error
+		for try := 0; try < 100; try++ { // o listener volta a estacionar entre sessões
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			c, err = Dial(ctx, o)
+			cancel()
+			if err == nil {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if err != nil {
+			t.Fatalf("ligação %d: %v", i, err)
+		}
+		c.SetDeadline(time.Now().Add(5 * time.Second))
+		buf := make([]byte, 3)
+		if _, err := c.Write([]byte("ola")); err != nil {
+			t.Fatalf("ligação %d: escrita: %v", i, err)
+		}
+		if _, err := io.ReadFull(c, buf); err != nil || string(buf) != "ola" {
+			t.Fatalf("ligação %d: eco %q, %v", i, buf, err)
+		}
+		c.Close()
+	}
+}

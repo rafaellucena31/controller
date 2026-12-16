@@ -177,17 +177,15 @@ func connect(ctx context.Context, o Options, role string) (net.Conn, error) {
 	life, cancel := context.WithCancel(context.Background())
 	go pinger(life, ws, cancel)
 
-	// Espera pelo "ready". O ctx de quem chamou pode interromper a espera.
-	waitDone := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			cancel()
-		case <-waitDone:
-		}
-	}()
+	// Espera pelo "ready". O ctx de quem chamou pode interromper a espera, mas
+	// só a espera: quem chama costuma cancelá-lo mal recebe a ligação, e isso
+	// não a pode fechar. stop diz se o cancelamento ainda foi a tempo de ser
+	// travado; se não foi, a ligação já está a ser fechada e não serve.
+	stop := context.AfterFunc(ctx, cancel)
 	typ, data, err := ws.Read(life)
-	close(waitDone)
+	if !stop() && err == nil {
+		err = ctx.Err()
+	}
 	if err != nil {
 		cancel()
 		ws.CloseNow()

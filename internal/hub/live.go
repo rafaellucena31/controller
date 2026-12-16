@@ -121,6 +121,7 @@ func (h *Hub) startLive(lc *link.Conn, scope string, p Project, sessionID, title
 	lv.proc = proc
 	h.live[sessionID] = lv
 	h.mu.Unlock()
+	h.cowork.bump()
 	go lv.read()
 
 	resp, err := lv.control(map[string]any{"subtype": "remote_control", "enabled": true}, time.Minute)
@@ -181,6 +182,7 @@ func (h *Hub) dropLive(lv *liveSession) {
 		delete(h.live, lv.id)
 	}
 	h.mu.Unlock()
+	h.cowork.bump()
 }
 
 // ResumeRemote volta a ligar o controlo remoto das conversas que o tinham
@@ -264,6 +266,47 @@ func (lv *liveSession) control(req map[string]any, timeout time.Duration) (json.
 		return nil, errors.New("o Claude não respondeu a tempo")
 	case <-lv.done:
 		return nil, errors.New("o Claude terminou")
+	}
+}
+
+// injectEvent mostra a quem acompanha uma conversa uma mensagem que outro lá
+// escreveu. By é o dispositivo, se ela veio por um link de coworking.
+type injectEvent struct {
+	Type   string `json:"type"` // "compilot_inject"
+	Prompt string `json:"prompt"`
+	By     string `json:"by,omitempty"`
+}
+
+// announce mostra no COMPILOT uma mensagem escrita por um link de coworking.
+// Os convidados não precisam: veem todas quando o Claude as repete.
+func (lv *liveSession) announce(prompt, by string) {
+	if by == "" {
+		return
+	}
+	ev, _ := json.Marshal(injectEvent{"compilot_inject", prompt, by})
+	guests := map[*link.Conn]bool{}
+	c := lv.h.cowork
+	c.mu.Lock()
+	for _, s := range c.shares {
+		for g := range s.guests {
+			guests[g.lc] = true
+		}
+	}
+	c.mu.Unlock()
+	lv.mu.Lock()
+	o := lv.owner
+	var ws []*watcher
+	for lc, w := range lv.watchers {
+		if !guests[lc] && (o == nil || lc != o.lc) {
+			ws = append(ws, w)
+		}
+	}
+	lv.mu.Unlock()
+	if o != nil && o.lc != nil {
+		o.emit(ev)
+	}
+	for _, w := range ws {
+		w.emit(ev)
 	}
 }
 
@@ -629,6 +672,7 @@ func (h *Hub) liveChat(ctx context.Context, lc *link.Conn, inst string, lv *live
 	first, _ := json.Marshal(map[string]any{"type": "compilot_session", "session_id": lv.id, "remote_tools": lv.toolCount(), "live": true})
 	stream(first)
 	start := time.Now()
+	lv.announce(req.Prompt, req.by)
 	if err := lv.send(req.Prompt, req.Attachments, uuid); err != nil {
 		lv.disown(o)
 		return nil, err

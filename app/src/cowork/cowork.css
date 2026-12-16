@@ -1,0 +1,144 @@
+@import '../renderer/styles.css';
+
+/* Em branco até ao gesto: nem o fundo escuro do COMPILOT se vê. */
+html.blank {
+  color-scheme: light;
+}
+html.blank,
+html.blank body {
+  background: #fff;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.room {
+  height: 100vh;
+  height: 100dvh;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+}
+.cw-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cw-others {
+  white-space: nowrap;
+  font-size: 12.5px;
+}
+.cw-bad {
+  color: var(--bad);
+}
+.cw-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--bad);
+}
+.cw-dot.on {
+  background: var(--ok);
+}
+.cw-dot.wait {
+  background: var(--warn);
+}
+.cw-opts {
+  display: flex;
+  gap: 4px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.cw-opts select {
+  flex-shrink: 0;
+}
+
+.files {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.files-head,
+.files-path,
+.files-send,
+.files-job {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.files-head h2 {
+  flex: 1;
+  margin: 0;
+}
+.files-path input {
+  min-width: 0;
+}
+.files-list {
+  min-height: 120px;
+  height: 40vh;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 4px;
+}
+.files-list[aria-busy='true'] {
+  opacity: 0.6;
+}
+.files-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.files-job {
+  font-size: 13px;
+}
+.files .msg-error {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+/* Telemóvel: alvos maiores, e letra de 16px nos campos para o iPhone não ampliar a página. */
+@media (max-width: 640px), (pointer: coarse) {
+  .room input,
+  .room textarea,
+  .lock-card input {
+    font-size: 16px;
+  }
+  .room .messages {
+    padding: 14px 12px;
+  }
+  .room .composer {
+    padding: 6px 8px 8px;
+  }
+  .room .composer .icon,
+  .room .composer .send {
+    width: 36px;
+    height: 36px;
+    flex-shrink: 0;
+  }
+  .room .files-list .item {
+    padding: 10px 8px;
+  }
+  .room .msg.user .bubble {
+    max-width: 92%;
+  }
+  .room .overlay {
+    padding: 8px;
+  }
+  .room .modal {
+    padding: 14px;
+  }
+}
+@media (max-width: 640px) {
+  .room .composer .note:empty {
+    display: none;
+  }
+  .room .composer .bar .cw-opts {
+    flex: 1;
+  }
+}

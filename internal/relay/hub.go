@@ -74,6 +74,8 @@ type Hub struct {
 	mu    sync.Mutex
 	rooms map[string]*room
 	fails map[string]*failEntry
+
+	guests guestDoor // convidados dos links de coworking (ver cowork.go)
 }
 
 type room struct {
@@ -116,12 +118,15 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("ok\n"))
 		return
 	}
+	ip, _, _ := net.SplitHostPort(r.RemoteAddr)
+	if h.servePage(w, r) || h.serveGuest(w, r, ip) {
+		return
+	}
 	name, ok := strings.CutPrefix(r.URL.Path, "/v1/room/")
 	if !ok {
 		http.NotFound(w, r)
 		return
 	}
-	ip, _, _ := net.SplitHostPort(r.RemoteAddr)
 	if h.locked(ip) {
 		http.Error(w, "bloqueado", http.StatusTooManyRequests)
 		return
@@ -149,7 +154,16 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "limite de ligações atingido", http.StatusTooManyRequests)
 		return
 	}
+	label := name
+	if id, ok := strings.CutPrefix(name, shareRoomPrefix); ok && shareIDRe.MatchString(id) {
+		label = shareRoomPrefix + id[:8] + "…"
+	}
+	h.attend(w, r, name, label, role, ip, h.cfg.DialWait)
+}
 
+// attend põe uma ligação já autorizada na sala, espera pela outra ponta e
+// copia bytes até uma delas sair. label é o nome da sala no log.
+func (h *Hub) attend(w http.ResponseWriter, r *http.Request, name, label, role, ip string, dialWait time.Duration) {
 	ws, err := websocket.Accept(w, r, nil)
 	if err != nil {
 		return
@@ -170,11 +184,11 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ws.Close(websocket.StatusTryAgainLater, "sala cheia")
 		return
 	}
-	h.cfg.Log.Printf("%s: %s entrou (%s)", name, role, ip)
+	h.cfg.Log.Printf("%s: %s entrou (%s)", label, role, ip)
 
 	var wait <-chan time.Time
 	if role == roleDial {
-		t := time.NewTimer(h.cfg.DialWait)
+		t := time.NewTimer(dialWait)
 		defer t.Stop()
 		wait = t.C
 	}
@@ -182,14 +196,18 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case <-p.matched:
 	case <-wait:
 		if h.leave(p) {
-			h.cfg.Log.Printf("%s: dial de %s sem ninguém à escuta", name, ip)
+			h.cfg.Log.Printf("%s: dial de %s sem ninguém à escuta", label, ip)
+			if strings.HasPrefix(name, shareRoomPrefix) {
+				// O convidado de um link não consegue ler o código de fecho (ver cmd/cowork-wasm).
+				ws.Write(ctx, websocket.MessageText, []byte(guestNoHost))
+			}
 			ws.Close(statusNoListener, "ninguém à escuta")
 			return
 		}
 		<-p.matched // foi emparelhado mesmo no limite do prazo
 	case <-ctx.Done():
 		if h.leave(p) {
-			h.cfg.Log.Printf("%s: %s saiu antes de emparelhar (%s)", name, role, ip)
+			h.cfg.Log.Printf("%s: %s saiu antes de emparelhar (%s)", label, role, ip)
 			return
 		}
 		<-p.matched
@@ -204,7 +222,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if role == roleDial {
-		h.cfg.Log.Printf("%s: emparelhado (%s)", name, ip)
+		h.cfg.Log.Printf("%s: emparelhado (%s)", label, ip)
 	}
 	start := time.Now()
 	n := p.pumpTo(q)
@@ -212,7 +230,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	q.ws.CloseNow()
 	if role == roleDial {
 		h.cfg.Log.Printf("%s: sessão terminada (%s, %s, %d bytes enviados pelo dial)",
-			name, ip, time.Since(start).Round(time.Second), n)
+			label, ip, time.Since(start).Round(time.Second), n)
 	}
 }
 

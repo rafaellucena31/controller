@@ -12,3 +12,10 @@ const kdfSalt = "controller/v1/psk"
 func DeriveKey(password string) []byte {
 	return argon2.IDKey([]byte(password), []byte(kdfSalt), 3, 64*1024, 4, 32)
 }
+
+// DeriveShareKey é a chave de um link de coworking: precisa da password e do
+// segredo que vai no link. Sem o segredo, que nunca chega ao relay, nem quem
+// gravasse o tráfego podia experimentar passwords por fora.
+func DeriveShareKey(password, secret string) []byte {
+	return argon2.IDKey([]byte(password), []byte("cowork/v1/"+secret), 3, 64*1024, 4, 32)
+}

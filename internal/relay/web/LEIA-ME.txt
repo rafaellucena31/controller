@@ -1,0 +1,5 @@
+A página dos links de coworking, embutida no controller-relay.
+
+Os ficheiros são gerados por "npm run cowork" na pasta app (o scripts/build.ps1
+fá-lo) e não vão para o repositório. O código está em app/src/cowork e em
+cmd/cowork-wasm.

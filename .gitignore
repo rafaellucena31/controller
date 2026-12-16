@@ -9,3 +9,4 @@ app/node_modules/
 app/build/
 app/dist/
 docs/
+internal/relay/web/*.gz

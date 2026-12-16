@@ -92,6 +92,7 @@ type mcpSession struct {
 	// feita com a ligação em baixo espera que ele volte (até reconnectWait
 	// depois da queda) em vez de falhar logo.
 	patient bool
+	wait    time.Duration // quanto espera; 0 = reconnectWait
 	changed chan struct{} // fechado a cada retarget, para acordar quem espera
 	downAt  time.Time     // quando se deu pela queda da ligação atual
 
@@ -136,6 +137,13 @@ func (s *mcpSession) retarget(lc *link.Conn, scope string) {
 	s.changed = make(chan struct{})
 }
 
+func (s *mcpSession) patience() time.Duration {
+	if s.wait > 0 {
+		return s.wait
+	}
+	return reconnectWait
+}
+
 // await espera que as ferramentas voltem a ter uma ligação viva ao agent.
 func (s *mcpSession) await(ctx context.Context) (*link.Conn, string, bool) {
 	for {
@@ -151,7 +159,7 @@ func (s *mcpSession) await(ctx context.Context) (*link.Conn, string, bool) {
 		if s.changed == nil {
 			s.changed = make(chan struct{})
 		}
-		ch, left := s.changed, time.Until(s.downAt.Add(reconnectWait))
+		ch, left := s.changed, time.Until(s.downAt.Add(s.patience()))
 		s.mu.Unlock()
 		if lc == nil || left <= 0 {
 			return nil, "", false

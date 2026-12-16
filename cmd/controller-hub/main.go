@@ -174,6 +174,18 @@ func main() {
 	if withArtifacts {
 		cfg.ArtifactBackend = hub.ClaudeCLI{Bin: *claudeBin, Tools: "Artifact,ArtifactComments,ArtifactData", Env: []string{hub.ArtifactEnv}}
 	}
+	if ro.Enabled() {
+		// Os links de coworking passam pelo mesmo relay, cada um na sua sala.
+		cfg.ShareListen = func(id string) (net.Listener, error) {
+			o := ro
+			o.Room = relay.ShareRoom(id)
+			return relay.Listen(o, logger.Printf)
+		}
+		cfg.ShareURL = strings.Replace(ro.URL, "ws", "http", 1) // wss:// -> https://
+		if strings.HasPrefix(ro.URL, "http") {
+			cfg.ShareURL = ro.URL
+		}
+	}
 	h := hub.New(cfg)
 	password = ""
 
@@ -224,6 +236,7 @@ func main() {
 	// As conversas que tinham o controlo remoto ligado voltam a ficar abertas
 	// no claude.ai (sem as ferramentas do COMPILOT até ele se ligar).
 	h.ResumeRemote()
+	h.StartCowork()
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)

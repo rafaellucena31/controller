@@ -54,6 +54,11 @@ type Config struct {
 	// Codex deixa o Claude lançar agentes do Codex (OpenAI), que correm nesta
 	// máquina com a conta do dono do hub. nil = desligado.
 	Codex *CodexCLI
+	// ShareListen espera por quem abre um link de coworking (recebe o id do
+	// link), e ShareURL é o endereço do relay que serve a página (ver
+	// cowork.go). nil = não se podem criar links.
+	ShareListen func(id string) (net.Listener, error)
+	ShareURL    string
 }
 
 // Hub serve ligações de agents.
@@ -71,6 +76,7 @@ type Hub struct {
 	finished    map[string]*turnRun     // sessão -> pedido acabado há pouco, à espera de quem o retome
 	live        map[string]*liveSession // sessão -> processo vivo (controlo remoto)
 	arts        *artifactCache
+	cowork      *cowork // links de coworking
 }
 
 // runningTurn é um turno em curso: como cancelá-lo e de que instância é.
@@ -109,7 +115,7 @@ func New(cfg Config) *Hub {
 	if cfg.Lockout <= 0 {
 		cfg.Lockout = 10 * time.Minute
 	}
-	return &Hub{cfg: cfg, running: map[string]runningTurn{}, finished: map[string]*turnRun{}, live: map[string]*liveSession{}, arts: newArtifactCache(filepath.Join(cfg.Store.dir, "artifacts"))}
+	return &Hub{cfg: cfg, running: map[string]runningTurn{}, finished: map[string]*turnRun{}, live: map[string]*liveSession{}, cowork: newCowork(), arts: newArtifactCache(filepath.Join(cfg.Store.dir, "artifacts"))}
 }
 
 // Serve aceita ligações de ln até ele fechar.
@@ -188,6 +194,7 @@ func (h *Hub) ServeConn(c net.Conn) {
 	defer lg.Printf("agent desligado: %s", from)
 
 	lc := link.New(sc)
+	defer h.ownerGone(lc)
 	lc.Handle("hub.ping", func(context.Context, []byte, func([]byte) error) ([]byte, error) { return []byte("{}"), nil })
 	lc.Handle("hub.info", h.info)
 	pr := &peer{}
@@ -238,6 +245,13 @@ func (h *Hub) ServeConn(c net.Conn) {
 	})
 	lc.Handle("remote.watch", func(ctx context.Context, data []byte, stream func([]byte) error) ([]byte, error) {
 		return h.remoteWatch(ctx, lc, pr.Instance(), data, stream)
+	})
+	lc.Handle("cowork.list", with(func(inst string, _ []byte) ([]byte, error) { return reply(h.coworkListing(inst)) }))
+	lc.Handle("cowork.create", with(func(inst string, data []byte) ([]byte, error) { return h.coworkCreate(lc, inst, data) }))
+	lc.Handle("cowork.attach", with(func(inst string, data []byte) ([]byte, error) { return h.coworkAttach(lc, inst, data) }))
+	lc.Handle("cowork.revoke", with(h.coworkRevoke))
+	lc.Handle("cowork.watch", func(ctx context.Context, _ []byte, stream func([]byte) error) ([]byte, error) {
+		return h.coworkWatch(ctx, pr.Instance(), stream)
 	})
 	lc.Handle("codex.info", func(ctx context.Context, _ []byte, _ func([]byte) error) ([]byte, error) {
 		return h.codexInfo(ctx)
@@ -391,13 +405,7 @@ func (h *Hub) sessionHistory(inst string, data []byte) ([]byte, error) {
 	if !ok {
 		return nil, errors.New("sessão desconhecida")
 	}
-	var msgs []Message
-	var err error
-	if s.Engine == EngineCodex {
-		msgs, err = h.codexHistory(s.ID)
-	} else {
-		msgs, err = History(p.Dir, s.ID)
-	}
+	msgs, err := h.messages(s, p)
 	if err != nil {
 		return nil, err
 	}
@@ -410,6 +418,14 @@ func (h *Hub) sessionHistory(inst string, data []byte) ([]byte, error) {
 		msgs = []Message{}
 	}
 	return reply(msgs)
+}
+
+// messages lê o que já foi dito numa conversa.
+func (h *Hub) messages(s Session, p Project) ([]Message, error) {
+	if s.Engine == EngineCodex {
+		return h.codexHistory(s.ID)
+	}
+	return History(p.Dir, s.ID)
 }
 
 // sessionRename muda o título de uma conversa. Em controlo remoto o nome muda
@@ -437,6 +453,7 @@ func (h *Hub) sessionRename(inst string, data []byte) ([]byte, error) {
 		lv.rename(t)
 	}
 	h.cfg.Log.Printf("conversa renomeada: sessão=%s", s.ID)
+	h.cowork.bump()
 	return reply(map[string]string{"title": t})
 }
 
@@ -550,6 +567,7 @@ func (h *Hub) sessionDelete(inst string, data []byte) ([]byte, error) {
 	h.mu.Lock()
 	delete(h.finished, s.ID)
 	h.mu.Unlock()
+	h.dropShares(s.ID)
 	removeTranscript(p.Dir, s.ID)
 	if s.Engine == EngineCodex {
 		h.codexForget(s)
@@ -599,6 +617,7 @@ func (h *Hub) projectDelete(inst string, data []byte) ([]byte, error) {
 		return nil, err
 	}
 	for _, s := range sessions {
+		h.dropShares(s.ID)
 		removeTranscript(p.Dir, s.ID)
 		if s.Engine == EngineCodex {
 			h.codexForget(s)
@@ -646,6 +665,11 @@ type ChatRequest struct {
 	// no hub e pode ser retomado com chat.attach (ver detach.go). Não se aplica
 	// às conversas em controlo remoto, que já têm um processo vivo.
 	Detach bool `json:"detach,omitempty"`
+
+	// Só o hub os preenche, nos pedidos feitos por um link de coworking: o
+	// dispositivo que o fez e quanto as ferramentas esperam pela máquina.
+	by   string
+	wait time.Duration
 }
 
 // maxPrefix é o tamanho máximo do prefixo dos títulos, em caracteres.
@@ -754,6 +778,10 @@ func (h *Hub) chatSend(ctx context.Context, lc *link.Conn, inst string, data []b
 	if err := decode(data, &req); err != nil {
 		return nil, err
 	}
+	return h.chat(ctx, lc, inst, req, stream)
+}
+
+func (h *Hub) chat(ctx context.Context, lc *link.Conn, inst string, req ChatRequest, stream func([]byte) error) ([]byte, error) {
 	if strings.TrimSpace(req.Prompt) == "" {
 		return nil, errors.New("pedido vazio")
 	}
@@ -797,6 +825,7 @@ func (h *Hub) chatSend(ctx context.Context, lc *link.Conn, inst string, data []b
 	// O pedido corre à parte de quem o fez. Com "detach" sobrevive à ligação;
 	// sem ele acaba com ela, como sempre.
 	run := newTurnRun(t.SessionID, inst, p.ID, "", req.Prompt, req.Detach)
+	run.by = req.by
 	tctx, cancel := h.turnContext(ctx, req.Detach)
 	t.Inbox = &Inbox{}
 	if err := h.startRun(run, runningTurn{cancel: cancel, inbox: t.Inbox}); err != nil {
@@ -808,7 +837,7 @@ func (h *Hub) chatSend(ctx context.Context, lc *link.Conn, inst string, data []b
 			run.base = len(before)
 		}
 	}
-	sess := &mcpSession{patient: req.Detach}
+	sess := &mcpSession{patient: req.Detach, wait: req.wait}
 	args, cleanup, names, err := h.turnArgs(tctx, lc, req.Scope, p.Dir, sess, run.emit, t.PermissionMode)
 	if err != nil {
 		cancel()
@@ -866,7 +895,13 @@ func (h *Hub) turnContext(ctx context.Context, detach bool) (context.Context, co
 // início. Se a ligação cair, um pedido com detach continua sozinho; os outros
 // são cancelados com ela, e só se devolve depois de terem mesmo acabado.
 func (h *Hub) followRun(ctx context.Context, run *turnRun, stream func([]byte) error) ([]byte, error) {
-	out, err := run.follow(ctx, 0, stream)
+	// Um pedido feito por um link não tem aqui ninguém à espera dos eventos: não
+	// pode ficar no lugar do COMPILOT, que entretanto já o pode estar a seguir.
+	var who any
+	if run.by != "" {
+		who = run
+	}
+	out, err := run.followAs(ctx, who, 0, stream)
 	if ctx.Err() != nil {
 		if run.keep {
 			h.cfg.Log.Printf("a ligação caiu a meio do pedido: sessão=%s continua a correr no hub", run.session)
@@ -930,6 +965,8 @@ type InjectRequest struct {
 	Session     string       `json:"session"`
 	Prompt      string       `json:"prompt"`
 	Attachments []Attachment `json:"attachments,omitempty"`
+
+	by string // o dispositivo, se veio por um link de coworking
 }
 
 // chatInject entrega uma mensagem ao turno em curso, como na CLI interativa:
@@ -940,11 +977,16 @@ func (h *Hub) chatInject(inst string, data []byte) ([]byte, error) {
 	if err := decode(data, &req); err != nil {
 		return nil, err
 	}
+	return h.injectTurn(inst, req)
+}
+
+func (h *Hub) injectTurn(inst string, req InjectRequest) ([]byte, error) {
 	if strings.TrimSpace(req.Prompt) == "" {
 		return nil, errors.New("pedido vazio")
 	}
 	// Em controlo remoto o stdin está sempre aberto: a mensagem segue sempre.
 	if lv := h.liveOf(req.Session, inst); lv != nil {
+		lv.announce(req.Prompt, req.by)
 		if err := lv.send(req.Prompt, req.Attachments, NewSessionID()); err != nil {
 			return nil, err
 		}
@@ -962,6 +1004,10 @@ func (h *Hub) chatInject(inst string, data []byte) ([]byte, error) {
 			return reply(map[string]bool{"accepted": false})
 		}
 		return nil, err // anexo inválido, por exemplo
+	}
+	if rt.run != nil { // para quem mais acompanha o pedido a ver
+		ev, _ := json.Marshal(injectEvent{"compilot_inject", req.Prompt, req.by})
+		rt.run.emit(ev)
 	}
 	h.cfg.Log.Printf("mensagem a meio do turno: sessão=%s anexos=%d", req.Session, len(req.Attachments))
 	return reply(map[string]bool{"accepted": true})

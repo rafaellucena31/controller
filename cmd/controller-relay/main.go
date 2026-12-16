@@ -111,6 +111,9 @@ func main() {
 		logger.Fatalf("não foi possível escutar em %s: %v", *listen, err)
 	}
 	logger.Printf("controller-relay %s a escutar em %s (tls=%s)", protocol.Version, ln.Addr(), *tlsMode)
+	if !relay.HasCoworkPage() {
+		logger.Printf("AVISO: compilado sem a página dos links de coworking: eles não abrem (ver app/cowork.mjs)")
+	}
 
 	done := make(chan error, 1)
 	go func() {

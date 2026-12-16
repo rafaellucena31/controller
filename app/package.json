@@ -9,6 +9,7 @@
     "build": "node build.mjs",
     "typecheck": "tsc --noEmit",
     "start": "node build.mjs && electron .",
+    "cowork": "node cowork.mjs",
     "package": "node build.mjs && node package.mjs"
   },
   "devDependencies": {

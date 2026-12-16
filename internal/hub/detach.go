@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 
@@ -44,6 +45,8 @@ type RunInfo struct {
 	// Write: o pedido começou com ferramentas de escrita na máquina remota
 	// (quem o retoma deve pedir um bilhete igual).
 	Write bool `json:"write,omitempty"`
+	// By: o pedido foi feito por um link de coworking, neste dispositivo.
+	By string `json:"by,omitempty"`
 }
 
 // turnRun é um pedido a correr (ou acabado há pouco) e os seus eventos.
@@ -57,6 +60,7 @@ type turnRun struct {
 	started  time.Time
 	keep     bool // sobrevive à ligação e pode ser retomado
 	write    bool
+	by       string // dispositivo que o fez por um link de coworking (vazio = o COMPILOT)
 	// base: quantas mensagens a conversa tinha antes deste pedido (-1 = não se
 	// sabe). session.history corta aí enquanto ele corre: o resto vem pelos eventos.
 	base  int
@@ -66,11 +70,21 @@ type turnRun struct {
 	events [][]byte
 	first  int // índice do primeiro evento ainda guardado
 	size   int
-	sub    *runSub
+	subs   map[any]*runSub // quem acompanha: nil é o COMPILOT, cada convidado é ele próprio
 	ended  bool
 	res    []byte
 	err    error
 	done   chan struct{}
+}
+
+// running diz se o pedido ainda corre.
+func (r *turnRun) running() bool {
+	select {
+	case <-r.done:
+		return false
+	default:
+		return true
+	}
 }
 
 // runSub é quem está a receber os eventos de um pedido.
@@ -93,7 +107,8 @@ func newTurnRun(session, inst, project, engine, prompt string, keep bool) *turnR
 func (r *turnRun) emit(ev []byte) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.events = append(r.events, append([]byte(nil), ev...))
+	ev = append([]byte(nil), ev...)
+	r.events = append(r.events, ev)
 	r.size += len(ev)
 	for r.size > maxRunBuffer && len(r.events) > 1 {
 		r.size -= len(r.events[0])
@@ -101,8 +116,10 @@ func (r *turnRun) emit(ev []byte) {
 		r.events = r.events[1:]
 		r.first++
 	}
-	if r.sub != nil && r.sub.emit(ev) != nil {
-		r.sub = nil
+	for who, sub := range r.subs {
+		if sub.emit(ev) != nil {
+			delete(r.subs, who)
+		}
 	}
 }
 
@@ -123,11 +140,17 @@ func (r *turnRun) finish(res []byte, err error) {
 // não viu) e depois os seguintes, até o pedido acabar; devolve o resultado.
 // Se ctx acabar primeiro (a ligação caiu), larga o pedido, que continua.
 func (r *turnRun) follow(ctx context.Context, from int, emit func([]byte) error) ([]byte, error) {
+	return r.followAs(ctx, nil, from, emit)
+}
+
+// followAs é o follow de quem acompanha ao lado do COMPILOT. Um segundo
+// acompanhamento com o mesmo who substitui o primeiro; os dos outros ficam.
+func (r *turnRun) followAs(ctx context.Context, who any, from int, emit func([]byte) error) ([]byte, error) {
 	sub := &runSub{emit: emit, gone: make(chan struct{})}
 	r.mu.Lock()
-	if old := r.sub; old != nil {
+	if old := r.subs[who]; old != nil {
 		close(old.gone)
-		r.sub = nil
+		delete(r.subs, who)
 	}
 	total := r.first + len(r.events)
 	if from < 0 || from > total {
@@ -136,7 +159,8 @@ func (r *turnRun) follow(ctx context.Context, from int, emit func([]byte) error)
 	ok := true
 	if from < r.first {
 		from = r.first
-		ok = emit([]byte(`{"type":"compilot_gap"}`)) == nil
+		// next é o número do evento seguinte, para quem conta os que recebeu.
+		ok = emit([]byte(fmt.Sprintf(`{"type":"compilot_gap","next":%d}`, r.first))) == nil
 	}
 	for _, ev := range r.events[from-r.first:] {
 		if !ok {
@@ -153,7 +177,10 @@ func (r *turnRun) follow(ctx context.Context, from int, emit func([]byte) error)
 		return res, err
 	}
 	if ok {
-		r.sub = sub
+		if r.subs == nil {
+			r.subs = map[any]*runSub{}
+		}
+		r.subs[who] = sub
 	}
 	r.mu.Unlock()
 
@@ -164,8 +191,8 @@ func (r *turnRun) follow(ctx context.Context, from int, emit func([]byte) error)
 		return nil, errFollowedElsewhere
 	case <-ctx.Done():
 		r.mu.Lock()
-		if r.sub == sub {
-			r.sub = nil
+		if r.subs[who] == sub {
+			delete(r.subs, who)
 		}
 		r.mu.Unlock()
 		return nil, ctx.Err()
@@ -177,11 +204,12 @@ func (r *turnRun) info() *RunInfo {
 	if rs := []rune(p); len(rs) > maxRunPrompt {
 		p = string(rs[:maxRunPrompt]) + "…"
 	}
-	return &RunInfo{Turn: r.id, Prompt: p, Started: r.started, Write: r.write}
+	return &RunInfo{Turn: r.id, Prompt: p, Started: r.started, Write: r.write, By: r.by}
 }
 
 // startRun regista um pedido como o que está a correr na conversa.
 func (h *Hub) startRun(r *turnRun, rt runningTurn) error {
+	defer h.cowork.bump() // corre depois de largar h.mu
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if _, busy := h.running[r.session]; busy {
@@ -212,6 +240,7 @@ func (h *Hub) endRun(r *turnRun, res []byte, err error) {
 	}
 	h.mu.Unlock()
 	r.finish(res, err)
+	h.cowork.bump()
 }
 
 // runOf devolve o pedido retomável da conversa: o que está a correr ou, se

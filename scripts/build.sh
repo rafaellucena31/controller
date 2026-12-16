@@ -16,6 +16,13 @@ build windows bin/windows/controller-server.exe ./cmd/controller-server "-s -w -
 build windows bin/windows/controller-client.exe ./cmd/controller-client "-s -w"
 build linux   bin/linux/controller-server       ./cmd/controller-server "-s -w"
 build linux   bin/linux/controller-client       ./cmd/controller-client "-s -w"
+# A página dos links de coworking vai dentro do relay; sem o Node fica a que houver.
+if command -v npm >/dev/null && [ -d app/node_modules ]; then
+  npm --prefix app run -s cowork
+  echo "ok  internal/relay/web"
+else
+  echo "aviso: sem npm ou sem app/node_modules, a página de coworking não foi compilada" >&2
+fi
 # O relay corre numa máquina Linux com endereço público; o .exe serve para testes locais.
 build linux   bin/linux/controller-relay        ./cmd/controller-relay  "-s -w"
 build windows bin/windows/controller-relay.exe  ./cmd/controller-relay  "-s -w"

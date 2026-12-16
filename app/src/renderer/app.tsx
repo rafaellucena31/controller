@@ -1,11 +1,12 @@
-import { createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { AgentState, CompilotApi, CopilotInfo, Executor, PublicSettings, SettingsPatch } from '../shared';
 import { AgentClient, type AdminStatus, type AttachResult, type CodexInfo, type HistoryMessage, type LinkStatus, type Plan, type Project, type Session, type TurnResult } from './agent';
-import { agentEvent, isAgentTool, settleAgents, toolDetail, toolName, type AgentRun } from './agents';
-import { AgentInline, AgentsBadge, AgentsCtx } from './agents-ui';
+import { settleAgents, toolDetail, toolName, type AgentRun } from './agents';
+import { AgentsBadge, AgentsCtx } from './agents-ui';
+import { EFFORTS, EngineCtx, MAX_ATTACHMENTS, MAX_ATTACH_BYTES, MODELS, MessageView, appendText, applyClaudeEvent, closeReply, fmtSize, fromPhone, replayText, splitForInject, textMsg, tidyPrompt, toBase64, upsertTool, type Att, type Engine, type Msg } from './chat';
+import { CoworkDialog, IconPeople, type Share, type ShareList } from './coworking';
 import { IconLock, LockScreen } from './lock';
-import { Markdown } from './md';
 import { PlansView } from './plans';
 import './styles.css';
 
@@ -18,24 +19,9 @@ const api = window.compilot;
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-// ---------------------------------------------------------------- mensagens
-
-// Um agente lançado pela resposta fica como { kind: 'agent' }: o que ele faz está
-// na conversa (Chat.agents), para não se perder nem redesenhar a mensagem toda.
-type Part = { kind: 'text'; text: string } | { kind: 'tool'; id: string; name: string; detail: string } | { kind: 'agent'; id: string };
-
-/** Anexo de um pedido: o conteúdo vai em base64 até ao hub. */
-interface Att {
-  name: string;
-  mediaType: string;
-  data: string;
-  size: number;
-  url?: string; // pré-visualização, só para imagens
-}
+// ---------------------------------------------------------------- opções
 
 type Mode = 'bypassPermissions' | 'readonly' | 'plan';
-/** Quem conduz uma conversa: o Claude Code ou o Codex CLI. Fica decidido no primeiro pedido. */
-type Engine = 'claude' | 'codex';
 
 interface ChatOptions {
   model: string; // '' = o modelo por omissão do Claude Code
@@ -48,15 +34,8 @@ interface ChatOptions {
   codexEffort: string;
 }
 
-/** O motor da conversa que a mensagem mostra (para o nome por cima da resposta). */
-const EngineCtx = createContext<Engine>('claude');
-
-const MODELS = ['fable', 'opus', 'sonnet', 'haiku'];
 /** Valor da opção «outro…» na lista de modelos das Definições. */
 const OTHER_MODEL = '\u0000outro';
-const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
-const MAX_ATTACHMENTS = 10;
-const MAX_ATTACH_BYTES = 12 * 1024 * 1024;
 
 function loadOptions(): ChatOptions {
   const def: ChatOptions = { model: '', effort: '', mode: 'bypassPermissions', engine: 'claude', codexModel: '', codexEffort: '' };
@@ -127,10 +106,19 @@ function saveLinkWanted(on: boolean): void {
   }
 }
 
-/** Ao abrir liga-se sozinho? Só se ficou ligado e com conversas em controlo remoto. */
+/** Guarda se há links de coworking desta máquina, para a próxima abertura. */
+function saveHasShares(on: boolean): void {
+  try {
+    localStorage.setItem('compilot.cowork', on ? 'on' : 'off');
+  } catch {
+    /* sem armazenamento: ao abrir é preciso ligar à mão */
+  }
+}
+
+/** Ao abrir liga-se sozinho? Só se ficou ligado e com conversas em controlo remoto ou links de coworking. */
 function linksOnOpen(): boolean {
   try {
-    return localStorage.getItem('compilot.link') === 'on' && Object.keys(loadRemotes()).length > 0;
+    return localStorage.getItem('compilot.link') === 'on' && (Object.keys(loadRemotes()).length > 0 || localStorage.getItem('compilot.cowork') === 'on');
   } catch {
     return false;
   }
@@ -142,25 +130,6 @@ function saveOptions(o: ChatOptions): void {
   } catch {
     /* sem armazenamento: as opções valem só nesta sessão */
   }
-}
-
-function toBase64(buf: ArrayBuffer): string {
-  const bytes = new Uint8Array(buf);
-  let s = '';
-  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-  return btoa(s);
-}
-
-const fmtSize = (n: number) => (n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
-
-interface Msg {
-  role: 'user' | 'assistant';
-  parts: Part[];
-  attachments?: { name: string; url?: string }[];
-  streaming?: boolean;
-  error?: string;
-  /** Aviso que não é erro (a ligação caiu e o pedido continua no hub, por exemplo). */
-  note?: string;
 }
 
 /** Um pedido a correr no hub, para o retomar: a conversa, o id dele e quantos eventos já chegaram. */
@@ -177,36 +146,6 @@ const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 const NOTE_OFFLINE = 'Sem ligação ao hub. O pedido continua a correr lá; o COMPILOT volta a acompanhá-lo quando a ligação voltar.';
 const NOTE_LIVE = 'A ligação caiu a meio. Com o controlo remoto ligado o pedido continua no hub; o resto aparece aqui quando a ligação voltar.';
-
-const textMsg = (role: Msg['role'], text: string): Msg => ({ role, parts: [{ kind: 'text', text }] });
-
-function appendText(m: Msg, text: string): Msg {
-  const parts = m.parts.slice();
-  const last = parts[parts.length - 1];
-  if (last?.kind === 'text') parts[parts.length - 1] = { kind: 'text', text: last.text + text };
-  else parts.push({ kind: 'text', text });
-  return { ...m, parts };
-}
-
-function upsertTool(m: Msg, id: string, name: string, detail: string): Msg {
-  const i = m.parts.findIndex((p) => p.kind === 'tool' && p.id === id);
-  const part: Part = { kind: 'tool', id, name, detail };
-  if (i < 0) return { ...m, parts: [...m.parts, part] };
-  const parts = m.parts.slice();
-  const old = parts[i] as Extract<Part, { kind: 'tool' }>;
-  parts[i] = { ...part, detail: detail || old.detail };
-  return { ...m, parts };
-}
-
-/** Põe na resposta o bloco do agente id (no lugar da etiqueta da ferramenta que o lançou, se já lá estiver). */
-function agentPart(m: Msg, id: string): Msg {
-  const i = m.parts.findIndex((p) => p.kind !== 'text' && p.id === id);
-  if (i >= 0 && m.parts[i].kind === 'agent') return m;
-  const parts = m.parts.slice();
-  if (i >= 0) parts[i] = { kind: 'agent', id };
-  else parts.push({ kind: 'agent', id });
-  return { ...m, parts };
-}
 
 /**
  * Campo do nome da conversa. Guarda o texto em estado próprio: numa conversa
@@ -255,47 +194,6 @@ function RenameInput({
     />
   );
 }
-
-// Memo: as mensagens antigas mantêm o mesmo objeto, por isso só se redesenha
-// (e só se volta a converter o markdown) a que mudou.
-const MessageView = memo(function MessageView({ m }: { m: Msg }) {
-  const engine = useContext(EngineCtx);
-  if (m.role === 'user') {
-    return (
-      <div className="msg user">
-        <div className="bubble">
-          {m.attachments && m.attachments.length > 0 && (
-            <div className="sent-atts">
-              {m.attachments.map((a, i) => (a.url ? <img key={i} src={a.url} alt={a.name} title={a.name} /> : <span key={i} className="chip">{a.name}</span>))}
-            </div>
-          )}
-          {m.parts.map((p) => (p.kind === 'text' ? p.text : '')).join('')}
-        </div>
-      </div>
-    );
-  }
-  const empty = m.parts.length === 0;
-  return (
-    <div className="msg assistant">
-      <div className="who">{engine === 'codex' ? 'CODEX' : 'COMPILOT'}</div>
-      {m.parts.map((p, i) =>
-        p.kind === 'text' ? (
-          <Markdown key={i} text={p.text} />
-        ) : p.kind === 'agent' ? (
-          <AgentInline key={p.id} id={p.id} />
-        ) : (
-          <div key={i} className="tool" title="O COMPILOT usou isto nesta máquina">
-            <span className="tool-name">{p.name}</span>
-            {p.detail && <span className="tool-detail">{p.detail}</span>}
-          </div>
-        ),
-      )}
-      {m.streaming && <div className="typing">{empty ? 'A pensar…' : '▍'}</div>}
-      {m.note && <div className="msg-note">{m.note}</div>}
-      {m.error && <div className="msg-error">{m.error}</div>}
-    </div>
-  );
-});
 
 // ---------------------------------------------------------------- compositor
 
@@ -1039,71 +937,6 @@ interface Chat {
   agents: AgentRun[];
 }
 
-/** Texto de uma mensagem do utilizador repetida pelo Claude (string ou blocos). */
-function replayText(content: unknown): string {
-  if (typeof content === 'string') return content.trim();
-  if (!Array.isArray(content)) return '';
-  return content
-    .filter((b) => b?.type === 'text' && typeof b.text === 'string')
-    .map((b) => b.text)
-    .join('\n')
-    .trim();
-}
-
-/** Mensagem escrita no telemóvel ou no claude.ai (o Claude repete-a com origin human). */
-const fromPhone = (ev: any) => ev?.type === 'user' && ev.isReplay && ev.origin?.kind === 'human';
-
-/**
- * Junta à conversa um evento do Claude: texto e ferramentas vão para a resposta
- * em curso (update); o que é de um agente vai para a lista de agentes (agents),
- * e a resposta só ganha o bloco de cada agente que lança. Diz se havia algo.
- */
-function applyClaudeEvent(ev: any, update: (fn: (m: Msg) => Msg) => void, agents: (fn: (list: AgentRun[]) => AgentRun[]) => void): boolean {
-  const op = agentEvent(ev);
-  if (op) {
-    agents(op.apply);
-    for (const id of op.launched) update((m) => agentPart(m, id));
-    if (op.only) return true;
-  }
-  if (ev?.type === 'stream_event') {
-    const e = ev.event;
-    if (e?.type === 'content_block_delta' && e.delta?.type === 'text_delta') {
-      update((m) => appendText(m, e.delta.text));
-      return true;
-    }
-    if (e?.type === 'content_block_start' && e.content_block?.type === 'tool_use') {
-      update((m) => upsertTool(m, e.content_block.id, toolName(e.content_block.name), ''));
-      return true;
-    }
-    if (e?.type === 'message_start') {
-      // Outra mensagem do Claude no mesmo pedido (por exemplo depois de um agente
-      // em segundo plano acabar): o texto dela começa noutro parágrafo.
-      update((m) => {
-        const last = m.parts[m.parts.length - 1];
-        return last?.kind === 'text' && last.text.trim() !== '' && !last.text.endsWith('\n\n') ? appendText(m, '\n\n') : m;
-      });
-      return false;
-    }
-  } else if (ev?.type === 'assistant') {
-    let any = !!op;
-    for (const b of ev.message?.content ?? []) {
-      if (b?.type === 'tool_use' && !isAgentTool(b.name)) {
-        update((m) => upsertTool(m, b.id, toolName(b.name), toolDetail(b.input)));
-        any = true;
-      }
-    }
-    return any;
-  }
-  return false;
-}
-
-/** Fecha a resposta em curso com o resultado (se ela não tiver texto, fica o do resultado). */
-function closeReply(m: Msg, text: string, isError: boolean): Msg {
-  const hasText = m.parts.some((p) => p.kind === 'text' && p.text.trim() !== '');
-  const withText = hasText || !text ? m : appendText(m, text);
-  return { ...withText, streaming: false, error: isError ? 'O COMPILOT terminou este pedido com erro.' : undefined };
-}
-
 const NO_MSGS: Msg[] = [];
 const NO_AGENTS: AgentRun[] = [];
 let keySeq = 0;
@@ -1111,14 +944,6 @@ let keySeq = 0;
 const newKey = () => `~${++keySeq}`;
 const isTemp = (k: string) => k.startsWith('~');
 const newChat = (project: string, title = ''): Chat => ({ project, title, msgs: [], busy: false, hubSession: null, queue: [], canInject: false, injecting: null, agents: [] });
-
-/** Separa a resposta em curso: a mensagem enviada a meio fica a seguir ao que já chegou. */
-function splitForInject(msgs: Msg[], shown: Msg): Msg[] {
-  const out = msgs.slice();
-  const i = out.length - 1;
-  if (i >= 0 && out[i].role === 'assistant') out[i] = { ...out[i], streaming: false };
-  return [...out, shown, { role: 'assistant', parts: [], streaming: true }];
-}
 
 /** Desfaz splitForInject (o hub recusou): o que entretanto chegou volta à resposta anterior. */
 function unsplitInject(msgs: Msg[], shown: Msg): Msg[] {
@@ -1129,6 +954,8 @@ function unsplitInject(msgs: Msg[], shown: Msg): Msg[] {
   const merged: Msg = next?.role === 'assistant' ? { ...prev, parts: [...prev.parts, ...next.parts], streaming: next.streaming, error: next.error } : prev;
   return [...msgs.slice(0, at - 1), merged, ...msgs.slice(next?.role === 'assistant' ? at + 2 : at + 1)];
 }
+/** O texto de uma mensagem, sem as ferramentas. */
+const replyText = (m?: Msg) => (m?.parts ?? []).map((p) => (p.kind === 'text' ? p.text : '')).join('').trim();
 const short = (t: string, n = 60) => (t.length > n ? t.slice(0, n) + '…' : t);
 
 /** Mensagens desenhadas de cada vez numa conversa longa. */
@@ -1201,6 +1028,11 @@ const IconAlert = () => (
     <path d="M12 16.5h.01" />
   </Svg>
 );
+
+function coworkLabel(shares: Share[]): string {
+  const n = shares.reduce((t, s) => t + s.guests.length, 0);
+  return n > 0 ? `Coworking · ${n}` : 'Coworking';
+}
 
 function App() {
   const [settings, setSettings] = useState<PublicSettings | null>(null);
@@ -1476,7 +1308,8 @@ function App() {
   }, [client, link.connected, fail]);
 
   // Ao abrir (mesmo bloqueado), se ficou ligado e com conversas em controlo
-  // remoto, liga-se sozinho, para elas voltarem a ter as ferramentas desta máquina.
+  // remoto ou links de coworking, liga-se sozinho, para elas voltarem a ter as
+  // ferramentas desta máquina.
   const opened = useRef(false);
   useEffect(() => {
     if (!client || !settings || opened.current) return;
@@ -1622,9 +1455,7 @@ function App() {
       .call<HistoryMessage[]>('session.history', { session: key })
       .then((ms) => {
         if (view.current !== v) return; // ao voltar a esta conversa o histórico é pedido de novo
-        // Os ficheiros de texto anexados ficam na conversa por extenso: mostra só o nome.
-        const tidy = (t: string) => t.replace(/<file name="([^"]*)">\n[\s\S]*?\n<\/file>\s*/g, '[anexo: $1]\n');
-        const hist = (ms ?? []).filter((m) => m.text.trim() !== '').map((m) => textMsg(m.role, m.role === 'user' ? tidy(m.text) : m.text));
+        const hist = (ms ?? []).filter((m) => m.text.trim() !== '').map((m) => textMsg(m.role, m.role === 'user' ? tidyPrompt(m.text) : m.text));
         // O que foi enviado entretanto fica a seguir ao histórico.
         patchChat(key, (ch) => ({ ...ch, msgs: [...hist, ...ch.msgs] }));
       })
@@ -1898,7 +1729,7 @@ function App() {
     const live = !!chats.current.get(run.key)?.remoteUrl; // em controlo remoto o processo já sobrevive
     const waiting = waitNote(update);
     const onEvent = (ev: any) => {
-      track.seen++;
+      track.seen = ev?.type === 'compilot_gap' && typeof ev.next === 'number' ? ev.next : track.seen + 1;
       if (ev?.type === 'compilot_session') {
         track.sid = ev.session_id;
         track.turn = typeof ev.turn === 'string' ? ev.turn : '';
@@ -1908,6 +1739,9 @@ function App() {
         tryInject(run.key); // o que foi escrito antes de o hub dar o id
       } else if (ev?.type === 'compilot_gap') {
         update((m) => appendText(m, '\n\n_(parte desta resposta perdeu-se com a queda da ligação; reabre a conversa no fim para a ver inteira)_\n\n'));
+      } else if (ev?.type === 'compilot_inject') {
+        // Escrito por um link de coworking a meio deste pedido (sem «by» é o que se escreveu aqui).
+        if (ev.by) patch((c) => ({ ...c, msgs: splitForInject(c.msgs, textMsg('user', ev.prompt, ev.by)) }));
       } else if (fromPhone(ev)) {
         // Em controlo remoto: escrito no telemóvel a meio deste pedido.
         const text = replayText(ev.message?.content);
@@ -2017,7 +1851,11 @@ function App() {
     const info = s.running!;
     following.current.add(sid);
     const eng: Engine = s.engine === 'codex' ? 'codex' : 'claude';
-    chats.current.set(sid, { ...(chats.current.get(sid) ?? newChat(pid, s.title)), project: pid, engine: eng, busy: true, hubSession: sid, canInject: eng !== 'codex', msgs: [{ role: 'assistant', parts: [], streaming: true }] });
+    // O que já estava à vista fica até o histórico chegar (um pedido de um link de
+    // coworking numa conversa aberta não a pode apagar por instantes).
+    const before = [...(chats.current.get(sid)?.msgs ?? [])];
+    const asked = textMsg('user', info.prompt, info.by);
+    chats.current.set(sid, { ...(chats.current.get(sid) ?? newChat(pid, s.title)), project: pid, engine: eng, busy: true, hubSession: sid, canInject: eng !== 'codex', msgs: [...before, asked, { role: 'assistant', parts: [], streaming: true }] });
     setChatsVer((n) => n + 1);
     const patch = (fn: (ch: Chat) => Chat) => patchChat(sid, fn);
     const update = (fn: (m: Msg) => Msg) =>
@@ -2035,16 +1873,21 @@ function App() {
       });
     const track: Track = { sid, turn: info.turn, seen: 0 };
     const onEvent = (ev: any) => {
-      track.seen++;
+      track.seen = ev?.type === 'compilot_gap' && typeof ev.next === 'number' ? ev.next : track.seen + 1;
       if (ev?.type === 'compilot_session') return;
       if (ev?.type === 'compilot_gap') update((m) => appendText(m, '_(o início desta resposta já não está no hub; reabre a conversa no fim para a ver inteira)_\n\n'));
-      else applyClaudeEvent(ev, update, agents);
+      else if (ev?.type === 'compilot_inject') {
+        if (ev.by) patch((ch) => ({ ...ch, msgs: splitForInject(ch.msgs, textMsg('user', ev.prompt, ev.by)) }));
+      } else applyClaudeEvent(ev, update, agents);
     };
     try {
       // O hub corta o histórico antes deste pedido: o que ele já fez vem pelos eventos.
-      const ms = await c.call<HistoryMessage[]>('session.history', { session: sid }).catch(() => [] as HistoryMessage[]);
-      const hist = (ms ?? []).filter((m) => m.text.trim() !== '').map((m) => textMsg(m.role, m.text));
-      patch((ch) => ({ ...ch, msgs: [...hist, textMsg('user', info.prompt), ...ch.msgs] }));
+      const ms = await c.call<HistoryMessage[]>('session.history', { session: sid }).catch(() => null);
+      const hist = (ms ?? []).filter((m) => m.text.trim() !== '').map((m) => textMsg(m.role, m.role === 'user' ? tidyPrompt(m.text) : m.text));
+      // Se a última pergunta é a mesma, o que está à vista está em dia, e tem as
+      // ferramentas e os agentes que o histórico não traz.
+      const lastAsked = (list: Msg[]) => replyText(list.filter((m) => m.role === 'user').pop());
+      if (ms && lastAsked(hist) !== lastAsked(before)) patch((ch) => ({ ...ch, msgs: [...hist, ...ch.msgs.slice(before.length)] }));
       const root = folders[pid] || settings?.roots[0] || '';
       const res = await followTurn(track, { write: info.write || undefined, root: root || undefined }, onEvent, waitNote(update), false);
       update((m) => closeReply(m, res.text, res.is_error));
@@ -2136,12 +1979,12 @@ function App() {
         return;
       }
       if (ownTurn()) return;
-      if (fromPhone(ev)) {
-        const text = replayText(ev.message?.content);
-        if (!text) return;
+      const typed = ev?.type === 'compilot_inject' ? (ev.by ? String(ev.prompt ?? '') : '') : fromPhone(ev) ? replayText(ev.message?.content) : null;
+      if (typed !== null) {
+        if (!typed) return;
         patch((ch) => {
           const msgs = ch.msgs.map((m) => (m.streaming ? { ...m, streaming: false } : m));
-          return { ...ch, msgs: [...msgs, textMsg('user', text), { role: 'assistant', parts: [], streaming: true }], ...remoteBusyState };
+          return { ...ch, msgs: [...msgs, textMsg('user', typed, ev.by), { role: 'assistant', parts: [], streaming: true }], ...remoteBusyState };
         });
       } else if (ev?.type === 'result') {
         if (!chats.current.get(sid)?.remoteTurn) return;
@@ -2247,6 +2090,55 @@ function App() {
     }
   }
 
+  // Links de coworking. O hub manda a lista sempre que muda; em cada ligação, os
+  // links voltam a receber as ferramentas desta máquina. null: o hub não os tem.
+  const [cowork, setCowork] = useState<ShareList | null>(null);
+  const [showCowork, setShowCowork] = useState(false);
+  /** O que cada link leva desta máquina: a pasta principal do projeto e os modelos por omissão. */
+  const shareOwner = (s: { project: string; engine?: string }) => ({
+    root: folders[s.project] || settings?.roots[0] || undefined,
+    model: (s.engine === 'codex' ? options.codexModel : model) || undefined,
+    effort: (s.engine === 'codex' ? options.codexEffort : effort) || undefined,
+  });
+  const given = useRef(new Map<string, string>()); // o que cada link já levou nesta ligação
+  useEffect(() => {
+    given.current.clear();
+    if (!client || !connected) return;
+    let stale = false;
+    client
+      .call('cowork.watch', {}, (l: ShareList) => {
+        if (stale) return;
+        setCowork(l);
+        saveHasShares(l.shares.length > 0);
+      })
+      .catch(() => !stale && setCowork(null)); // hub anterior aos links, ou a ligação caiu
+    return () => {
+      stale = true;
+    };
+  }, [client, connected]);
+  useEffect(() => {
+    if (!client || !connected || !cowork || !settings) return;
+    for (const s of cowork.shares) {
+      const own = shareOwner(s);
+      const key = JSON.stringify(own);
+      if (given.current.get(s.id) !== key) {
+        given.current.set(s.id, key);
+        client.call('cowork.attach', { id: s.id, ...own }).catch(fail);
+      }
+      // Um pedido feito pelo link aparece aqui como se tivesse sido feito nesta janela.
+      if (s.turn && !following.current.has(s.session) && !skipTurns.current.has(s.turn) && !chats.current.get(s.session)?.busy) {
+        client
+          .call<Session[]>('session.list', { project: s.project })
+          .then((ss) => {
+            if (projectRef.current === s.project) setSessions(ss ?? []);
+            syncRunningRef.current(s.project, ss ?? []);
+          })
+          .catch(() => {});
+      }
+    }
+  }, [client, connected, cowork, settings, folders, options, model, effort]);
+  const sharesOf = (sid: string | null): Share[] => (sid && cowork ? cowork.shares.filter((s) => s.session === sid) : []);
+
   function startRename(title: string) {
     setRenaming(title);
   }
@@ -2269,6 +2161,7 @@ function App() {
   useEffect(() => {
     setMoveAt(null);
     setRenaming(null);
+    setShowCowork(false);
   }, [sessionId]);
 
   /** Muda o nome de um projeto (a pasta e as conversas ficam). */
@@ -2532,6 +2425,11 @@ function App() {
                               <IconPhone />
                             </span>
                           )}
+                          {sharesOf(s.id).length > 0 && (
+                            <span className="remote-mark" title="Tem um link de coworking em vigor">
+                              <IconPeople />
+                            </span>
+                          )}
                           {active(chats.current.get(s.id)) ? <span className="running" title="A correr" /> : <span className="when">{fmtWhen(s.updated)}</span>}
                         </button>
                         <button className="del" disabled={!connected || active(chats.current.get(s.id))} onClick={() => deleteSession(s)} title="Remover a conversa" aria-label={`Remover a conversa ${s.title || ''}`}>
@@ -2676,6 +2574,18 @@ function App() {
                     )}
                   </span>
                 )}
+                {session && !forkOf && connected && cowork?.enabled && (
+                  <span className={'remote' + (sharesOf(session.id).length ? ' on' : '')}>
+                    <button
+                      className="pill"
+                      onClick={() => setShowCowork(true)}
+                      title={sharesOf(session.id).length ? 'Esta conversa tem um link de coworking em vigor. Carrega para o copiar, ver quem está ligado ou revogar.' : 'Cria um link secreto com password para abrir esta conversa noutro computador ou no telemóvel.'}
+                    >
+                      {sharesOf(session.id).some((s) => s.guests.length) ? <span className="live" /> : <IconPeople />}
+                      {coworkLabel(sharesOf(session.id))}
+                    </button>
+                  </span>
+                )}
                 <AgentsBadge key={viewKey} agents={current?.agents ?? NO_AGENTS} />
               </>
             ) : (
@@ -2793,6 +2703,9 @@ function App() {
           {toast.kind === 'info' ? <IconCheck /> : <IconAlert />}
           <span>{toast.text}</span>
         </div>
+      )}
+      {showCowork && client && session && cowork && (
+        <CoworkDialog client={client} session={session.id} title={session.title} list={cowork} owner={shareOwner(session)} onClose={() => setShowCowork(false)} note={note} fail={fail} />
       )}
       {showSettings && settings && <SettingsModal settings={settings} copilot={copilot} onSave={saveSettings} onClose={() => setShowSettings(false)} />}
       {settings?.locked && <LockScreen api={api} onUnlocked={setSettings} />}

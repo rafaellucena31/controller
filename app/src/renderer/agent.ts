@@ -112,7 +112,7 @@ export interface Session {
   /** Motor da conversa: ausente = Claude Code, 'codex' = Codex CLI. */
   engine?: string;
   /** Um pedido desta conversa está a correr no hub e pode ser retomado (chat.attach). */
-  running?: { turn: string; prompt: string; started: string; write?: boolean };
+  running?: { turn: string; prompt: string; started: string; write?: boolean; by?: string };
 }
 
 /** Resposta de chat.attach: o fim de um pedido retomado. */

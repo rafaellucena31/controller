@@ -687,6 +687,38 @@ func (s *Server) handle(u *uiConn, m uiMsg) {
 		}
 	}
 
+	// Um link de coworking também usa as ferramentas desta máquina: leva dois
+	// bilhetes (com escrita e só de leitura), que duram até ser revogado.
+	if m.Method == "cowork.create" || m.Method == "cowork.attach" {
+		params, release, err := s.coworkScopes(m.Params)
+		if err != nil {
+			fail(err)
+			return
+		}
+		m.Params = params
+		keep = func(out []byte) {
+			var r struct {
+				ID string `json:"id"`
+			}
+			if out == nil || json.Unmarshal(out, &r) != nil || r.ID == "" {
+				release()
+				return
+			}
+			s.keepScope("cowork:"+r.ID, release)
+		}
+	}
+	if m.Method == "cowork.revoke" {
+		var p struct {
+			ID string `json:"id"`
+		}
+		json.Unmarshal(m.Params, &p)
+		keep = func(out []byte) {
+			if out != nil {
+				s.keepScope("cowork:"+p.ID, nil)
+			}
+		}
+	}
+
 	// Tudo o resto é um método do hub, reencaminhado tal como está.
 	s.mu.Lock()
 	lc := s.lc
@@ -781,6 +813,47 @@ func (s *Server) chat(ctx context.Context, req hub.ChatRequest, onEvent func([]b
 		return hub.TurnResult{}, errors.New("resposta ilegível do hub")
 	}
 	return res, nil
+}
+
+// coworkScopes junta a um pedido cowork.* os bilhetes das ferramentas desta
+// máquina na pasta "root": um com escrita e outro só de leitura.
+func (s *Server) coworkScopes(params json.RawMessage) (json.RawMessage, func(), error) {
+	var req map[string]json.RawMessage
+	if err := json.Unmarshal(params, &req); err != nil {
+		return nil, nil, errors.New("pedido mal formado")
+	}
+	grant := func(write bool) (json.RawMessage, func(), error) {
+		ask, _ := json.Marshal(map[string]any{"root": req["root"], "write": write})
+		out, release, err := s.scopeChat(ask)
+		if err != nil {
+			return nil, nil, err
+		}
+		var r struct {
+			Scope json.RawMessage `json:"scope"`
+		}
+		json.Unmarshal(out, &r)
+		return r.Scope, release, nil
+	}
+	full, freeFull, err := grant(true)
+	if err != nil {
+		return nil, nil, err
+	}
+	read, freeRead, err := grant(false)
+	if err != nil {
+		freeFull()
+		return nil, nil, err
+	}
+	delete(req, "root")
+	delete(req, "scope") // os bilhetes são emitidos aqui, não pela interface
+	delete(req, "read_scope")
+	if full != nil {
+		req["scope"] = full
+	}
+	if read != nil {
+		req["read_scope"] = read
+	}
+	out, err := json.Marshal(req)
+	return out, func() { freeFull(); freeRead() }, err
 }
 
 // scopeChat trata as opções locais de um chat.send da interface: "write"

@@ -257,6 +257,7 @@ func (h *Hub) codexChat(ctx context.Context, lc *link.Conn, inst string, p Proje
 	// sobrevive à ligação (ver detach.go). Sem inbox: o Codex não recebe
 	// mensagens a meio do pedido (a interface guarda-as para o seguinte).
 	run := newTurnRun(id, inst, p.ID, EngineCodex, req.Prompt, req.Detach)
+	run.by = req.by
 	tctx, cancel := h.turnContext(ctx, req.Detach)
 	if err := h.startRun(run, runningTurn{cancel: cancel}); err != nil {
 		cancel()
@@ -277,7 +278,7 @@ func (h *Hub) codexChat(ctx context.Context, lc *link.Conn, inst string, p Proje
 		return nil, err
 	}
 	if list, n := agentTools(tctx, lc, req.Scope, files != nil); len(n) > 0 {
-		sess := &mcpSession{tools: list, files: files, patient: req.Detach}
+		sess := &mcpSession{tools: list, files: files, patient: req.Detach, wait: req.wait}
 		sess.retarget(lc, req.Scope)
 		x.Remote, names = sess, n
 		run.tools, run.write = sess, hasName(n, "write_file")

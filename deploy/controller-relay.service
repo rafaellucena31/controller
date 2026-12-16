@@ -14,7 +14,7 @@
 #
 # Modos de TLS (ajuste a linha ExecStart):
 #   --tls selfsigned --names <ip>            sem domínio; os clientes usam --relay-pin
-#   --tls acme --acme-host <ip-com-hifens>.sslip.io
+#   --tls acme --acme-host <ip-com-hifens>.sslip.io[,*.exemplo.com]
 #                                            Let's Encrypt sem comprar domínio; tem de escutar na 443
 #   --tls files --tls-cert ... --tls-key ... certificado obtido por outra ferramenta (ex.: para o IP)
 

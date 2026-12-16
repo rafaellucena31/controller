@@ -42,7 +42,8 @@ func main() {
 	tokenFile := flag.String("token-file", "", "ficheiro com o token exigido aos clientes (alternativa a "+relay.EnvToken+")")
 	tlsMode := flag.String("tls", "selfsigned", "selfsigned: certificado próprio, os clientes usam --relay-pin; "+
 		"acme: Let's Encrypt para --acme-host; files: --tls-cert e --tls-key; off: sem TLS (só atrás de um proxy)")
-	acmeHost := flag.String("acme-host", "", "tls=acme: nome DNS do relay, ex.: 203-0-113-10.sslip.io")
+	acmeHost := flag.String("acme-host", "", "tls=acme: nomes DNS do relay, separados por vírgula, ex.: 203-0-113-10.sslip.io,*.exemplo.com "+
+		"(*.exemplo.com: um certificado por subdomínio, para os que tiverem DNS)")
 	certFile := flag.String("tls-cert", "", "tls=files: certificado (PEM)")
 	keyFile := flag.String("tls-key", "", "tls=files: chave privada (PEM)")
 	names := flag.String("names", "", "tls=selfsigned: IPs e nomes a incluir no certificado, separados por vírgula")
@@ -85,14 +86,16 @@ func main() {
 			logger.Fatalf("certificado: %v", err)
 		}
 	case "acme":
-		if *acmeHost == "" {
-			logger.Fatal("tls=acme precisa de --acme-host")
+		policy, err := acmePolicy(*acmeHost, net.DefaultResolver.LookupHost)
+		if err != nil {
+			logger.Fatal(err)
 		}
 		m := &autocert.Manager{
 			Prompt:     autocert.AcceptTOS,
-			HostPolicy: autocert.HostWhitelist(*acmeHost),
+			HostPolicy: policy,
 			Cache:      autocert.DirCache(filepath.Join(*stateDir, "acme")),
 		}
+		logger.Printf("acme: nomes autorizados: %s", *acmeHost)
 		srv.TLSConfig = m.TLSConfig() // desafio TLS-ALPN-01: a escuta tem de ser na porta 443
 		srv.TLSConfig.MinVersion = tls.VersionTLS12
 	case "selfsigned":
@@ -136,6 +139,70 @@ func main() {
 			logger.Fatal(err)
 		}
 	}
+}
+
+// maxWildcardNames limita os subdomínios que um padrão "*.dominio" aceita
+// enquanto o relay corre, para não gastar os limites do Let's Encrypt.
+const maxWildcardNames = 100
+
+// acmePolicy lê --acme-host: nomes exatos e padrões "*.dominio", separados por
+// vírgula. O Let's Encrypt só emite certificados wildcard por DNS, que o relay
+// não usa; por isso um padrão aceita cada subdomínio direto do domínio e o
+// relay pede um certificado para cada um. Só aceita os que têm DNS: sem isso,
+// qualquer pessoa gastava os limites do Let's Encrypt com nomes inventados.
+func acmePolicy(spec string, lookup func(context.Context, string) ([]string, error)) (autocert.HostPolicy, error) {
+	exact := map[string]bool{}
+	var suffixes []string
+	for _, h := range strings.Split(spec, ",") {
+		h = strings.ToLower(strings.TrimSpace(h))
+		rest, wild := strings.CutPrefix(h, "*.")
+		switch {
+		case h == "":
+		case strings.Contains(rest, "*") || (wild && !strings.Contains(strings.Trim(rest, "."), ".")):
+			return nil, fmt.Errorf("--acme-host inválido: %q (use um nome ou *.dominio.tld)", h)
+		case wild:
+			suffixes = append(suffixes, "."+rest)
+		default:
+			exact[h] = true
+		}
+	}
+	if len(exact) == 0 && len(suffixes) == 0 {
+		return nil, errors.New("tls=acme precisa de --acme-host")
+	}
+	var mu sync.Mutex
+	seen := map[string]bool{} // subdomínios já aceites: o DNS só é consultado uma vez
+	return func(ctx context.Context, name string) error {
+		name = strings.ToLower(strings.TrimSuffix(name, "."))
+		if exact[name] {
+			return nil
+		}
+		for _, s := range suffixes {
+			label, ok := strings.CutSuffix(name, s)
+			if !ok || label == "" || strings.Contains(label, ".") {
+				continue
+			}
+			mu.Lock()
+			known, full := seen[name], len(seen) >= maxWildcardNames
+			mu.Unlock()
+			if known {
+				return nil
+			}
+			if full {
+				return fmt.Errorf("acme: %q recusado: limite de %d subdomínios atingido", name, maxWildcardNames)
+			}
+			lctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			_, err := lookup(lctx, name)
+			cancel()
+			if err != nil {
+				return fmt.Errorf("acme: %q recusado: sem DNS", name)
+			}
+			mu.Lock()
+			seen[name] = true
+			mu.Unlock()
+			return nil
+		}
+		return fmt.Errorf("acme: nome não autorizado: %q", name)
+	}, nil
 }
 
 func defaultStateDir() string {

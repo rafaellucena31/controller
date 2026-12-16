@@ -11,7 +11,7 @@ import { accessSync, appendFileSync, closeSync, constants, existsSync, ftruncate
 import { homedir, hostname } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { initPinned, stopPinned, syncPinned, writeTaskbarIcon } from './pinned';
+import { initPinned, stopPinned, syncPinned, taskbarIcon } from './pinned';
 import { browserSettingsChanged, browserTitleChanged, initBrowser, openBrowser, stopBrowser } from './browser';
 import { ICON_PRESETS, LOCK_BACKGROUNDS, NOTIFY_SOUNDS, type AgentState, type AppearanceInfo, type ArtifactPayload, type CopilotInfo, type Executor, type LockImage, type PublicSettings, type SettingsPatch, type UnlockResult } from '../shared';
 
@@ -409,21 +409,22 @@ function updateTray(): void {
   );
 }
 
-/** O id da app na barra de tarefas do Windows: agrupa as janelas e o botão afixado. */
-const APP_USER_MODEL_ID = 'COMPILOT.Desktop';
 /** Só na app instalada: em desenvolvimento o exe é o electron.exe. */
 const taskbarDetails = process.platform === 'win32' && app.isPackaged;
 
 /**
- * Diz ao Windows o que pôr no atalho quando se afixa esta janela: o exe e o
- * ícone escolhido (sem isto, o pin fica com o ícone do COMPILOT.exe).
+ * A identidade da janela na barra de tarefas (uma por ícone, ver pinned.ts) e o
+ * que pôr no atalho quando se afixa: o exe e o ícone escolhido. Sem isto, o
+ * botão e o pin ficam com o ícone do COMPILOT.exe ou com um antigo.
  */
 function setTaskbarDetails(w: BrowserWindow): void {
   if (!taskbarDetails || w.isDestroyed()) return;
-  const ico = writeTaskbarIcon(appearanceDir(), appIconImage());
+  const icon = taskbarIcon(appearanceDir(), appIconImage());
+  if (!icon) return;
+  app.setAppUserModelId(icon.appId);
   w.setAppDetails({
-    appId: APP_USER_MODEL_ID,
-    appIconPath: ico ?? process.execPath,
+    appId: icon.appId,
+    appIconPath: icon.file,
     appIconIndex: 0,
     relaunchCommand: `"${process.execPath}"`,
     relaunchDisplayName: appTitle(),
@@ -907,7 +908,6 @@ if (!app.requestSingleInstanceLock()) {
       return { ok: false, waitMs: Math.max(0, lockWaitUntil - Date.now()), settings: publicSettings() };
     });
     // Uma janela que apareça com o COMPILOT bloqueado fica escondida até ao desbloqueio.
-    if (taskbarDetails) app.setAppUserModelId(APP_USER_MODEL_ID);
     app.on('browser-window-created', (_e, w) => {
       setWindowIcon(w, appIconImage());
       setTaskbarDetails(w);

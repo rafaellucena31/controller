@@ -1061,7 +1061,7 @@ function App() {
   const [toast, setToastState] = useState<{ text: string; kind: 'error' | 'info' } | null>(null);
   const setToast = useCallback((text: string | null, kind: 'error' | 'info' = 'error') => setToastState(text ? { text, kind } : null), []);
   const note = useCallback((text: string) => setToast(text, 'info'), [setToast]);
-  const [renaming, setRenaming] = useState<string | null>(null); // título a editar na conversa aberta
+  const [renaming, setRenaming] = useState<{ id: string; title: string } | null>(null); // a conversa cujo nome se está a editar
   const [renamingProject, setRenamingProject] = useState<string | null>(null); // id do projeto a renomear
   const [moveAt, setMoveAt] = useState<{ left: number; top: number } | null>(null); // menu «Mover para…» (posição no ecrã)
   const [dropOn, setDropOn] = useState<string | null>(null); // projeto por baixo de uma conversa arrastada
@@ -2139,8 +2139,8 @@ function App() {
   }, [client, connected, cowork, settings, folders, options, model, effort]);
   const sharesOf = (sid: string | null): Share[] => (sid && cowork ? cowork.shares.filter((s) => s.session === sid) : []);
 
-  function startRename(title: string) {
-    setRenaming(title);
+  function startRename(s: Session) {
+    setRenaming({ id: s.id, title: s.title });
   }
   // O menu de mover fecha com um clique fora dele ou com Esc.
   useEffect(() => {
@@ -2488,15 +2488,16 @@ function App() {
             {project ? (
               <>
                 <strong>{project.name}</strong>
-                {session && !forkOf && renaming !== null ? (
-                  <RenameInput key={session.id} initial={renaming} onDone={(t) => void renameSession(session.id, t)} onCancel={() => setRenaming(null)} />
+                {/* As chaves têm de ser diferentes da do AgentsBadge, mais abaixo: com duas iguais o React deixava a caixa presa no ecrã. */}
+                {session && !forkOf && renaming?.id === session.id ? (
+                  <RenameInput key={'nome:' + renaming.id} initial={renaming.title} onDone={(t) => void renameSession(renaming.id, t)} onCancel={() => setRenaming(null)} />
                 ) : (
-                  <span className="muted title" onDoubleClick={() => session && !forkOf && connected && startRename(session.title)}>
+                  <span className="muted title" onDoubleClick={() => session && !forkOf && connected && startRename(session)}>
                     {forkOf ? `Fork de «${sessions.find((s) => s.id === forkOf)?.title ?? 'conversa'}» — o próximo pedido cria a cópia` : session ? session.title : current?.title || 'Nova conversa'}
                   </span>
                 )}
-                {session && !forkOf && renaming === null && (
-                  <button className="icon-btn" onClick={() => startRename(session.title)} disabled={!connected} title="Mudar o nome da conversa (também no claude.ai, se estiver em controlo remoto)" aria-label="Mudar o nome da conversa">
+                {session && !forkOf && renaming?.id !== session.id && (
+                  <button className="icon-btn" onClick={() => startRename(session)} disabled={!connected} title="Mudar o nome da conversa (também no claude.ai, se estiver em controlo remoto)" aria-label="Mudar o nome da conversa">
                     <IconPencil />
                   </button>
                 )}
@@ -2586,7 +2587,7 @@ function App() {
                     </button>
                   </span>
                 )}
-                <AgentsBadge key={viewKey} agents={current?.agents ?? NO_AGENTS} />
+                <AgentsBadge key={'agentes:' + viewKey} agents={current?.agents ?? NO_AGENTS} />
               </>
             ) : (
               <span className="muted">Sem projeto escolhido</span>

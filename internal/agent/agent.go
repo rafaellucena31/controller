@@ -727,9 +727,16 @@ func (s *Server) handle(u *uiConn, m uiMsg) {
 		fail(errors.New("sem ligação ao hub: ligue primeiro"))
 		return
 	}
+	// Os links de coworking saem com o endereço do relay desta máquina, não com
+	// o do hub (ver localShareURLs).
+	local := func(b []byte) []byte { return b }
+	if strings.HasPrefix(m.Method, "cowork.") {
+		base := s.Target.shareBase()
+		local = func(b []byte) []byte { return localShareURLs(base, b) }
+	}
 	out, err := lc.Call(u.ctx, m.Method, m.Params, func(chunk []byte) {
 		if json.Valid(chunk) {
-			u.send(uiOut{ID: m.ID, Chunk: chunk})
+			u.send(uiOut{ID: m.ID, Chunk: local(chunk)})
 		}
 	})
 	keep(out)
@@ -740,7 +747,7 @@ func (s *Server) handle(u *uiConn, m uiMsg) {
 	if !json.Valid(out) {
 		out = []byte("null")
 	}
-	u.send(uiOut{ID: m.ID, Result: out, Done: true})
+	u.send(uiOut{ID: m.ID, Result: local(out), Done: true})
 }
 
 // keepScope guarda o bilhete das ferramentas de uma conversa em controlo

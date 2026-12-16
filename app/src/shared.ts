@@ -39,6 +39,61 @@ export interface PublicSettings {
   locked: boolean;
   /** Bloqueia sozinho ao fim destes minutos sem ninguém ao computador (0 = nunca). */
   autoLockMinutes: number;
+  /** Título das janelas (vazio = «COMPILOT»). */
+  windowTitle: string;
+  /** Ícone da janela e da bandeja: um id de ICON_PRESETS, ou 'custom' (a imagem carregada). */
+  appIcon: string;
+  /** Fundo do ecrã de bloqueio: '' (o do tema), um id de LOCK_BACKGROUNDS, ou 'custom' (a imagem carregada). */
+  lockBackground: string;
+  /** Bloqueado, a caixa da password só aparece depois de LOCK_REVEAL_CLICKS cliques no fundo. */
+  lockHideForm: boolean;
+}
+
+/** Ícones que vêm com a app: app/assets/icons/<id>.png, feitos por app/icons.mjs. */
+export const ICON_PRESETS: readonly { id: string; label: string }[] = [
+  { id: 'compilot', label: 'COMPILOT' },
+  { id: 'code', label: 'Código' },
+  { id: 'terminal', label: 'Terminal' },
+  { id: 'database', label: 'Base de dados' },
+  { id: 'gear', label: 'Engrenagem' },
+  { id: 'chart', label: 'Gráfico' },
+  { id: 'spark', label: 'Faísca' },
+];
+
+/** Fundos do ecrã de bloqueio que vêm com a app: só CSS, sem ficheiros. */
+export const LOCK_BACKGROUNDS: readonly { id: string; label: string; css: string }[] = [
+  { id: 'night', label: 'Noite', css: 'radial-gradient(ellipse at 30% 20%, #1e293b 0%, #0b1020 60%, #05070d 100%)' },
+  { id: 'ocean', label: 'Oceano', css: 'linear-gradient(135deg, #0f2027 0%, #203a43 50%, #2c5364 100%)' },
+  { id: 'dusk', label: 'Crepúsculo', css: 'linear-gradient(160deg, #2b1055 0%, #5b4a9e 55%, #7597de 100%)' },
+  { id: 'forest', label: 'Floresta', css: 'linear-gradient(135deg, #0b3d2e 0%, #145a32 50%, #1e8449 100%)' },
+  { id: 'ember', label: 'Brasa', css: 'linear-gradient(135deg, #3a0d0d 0%, #8e2b0b 55%, #d35400 100%)' },
+  { id: 'dots', label: 'Pontos', css: 'radial-gradient(#ffffff1f 1.5px, transparent 1.5px) 0 0 / 22px 22px, #0f172a' },
+  { id: 'grid', label: 'Grelha', css: 'linear-gradient(#ffffff12 1px, transparent 1px) 0 0 / 28px 28px, linear-gradient(90deg, #ffffff12 1px, transparent 1px) 0 0 / 28px 28px, #111827' },
+];
+
+/** Cliques seguidos no fundo do ecrã de bloqueio que mostram a caixa da password (com lockHideForm). */
+export const LOCK_REVEAL_CLICKS = 5;
+
+/** Um ícone que se pode escolher, com a imagem para mostrar nas Definições. */
+export interface IconChoice {
+  id: string;
+  label: string;
+  /** PNG em data URL. */
+  dataUrl: string;
+}
+
+/** O que as Definições mostram na parte da aparência. */
+export interface AppearanceInfo {
+  icons: IconChoice[];
+  /** O ícone carregado pelo utilizador (PNG em data URL), ou '' se não houver. */
+  customIcon: string;
+}
+
+/** Uma imagem de fundo do ecrã de bloqueio, como vem do processo principal. */
+export interface LockImage {
+  mime: string;
+  /** Conteúdo em base64. */
+  data: string;
 }
 
 /** Resposta a uma tentativa de desbloquear. */
@@ -65,6 +120,14 @@ export interface SettingsPatch {
   defaultModel?: string;
   defaultEffort?: string;
   autoLockMinutes?: number;
+  windowTitle?: string;
+  appIcon?: string;
+  /** Passa a valer a imagem do ícone carregada com uploadIcon (só com appIcon 'custom'). */
+  appIconUploaded?: boolean;
+  lockBackground?: string;
+  /** Passa a valer a imagem de fundo carregada com uploadLockBackground (só com lockBackground 'custom'). */
+  lockBackgroundUploaded?: boolean;
+  lockHideForm?: boolean;
   relayToken?: string;
   linkPassword?: string;
 }
@@ -130,6 +193,18 @@ export interface CompilotApi {
   unlock(password: string): Promise<UnlockResult>;
   /** O bloqueio mudou sem ser por esta janela (bloqueio automático). */
   onLock(cb: (s: PublicSettings) => void): () => void;
+  /** Os ícones que se podem escolher e o carregado, para as Definições. */
+  getAppearance(): Promise<AppearanceInfo>;
+  /** A imagem de fundo carregada para o ecrã de bloqueio, ou null se não houver. */
+  getLockBackground(): Promise<LockImage | null>;
+  /**
+   * Escolhe uma imagem para o ícone e guarda-a à parte: só passa a valer ao
+   * guardar as Definições com appIconUploaded. Devolve-a em PNG (data URL), ou
+   * null se se cancelar.
+   */
+  uploadIcon(): Promise<string | null>;
+  /** O mesmo para o fundo do ecrã de bloqueio (vale com lockBackgroundUploaded). */
+  uploadLockBackground(): Promise<LockImage | null>;
 }
 
 /** Estado do túnel do browser até ao hub. */

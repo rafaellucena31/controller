@@ -3,9 +3,25 @@
 // O estado (bloqueado ou não) vive no processo principal, que também confere a
 // password; aqui só se desenha. A aplicação continua montada por baixo, por
 // isso os pedidos em curso, as filas e o controlo remoto seguem como estavam.
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type CSSProperties, type FormEvent } from 'react';
 import { createPortal } from 'react-dom';
-import type { CompilotApi, PublicSettings } from '../shared';
+import { LOCK_BACKGROUNDS, LOCK_REVEAL_CLICKS, type CompilotApi, type LockImage, type PublicSettings } from '../shared';
+
+/** Cliques mais espaçados do que isto recomeçam a contagem. */
+const REVEAL_GAP_MS = 3000;
+
+/** A imagem carregada, num URL blob: (a Content-Security-Policy deixa, e não fica uma string enorme no style). */
+export function lockImageUrl(img: LockImage): string {
+  const bytes = Uint8Array.from(atob(img.data), (c) => c.charCodeAt(0));
+  return URL.createObjectURL(new Blob([bytes], { type: img.mime }));
+}
+
+/** O estilo do fundo: um dos que vêm com a app, a imagem carregada, ou o do tema (undefined). */
+export function lockBackgroundStyle(id: string, customUrl: string): CSSProperties | undefined {
+  if (id === 'custom') return customUrl ? { background: `#000 center / cover no-repeat url("${customUrl}")` } : undefined;
+  const preset = LOCK_BACKGROUNDS.find((b) => b.id === id);
+  return preset ? { background: preset.css } : undefined;
+}
 
 const svg = { width: 28, height: 28, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round' as const, strokeLinejoin: 'round' as const };
 
@@ -22,14 +38,47 @@ export function IconLock({ size = 16 }: { size?: number }) {
  * Tapa a aplicação enquanto estiver bloqueada. Fica fora de #root (que passa a
  * inerte: sem foco nem teclado), para ser a única coisa com que se pode mexer.
  * Mostra só a caixa da password e o botão: nada sobre o que está por baixo.
+ * Com lockHideForm, nem isso: só o fundo, até LOCK_REVEAL_CLICKS cliques nele.
  */
-export function LockScreen({ api, onUnlocked }: { api: CompilotApi; onUnlocked: (s: PublicSettings) => void }) {
+export function LockScreen({ api, settings, onUnlocked }: { api: CompilotApi; settings: PublicSettings; onUnlocked: (s: PublicSettings) => void }) {
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [waitUntil, setWaitUntil] = useState(0);
   const [now, setNow] = useState(Date.now());
   const input = useRef<HTMLInputElement>(null);
+  const [revealed, setRevealed] = useState(!settings.lockHideForm);
+  const clicks = useRef({ n: 0, at: 0 });
+  const [customUrl, setCustomUrl] = useState('');
+
+  // A imagem carregada vem do processo principal; até chegar, fica o fundo do tema.
+  useEffect(() => {
+    if (settings.lockBackground !== 'custom') return;
+    let url = '';
+    let gone = false;
+    void api.getLockBackground().then((img) => {
+      if (!img || gone) return;
+      url = lockImageUrl(img);
+      setCustomUrl(url);
+    });
+    return () => {
+      gone = true;
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [api, settings.lockBackground]);
+
+  useEffect(() => {
+    if (revealed) input.current?.focus();
+  }, [revealed]);
+
+  function onBackgroundClick() {
+    if (revealed) return;
+    const now = Date.now();
+    const c = clicks.current;
+    c.n = now - c.at > REVEAL_GAP_MS ? 1 : c.n + 1;
+    c.at = now;
+    if (c.n >= LOCK_REVEAL_CLICKS) setRevealed(true);
+  }
 
   useEffect(() => {
     const root = document.getElementById('root');
@@ -82,27 +131,30 @@ export function LockScreen({ api, onUnlocked }: { api: CompilotApi; onUnlocked: 
   }
 
   const left = Math.ceil((waitUntil - now) / 1000);
+  const bg = lockBackgroundStyle(settings.lockBackground, customUrl);
   return createPortal(
-    <div className="lock" role="dialog" aria-modal="true" aria-label="Bloqueado">
-      <form className="lock-card" onSubmit={submit}>
-        <input
-          ref={input}
-          type="password"
-          value={password}
-          onChange={(e) => setPassword(e.target.value)}
-          placeholder="Password"
-          aria-label="Password"
-          autoComplete="off"
-          disabled={busy || waiting}
-          autoFocus
-        />
-        <button type="submit" disabled={busy || waiting || password === ''}>
-          {waiting ? `Espera ${left} s` : 'Desbloquear'}
-        </button>
-        <div className="lock-error" role="alert">
-          {error}
-        </div>
-      </form>
+    <div className={'lock' + (bg ? ' has-bg' : '') + (revealed ? '' : ' hidden-form')} style={bg} role="dialog" aria-modal="true" aria-label="Bloqueado" onClick={onBackgroundClick}>
+      {revealed && (
+        <form className="lock-card" onSubmit={submit}>
+          <input
+            ref={input}
+            type="password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            placeholder="Password"
+            aria-label="Password"
+            autoComplete="off"
+            disabled={busy || waiting}
+            autoFocus
+          />
+          <button type="submit" disabled={busy || waiting || password === ''}>
+            {waiting ? `Espera ${left} s` : 'Desbloquear'}
+          </button>
+          <div className="lock-error" role="alert">
+            {error}
+          </div>
+        </form>
+      )}
     </div>,
     document.body,
   );

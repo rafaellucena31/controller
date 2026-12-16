@@ -19,6 +19,6 @@ const out = await packager({
   asar: true,
   prune: true,
   extraResource: [agent],
-  ignore: [/^\/src/, /^\/dist/, /^\/node_modules/, /^\/build\.mjs$/, /^\/package\.mjs$/, /^\/tsconfig\.json$/, /\.map$/],
+  ignore: [/^\/src/, /^\/dist/, /^\/node_modules/, /^\/build\.mjs$/, /^\/package\.mjs$/, /^\/icons\.mjs$/, /^\/tsconfig\.json$/, /\.map$/],
 });
 console.log('empacotado em', out.join(', '));

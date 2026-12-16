@@ -25,6 +25,8 @@ export interface BrowserDeps {
   log(line: string): void;
   /** Abre a cópia do artefacto guardada no hub (a janela sem rede). */
   openCopy(url: string): void;
+  /** Título da aplicação (das Definições): vai no fim do título da janela. */
+  title(): string;
 }
 
 const PARTITION = 'persist:compilot-browser';
@@ -39,6 +41,7 @@ interface ProxyInfo {
 
 let deps: BrowserDeps;
 let win: BrowserWindow | null = null;
+let pageTitle = ''; // o último título da página aberta
 let view: WebContentsView | null = null;
 let proc: ChildProcess | null = null;
 let proxy: ProxyInfo | null = null;
@@ -248,7 +251,7 @@ export function openBrowser(url?: string): void {
     height: 860,
     minWidth: 520,
     minHeight: 360,
-    title: 'Browser — COMPILOT',
+    title: `Browser — ${deps.title()}`,
     autoHideMenuBar: true,
     backgroundColor: '#15171c',
     webPreferences: {
@@ -323,10 +326,14 @@ export function openBrowser(url?: string): void {
   w.webContents.on('will-navigate', (e) => e.preventDefault());
   w.on('resize', layout);
   w.on('page-title-updated', (e) => e.preventDefault());
-  wc.on('page-title-updated', (_e, title) => w.setTitle(`${title || 'Browser'} — COMPILOT`));
+  wc.on('page-title-updated', (_e, title) => {
+    pageTitle = title;
+    browserTitleChanged();
+  });
   w.on('closed', () => {
     win = null;
     view = null;
+    pageTitle = '';
     pendingUrl = '';
     note = '';
     stopProxy();
@@ -335,6 +342,12 @@ export function openBrowser(url?: string): void {
   void w.loadFile(join(__dirname, 'browser.html'));
   if (url) navigate(url);
   void startProxy();
+}
+
+/** Título da janela: o da página e o da aplicação. Chamado também quando o da aplicação muda. */
+export function browserTitleChanged(): void {
+  if (!win || win.isDestroyed()) return;
+  win.setTitle(`${pageTitle || 'Browser'} — ${deps.title()}`);
 }
 
 /** As definições mudaram: o túnel recomeça com as novas, se a janela estiver aberta. */

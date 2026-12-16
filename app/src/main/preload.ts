@@ -26,6 +26,10 @@ const api: CompilotApi = {
   lock: () => ipcRenderer.invoke('lock:lock'),
   unlock: (password) => ipcRenderer.invoke('lock:unlock', password),
   onLock: (cb) => subscribe<PublicSettings>('lock:changed', cb),
+  getAppearance: () => ipcRenderer.invoke('appearance:get'),
+  getLockBackground: () => ipcRenderer.invoke('appearance:lockBackground'),
+  uploadIcon: () => ipcRenderer.invoke('appearance:uploadIcon'),
+  uploadLockBackground: () => ipcRenderer.invoke('appearance:uploadLockBackground'),
 };
 
 contextBridge.exposeInMainWorld('compilot', api);

@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
-import type { AgentState, CompilotApi, CopilotInfo, Executor, PublicSettings, SettingsPatch } from '../shared';
+import { LOCK_BACKGROUNDS, LOCK_REVEAL_CLICKS, type AgentState, type AppearanceInfo, type CompilotApi, type CopilotInfo, type Executor, type PublicSettings, type SettingsPatch } from '../shared';
 import { AgentClient, type AdminStatus, type AttachResult, type CodexInfo, type HistoryMessage, type LinkStatus, type Plan, type Project, type Session, type TurnResult } from './agent';
 import { settleAgents, toolDetail, toolName, type AgentRun } from './agents';
 import { AgentsBadge, AgentsCtx } from './agents-ui';
 import { EFFORTS, EngineCtx, MAX_ATTACHMENTS, MAX_ATTACH_BYTES, MODELS, MessageView, appendText, applyClaudeEvent, closeReply, fmtSize, fromPhone, replayText, splitForInject, textMsg, tidyPrompt, toBase64, upsertTool, type Att, type Engine, type Msg } from './chat';
 import { CoworkDialog, IconPeople, type Share, type ShareList } from './coworking';
-import { IconLock, LockScreen } from './lock';
+import { IconLock, LockScreen, lockBackgroundStyle, lockImageUrl } from './lock';
 import { PlansView } from './plans';
 import './styles.css';
 
@@ -18,6 +18,8 @@ declare global {
 const api = window.compilot;
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+/** A mensagem de um erro vindo do processo principal, sem o prefixo do Electron. */
+const cleanErr = (e: unknown) => errText(e).replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
 
 // ---------------------------------------------------------------- opções
 
@@ -634,9 +636,63 @@ function SettingsModal(props: {
   const [lockRepeat, setLockRepeat] = useState('');
   const [lockRemove, setLockRemove] = useState(false);
   const [autoLock, setAutoLock] = useState(String(s.autoLockMinutes ?? 0));
+  // Aparência. As imagens carregadas aqui só passam a valer ao guardar.
+  const [windowTitle, setWindowTitle] = useState(s.windowTitle ?? '');
+  const [appIcon, setAppIcon] = useState(s.appIcon || 'compilot');
+  const [lockBackground, setLockBackground] = useState(s.lockBackground ?? '');
+  const [lockHideForm, setLockHideForm] = useState(!!s.lockHideForm);
+  const [look, setLook] = useState<AppearanceInfo | null>(null);
+  const [iconUploaded, setIconUploaded] = useState(''); // PNG (data URL) carregado nesta janela
+  const [lockUrl, setLockUrl] = useState(''); // a imagem de fundo: a guardada ou a carregada agora
+  const [lockUploaded, setLockUploaded] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
 
+  useEffect(() => {
+    let url = '';
+    let gone = false;
+    api.getAppearance().then((a) => !gone && setLook(a), (err) => !gone && setError(cleanErr(err)));
+    void api.getLockBackground().then((img) => {
+      if (!img || gone) return;
+      url = lockImageUrl(img);
+      setLockUrl(url);
+    });
+    return () => {
+      gone = true;
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, []);
+
+  // O URL de uma imagem carregada agora é largado quando outra a substitui, ou ao fechar.
+  useEffect(() => {
+    if (!lockUploaded || !lockUrl) return;
+    return () => URL.revokeObjectURL(lockUrl);
+  }, [lockUploaded, lockUrl]);
+
+  async function uploadIcon() {
+    try {
+      const png = await api.uploadIcon();
+      if (!png) return;
+      setIconUploaded(png);
+      setAppIcon('custom');
+    } catch (err) {
+      setError(cleanErr(err));
+    }
+  }
+
+  async function uploadLock() {
+    try {
+      const img = await api.uploadLockBackground();
+      if (!img) return;
+      setLockUrl(lockImageUrl(img));
+      setLockUploaded(true);
+      setLockBackground('custom');
+    } catch (err) {
+      setError(cleanErr(err));
+    }
+  }
+
+  const customIcon = iconUploaded || look?.customIcon || '';
   const urlOk = /^wss?:\/\/[^\s/]+/i.test(relayUrl.trim());
   const instanceOk = /^[A-Za-z0-9-]{8,64}$/.test(instanceId.trim());
 
@@ -650,7 +706,7 @@ function SettingsModal(props: {
       const v = await api.readSecretFile();
       if (v) set(v);
     } catch (err) {
-      setError(errText(err).replace(/^Error invoking remote method '[^']+': (Error: )?/, ''));
+      setError(cleanErr(err));
     }
   }
 
@@ -683,6 +739,12 @@ function SettingsModal(props: {
       if (lockChange) await api.setLockPassword(lockCurrent, lockRemove ? '' : lockNext);
       await props.onSave({
         autoLockMinutes: Number(autoLock) || 0,
+        windowTitle,
+        appIcon,
+        appIconUploaded: appIcon === 'custom' && iconUploaded !== '' ? true : undefined,
+        lockBackground,
+        lockBackgroundUploaded: lockBackground === 'custom' && lockUploaded ? true : undefined,
+        lockHideForm,
         instanceId: instanceId.trim(),
         sessionPrefix,
         defaultModel,
@@ -701,7 +763,7 @@ function SettingsModal(props: {
       });
       props.onClose();
     } catch (err) {
-      setError(errText(err).replace(/^Error invoking remote method '[^']+': (Error: )?/, ''));
+      setError(cleanErr(err));
       setSaving(false);
     }
   }
@@ -835,6 +897,48 @@ function SettingsModal(props: {
             </label>
           )}
         </div>
+
+        <h3>Aparência</h3>
+        <p className="hint">O título e o ícone valem para as janelas do COMPILOT e para o ícone ao pé do relógio. O fundo é o do ecrã de bloqueio.</p>
+        <label>
+          Título da janela
+          <input value={windowTitle} onChange={(e) => setWindowTitle(e.target.value)} placeholder="COMPILOT" maxLength={60} spellCheck={false} />
+        </label>
+        <div className="label-row look-label">
+          <span>Ícone</span>
+          <button type="button" className="link" onClick={uploadIcon}>
+            carregar imagem…
+          </button>
+        </div>
+        <div className="look-grid" role="radiogroup" aria-label="Ícone">
+          {(look?.icons ?? []).map((i) => (
+            <button key={i.id} type="button" role="radio" aria-checked={appIcon === i.id} className={'look-pick' + (appIcon === i.id ? ' on' : '')} onClick={() => setAppIcon(i.id)} title={i.label}>
+              <img src={i.dataUrl} alt="" />
+            </button>
+          ))}
+          {customIcon && (
+            <button type="button" role="radio" aria-checked={appIcon === 'custom'} className={'look-pick' + (appIcon === 'custom' ? ' on' : '')} onClick={() => setAppIcon('custom')} title="A imagem carregada">
+              <img src={customIcon} alt="" />
+            </button>
+          )}
+        </div>
+        <div className="label-row look-label">
+          <span>Fundo do ecrã de bloqueio</span>
+          <button type="button" className="link" onClick={uploadLock}>
+            carregar imagem…
+          </button>
+        </div>
+        <div className="look-grid" role="radiogroup" aria-label="Fundo do ecrã de bloqueio">
+          {[{ id: '', label: 'O do tema' }, ...LOCK_BACKGROUNDS, ...(lockUrl ? [{ id: 'custom', label: 'A imagem carregada' }] : [])].map((b) => (
+            <button key={b.id || 'tema'} type="button" role="radio" aria-checked={lockBackground === b.id} className={'look-pick wide' + (lockBackground === b.id ? ' on' : '')} onClick={() => setLockBackground(b.id)} title={b.label}>
+              <span className="look-swatch" style={lockBackgroundStyle(b.id, lockUrl)} />
+            </button>
+          ))}
+        </div>
+        <label className="check">
+          <input type="checkbox" checked={lockHideForm} onChange={(e) => setLockHideForm(e.target.checked)} />
+          Esconder a caixa da password: aparece com {LOCK_REVEAL_CLICKS} cliques seguidos no fundo
+        </label>
 
         <h3>Pastas de projeto nesta máquina</h3>
         <p className="hint">São pontos de partida, não limites: a primeira é a pasta por omissão de um projeto, e escolhes a de cada projeto no cabeçalho da conversa. A partir dela o COMPILOT pode ir a qualquer pasta desta máquina. Em «Bypass permissions» pode alterar ficheiros e correr comandos; em «Só leitura» e «Plan mode» só lê.</p>
@@ -2731,7 +2835,7 @@ function App() {
         <CoworkDialog client={client} session={session.id} title={session.title} list={cowork} owner={shareOwner(session)} onClose={() => setShowCowork(false)} note={note} fail={fail} />
       )}
       {showSettings && settings && <SettingsModal settings={settings} copilot={copilot} onSave={saveSettings} onClose={() => setShowSettings(false)} />}
-      {settings?.locked && <LockScreen api={api} onUnlocked={setSettings} />}
+      {settings?.locked && <LockScreen api={api} settings={settings} onUnlocked={setSettings} />}
     </div>
   );
 }

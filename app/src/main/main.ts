@@ -4,15 +4,15 @@
 // O agent arranca com a app, mas NÃO se liga ao relay: é a interface que o pede,
 // quando o utilizador carrega em "Ligar" ou, ao abrir, se ficou ligada e com
 // conversas em controlo remoto.
-import { app, BrowserWindow, dialog, ipcMain, powerMonitor, protocol, safeStorage, session } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, powerMonitor, protocol, safeStorage, session, Tray, type NativeImage } from 'electron';
 import { spawn, execFile, type ChildProcess } from 'node:child_process';
 import { randomBytes, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto';
 import { accessSync, appendFileSync, closeSync, constants, existsSync, ftruncateSync, mkdirSync, openSync, readFileSync, renameSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { browserSettingsChanged, initBrowser, openBrowser, stopBrowser } from './browser';
-import type { AgentState, ArtifactPayload, CopilotInfo, Executor, PublicSettings, SettingsPatch, UnlockResult } from '../shared';
+import { browserSettingsChanged, browserTitleChanged, initBrowser, openBrowser, stopBrowser } from './browser';
+import { ICON_PRESETS, LOCK_BACKGROUNDS, type AgentState, type AppearanceInfo, type ArtifactPayload, type CopilotInfo, type Executor, type LockImage, type PublicSettings, type SettingsPatch, type UnlockResult } from '../shared';
 
 interface StoredSettings {
   relayUrl: string;
@@ -41,6 +41,11 @@ interface StoredSettings {
   locked: boolean;
   /** Minutos sem ninguém ao computador até bloquear sozinho (0 = nunca). */
   autoLockMinutes: number;
+  /** Aparência: ver a secção «aparência» e PublicSettings. */
+  windowTitle: string;
+  appIcon: string;
+  lockBackground: string;
+  lockHideForm: boolean;
 }
 
 const defaults: StoredSettings = {
@@ -59,6 +64,10 @@ const defaults: StoredSettings = {
   defaultEffort: '',
   locked: false,
   autoLockMinutes: 0,
+  windowTitle: '',
+  appIcon: 'compilot',
+  lockBackground: '',
+  lockHideForm: false,
 };
 
 /** O que o hub aceita (internal/hub/hub.go: modelRe e efforts). */
@@ -93,6 +102,11 @@ function loadSettings(): void {
     // Com password de bloqueio, a app abre sempre bloqueada.
     settings.locked = !!settings.lockHash;
     settings.autoLockMinutes = clampAutoLock(settings.autoLockMinutes);
+    if (typeof settings.windowTitle !== 'string') settings.windowTitle = '';
+    settings.windowTitle = [...settings.windowTitle.replace(/\s+/g, ' ').trim()].slice(0, MAX_TITLE).join('');
+    if (settings.appIcon !== 'custom' && !ICON_PRESETS.some((i) => i.id === settings.appIcon)) settings.appIcon = defaults.appIcon;
+    if (!validLockBackground(settings.lockBackground)) settings.lockBackground = '';
+    settings.lockHideForm = settings.lockHideForm === true;
   } catch {
     settings = { ...defaults };
   }
@@ -277,6 +291,7 @@ function setLocked(on: boolean): void {
     hiddenByLock.clear();
   }
   win?.webContents.send('lock:changed', publicSettings());
+  if (tray) updateTray(); // «Bloquear» só com a app desbloqueada
 }
 
 /** Bloqueia sozinho: o Windows foi bloqueado, ou ninguém mexe no computador há tempo suficiente. */
@@ -284,7 +299,159 @@ function autoLock(): void {
   if (!settings.locked && settings.lockHash && settings.autoLockMinutes > 0) setLocked(true);
 }
 
+// ---------------------------------------------------------------- aparência
+//
+// O título das janelas, o ícone (da janela e da bandeja) e o fundo do ecrã de
+// bloqueio. Os ícones que vêm com a app estão em assets/icons (feitos por
+// icons.mjs). As imagens que o utilizador carrega ficam em
+// %APPDATA%\COMPILOT\appearance, primeiro num ficheiro «.new» que só passa a
+// valer quando as Definições são guardadas: Cancelar deixa tudo como estava.
+
+const MAX_TITLE = 60;
+const MAX_ICON_BYTES = 5 * 1024 * 1024;
+const MAX_LOCK_BYTES = 10 * 1024 * 1024;
+const ICON_SIDE = 256;
+const appearanceDir = () => join(app.getPath('userData'), 'appearance');
+const iconFile = () => join(appearanceDir(), 'icon.png');
+const lockFile = () => join(appearanceDir(), 'lock-background');
+const staged = (file: string) => file + '.new';
+const presetFile = (id: string) => join(app.getAppPath(), 'assets', 'icons', `${id}.png`);
+
+const appTitle = () => settings.windowTitle || 'COMPILOT';
+
+function validLockBackground(v: unknown): v is string {
+  return v === '' || v === 'custom' || LOCK_BACKGROUNDS.some((b) => b.id === v);
+}
+
+let iconCache: NativeImage | null = null;
+
+/** O ícone escolhido. Sem a imagem carregada (apagada à mão), vale o da app. */
+function appIconImage(): NativeImage {
+  if (iconCache) return iconCache;
+  let img: NativeImage | null = null;
+  // readFileSync, e não nativeImage.createFromPath: só o fs lê de dentro do app.asar.
+  const load = (file: string) => {
+    try {
+      const i = nativeImage.createFromBuffer(readFileSync(file));
+      return i.isEmpty() ? null : i;
+    } catch {
+      return null;
+    }
+  };
+  if (settings.appIcon === 'custom') img = load(iconFile());
+  if (!img && settings.appIcon !== 'custom') img = load(presetFile(settings.appIcon));
+  img ??= load(presetFile(defaults.appIcon)) ?? nativeImage.createEmpty();
+  iconCache = img;
+  return img;
+}
+
+/** A bandeja usa 16 px (24 e 32 com o ecrã ampliado): reduzido aqui, fica mais nítido. */
+function trayImage(src: NativeImage): NativeImage {
+  if (src.isEmpty()) return src;
+  const out = nativeImage.createEmpty();
+  for (const [scaleFactor, px] of [[1, 16], [1.5, 24], [2, 32]] as const) {
+    out.addRepresentation({ scaleFactor, buffer: src.resize({ width: px, height: px, quality: 'best' }).toPNG() });
+  }
+  return out;
+}
+
+let tray: Tray | null = null;
+
+function showMain(): void {
+  if (!win) return;
+  if (win.isMinimized()) win.restore();
+  if (!win.isVisible()) win.show();
+  win.focus();
+}
+
+/** Cria a bandeja, ou acerta-a com as definições (ícone, título, «Bloquear»). */
+function updateTray(): void {
+  const img = trayImage(appIconImage());
+  if (!tray) {
+    tray = new Tray(img);
+    tray.on('click', showMain);
+  } else {
+    tray.setImage(img);
+  }
+  tray.setToolTip(appTitle());
+  tray.setContextMenu(
+    Menu.buildFromTemplate([
+      { label: 'Abrir', click: showMain },
+      {
+        label: 'Bloquear',
+        enabled: !!settings.lockHash && !settings.locked,
+        click: () => {
+          if (settings.lockHash && !settings.locked) setLocked(true);
+        },
+      },
+      { type: 'separator' },
+      { label: 'Sair', click: () => app.quit() },
+    ]),
+  );
+}
+
+/** win.setIcon só existe no Windows e no Linux; no macOS o ícone é o da app. */
+function setWindowIcon(w: BrowserWindow, icon: NativeImage): void {
+  if (process.platform !== 'darwin' && !w.isDestroyed()) w.setIcon(icon);
+}
+
+/** Aplica o título e o ícone a todas as janelas abertas e à bandeja. */
+function applyAppearance(): void {
+  iconCache = null;
+  const icon = appIconImage();
+  for (const w of BrowserWindow.getAllWindows()) setWindowIcon(w, icon);
+  win?.setTitle(appTitle());
+  for (const v of viewers.values()) if (!v.win.isDestroyed()) v.win.setTitle(viewerTitle(v.payload));
+  browserTitleChanged();
+  updateTray();
+}
+
+/** Tipo da imagem, pelos primeiros bytes (a extensão do ficheiro pode mentir). Sem SVG: pode levar código. */
+function imageMime(b: Buffer): string | null {
+  if (b.length >= 8 && b.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return 'image/png';
+  if (b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'image/jpeg';
+  if (b.length >= 12 && b.toString('latin1', 0, 4) === 'RIFF' && b.toString('latin1', 8, 12) === 'WEBP') return 'image/webp';
+  if (b.length >= 6 && /^GIF8[79]a$/.test(b.toString('latin1', 0, 6))) return 'image/gif';
+  return null;
+}
+
+/** Reduz a imagem a ICON_SIDE no lado maior e põe-na num quadrado transparente: o Windows estica os ícones que não são quadrados. */
+function iconFromImage(src: NativeImage): NativeImage {
+  let img = src;
+  const { width, height } = img.getSize();
+  const k = ICON_SIDE / Math.max(width, height);
+  if (k < 1) img = img.resize({ width: Math.max(1, Math.round(width * k)), height: Math.max(1, Math.round(height * k)), quality: 'best' });
+  const { width: w, height: h } = img.getSize();
+  if (w === h) return img;
+  const bitmap = img.toBitmap(); // BGRA, linha a linha
+  if (bitmap.length !== w * h * 4) return img; // formato inesperado: fica como está
+  const side = Math.max(w, h);
+  const out = Buffer.alloc(side * side * 4); // transparente
+  const ox = Math.floor((side - w) / 2);
+  const oy = Math.floor((side - h) / 2);
+  for (let y = 0; y < h; y++) bitmap.copy(out, ((y + oy) * side + ox) * 4, y * w * 4, (y + 1) * w * 4);
+  return nativeImage.createFromBitmap(out, { width: side, height: side });
+}
+
+async function pickImage(title: string, extensions: string[]): Promise<string | null> {
+  if (!win) return null;
+  const r = await dialog.showOpenDialog(win, { title, properties: ['openFile'], filters: [{ name: 'Imagens', extensions }] });
+  return r.canceled || !r.filePaths.length ? null : r.filePaths[0];
+}
+
+function readLockImage(file: string): LockImage | null {
+  try {
+    const data = readFileSync(file);
+    const mime = imageMime(data);
+    return mime ? { mime, data: data.toString('base64') } : null;
+  } catch {
+    return null;
+  }
+}
+
 function applyPatch(p: SettingsPatch): void {
+  // A aparência é conferida antes de mudar o resto: se falhar, nada muda.
+  const commitAppearance = checkAppearancePatch(p);
   const str = (v: unknown, cur: string) => (typeof v === 'string' ? v.trim() : cur);
   settings.relayUrl = str(p.relayUrl, settings.relayUrl);
   settings.relayRoom = str(p.relayRoom, settings.relayRoom) || defaults.relayRoom;
@@ -327,6 +494,42 @@ function applyPatch(p: SettingsPatch): void {
     if (p.relayToken) settings.tokenEnc = encrypt(p.relayToken.trim());
     if (p.linkPassword) settings.passwordEnc = encrypt(p.linkPassword.trim());
   }
+  commitAppearance();
+}
+
+/**
+ * Confere a parte da aparência sem mexer em nada, e devolve o que a aplica
+ * (troca os ficheiros carregados e muda as definições).
+ */
+function checkAppearancePatch(p: SettingsPatch): () => void {
+  const title = typeof p.windowTitle === 'string' ? p.windowTitle.replace(/\s+/g, ' ').trim() : settings.windowTitle;
+  if ([...title].length > MAX_TITLE) throw new Error(`O título da janela tem no máximo ${MAX_TITLE} caracteres.`);
+  const icon = typeof p.appIcon === 'string' ? p.appIcon : settings.appIcon;
+  if (icon !== 'custom' && !ICON_PRESETS.some((i) => i.id === icon)) throw new Error('Esse ícone não existe.');
+  const lockBg = typeof p.lockBackground === 'string' ? p.lockBackground : settings.lockBackground;
+  if (!validLockBackground(lockBg)) throw new Error('Esse fundo do bloqueio não existe.');
+  // Uma imagem carregada agora vale só se for a escolhida. Sem o «.new», já foi
+  // trocada por um Guardar anterior que falhou depois (no relay do servidor):
+  // vale a que lá está. Já escolhida antes e apagada à mão, não impede de
+  // guardar o resto: fica o ícone (ou o fundo) da app.
+  const iconUp = icon === 'custom' && p.appIconUploaded === true;
+  const lockUp = lockBg === 'custom' && p.lockBackgroundUploaded === true;
+  const iconNew = iconUp && existsSync(staged(iconFile()));
+  const lockNew = lockUp && existsSync(staged(lockFile()));
+  if (icon === 'custom' && (iconUp || settings.appIcon !== 'custom') && !iconNew && !existsSync(iconFile())) {
+    throw new Error('Carrega primeiro uma imagem para o ícone.');
+  }
+  if (lockBg === 'custom' && (lockUp || settings.lockBackground !== 'custom') && !lockNew && !existsSync(lockFile())) {
+    throw new Error('Carrega primeiro uma imagem para o fundo do bloqueio.');
+  }
+  return () => {
+    if (iconNew) renameSync(staged(iconFile()), iconFile());
+    if (lockNew) renameSync(staged(lockFile()), lockFile());
+    settings.windowTitle = title;
+    settings.appIcon = icon;
+    settings.lockBackground = lockBg;
+    if (typeof p.lockHideForm === 'boolean') settings.lockHideForm = p.lockHideForm;
+  };
 }
 
 function agentPath(): string {
@@ -515,7 +718,7 @@ function viewerSession() {
 /** Título da janela da cópia: diz que é uma cópia e como a atualizar. */
 function viewerTitle(a: ArtifactPayload): string {
   const where = a.source === 'fetch' ? 'cópia buscada ao claude.ai' : 'cópia guardada no hub';
-  return `${a.title || 'Artefacto'} — ${where} (F5 atualiza) — COMPILOT`;
+  return `${a.title || 'Artefacto'} — ${where} (F5 atualiza) — ${appTitle()}`;
 }
 
 function showArtifact(a: ArtifactPayload): void {
@@ -575,7 +778,8 @@ function createWindow(): void {
     minWidth: 820,
     minHeight: 520,
     backgroundColor: '#15171c',
-    title: 'COMPILOT',
+    title: appTitle(),
+    icon: appIconImage(),
     autoHideMenuBar: true,
     // Só aparece depois de «win» estar atribuída: ao abrir bloqueado, o bloqueio
     // esconde todas as janelas que não sejam esta.
@@ -588,6 +792,8 @@ function createWindow(): void {
     },
   });
   win.removeMenu();
+  // O título é o das Definições, não o <title> da página.
+  win.on('page-title-updated', (e) => e.preventDefault());
   win.show();
   win.loadFile(join(__dirname, 'index.html'));
   // Ligações nas respostas do Claude (artefactos incluídos) abrem no browser
@@ -630,6 +836,7 @@ if (!app.requestSingleInstanceLock()) {
         settings.lockHash = hashLock(pw);
       }
       saveSettings();
+      if (tray) updateTray();
       return publicSettings();
     });
     ipcMain.handle('lock:lock', () => {
@@ -652,6 +859,7 @@ if (!app.requestSingleInstanceLock()) {
     });
     // Uma janela que apareça com o COMPILOT bloqueado fica escondida até ao desbloqueio.
     app.on('browser-window-created', (_e, w) => {
+      setWindowIcon(w, appIconImage());
       w.on('show', () => {
         if (settings.locked) hideForLock(w);
       });
@@ -669,7 +877,7 @@ if (!app.requestSingleInstanceLock()) {
       // que a interface mostra), o prefixo (a interface manda-o ao agent) e o
       // modelo e esforço por omissão (vão em cada pedido) mudam sem desligar do relay.
       const agentView = () => {
-        const { roots, sessionPrefix, defaultModel, defaultEffort, lockHash, locked, autoLockMinutes, serverRelay, serverRoom, ...rest } = settings;
+        const { roots, sessionPrefix, defaultModel, defaultEffort, lockHash, locked, autoLockMinutes, serverRelay, serverRoom, windowTitle, appIcon, lockBackground, lockHideForm, ...rest } = settings;
         return JSON.stringify(rest);
       };
       const before = agentView();
@@ -690,6 +898,7 @@ if (!app.requestSingleInstanceLock()) {
         }
       }
       saveSettings();
+      applyAppearance();
       if (!agentState.running || agentView() !== before) {
         await startAgent(); // as definições só valem num agent novo; a ligação ao relay cai
         browserSettingsChanged();
@@ -730,6 +939,7 @@ if (!app.requestSingleInstanceLock()) {
       linkArgs,
       log: pushLog,
       openCopy: (url) => toMain('artifact:open', url),
+      title: appTitle,
     });
     // Bloqueado, nada abre: nem o browser nem a janela de um artefacto que acabe de ser publicado.
     ipcMain.handle('browser:open', (_e, url?: string) => {
@@ -739,12 +949,62 @@ if (!app.requestSingleInstanceLock()) {
       if (!settings.locked) showArtifact(a);
     });
 
+    ipcMain.handle('appearance:get', (): AppearanceInfo => {
+      if (settings.locked) throw new Error('O COMPILOT está bloqueado.');
+      const dataUrl = (file: string) => `data:image/png;base64,${readFileSync(file).toString('base64')}`;
+      const icons = ICON_PRESETS.flatMap((p) => {
+        try {
+          return [{ ...p, dataUrl: dataUrl(presetFile(p.id)) }];
+        } catch {
+          return [];
+        }
+      });
+      let customIcon = '';
+      try {
+        customIcon = dataUrl(iconFile());
+      } catch {
+        // nenhum carregado
+      }
+      return { icons, customIcon };
+    });
+    // Também bloqueado: é o ecrã de bloqueio que a mostra.
+    ipcMain.handle('appearance:lockBackground', () => readLockImage(lockFile()));
+    ipcMain.handle('appearance:uploadIcon', async () => {
+      if (settings.locked) throw new Error('O COMPILOT está bloqueado.');
+      const file = await pickImage('Imagem para o ícone', ['png', 'jpg', 'jpeg', 'ico']);
+      if (!file) return null;
+      if (statSync(file).size > MAX_ICON_BYTES) throw new Error('A imagem do ícone tem no máximo 5 MB.');
+      const img = nativeImage.createFromPath(file);
+      if (img.isEmpty()) throw new Error('Não consigo ler essa imagem: use PNG, JPEG ou ICO.');
+      const { width, height } = img.getSize();
+      if (Math.min(width, height) < 16) throw new Error('A imagem do ícone tem de ter pelo menos 16×16 píxeis.');
+      const png = iconFromImage(img).toPNG();
+      mkdirSync(appearanceDir(), { recursive: true });
+      writeFileSync(staged(iconFile()), png);
+      return `data:image/png;base64,${png.toString('base64')}`;
+    });
+    ipcMain.handle('appearance:uploadLockBackground', async () => {
+      if (settings.locked) throw new Error('O COMPILOT está bloqueado.');
+      const file = await pickImage('Imagem de fundo do ecrã de bloqueio', ['png', 'jpg', 'jpeg', 'webp', 'gif']);
+      if (!file) return null;
+      if (statSync(file).size > MAX_LOCK_BYTES) throw new Error('A imagem de fundo tem no máximo 10 MB.');
+      const data = readFileSync(file);
+      const mime = imageMime(data);
+      if (!mime) throw new Error('Essa imagem não é PNG, JPEG, WebP nem GIF.');
+      mkdirSync(appearanceDir(), { recursive: true });
+      writeFileSync(staged(lockFile()), data);
+      return { mime, data: data.toString('base64') };
+    });
+
     createWindow();
+    updateTray();
     void startAgent();
   });
 
   app.on('window-all-closed', () => app.quit());
   app.on('before-quit', () => {
+    tray?.destroy();
+    tray = null;
     stopAgent();
     stopBrowser();
   });

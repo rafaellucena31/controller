@@ -1801,3 +1801,60 @@ button.lock-btn {
   flex: none;
   max-width: 240px;
 }
+
+/* ---------------------------------------------------------------- aparência */
+.modal .look-label {
+  font-size: 13px;
+  color: var(--muted);
+  margin: 4px 0 6px;
+}
+.look-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.look-pick {
+  width: 52px;
+  height: 52px;
+  padding: 5px;
+  border-radius: 10px;
+  border: 2px solid transparent;
+  background: var(--bg);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.look-pick:hover {
+  border-color: var(--line);
+}
+.look-pick.on {
+  border-color: var(--accent);
+}
+.look-pick img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.look-pick.wide {
+  width: 76px;
+}
+.look-swatch {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: 6px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+}
+/* Com um fundo escolhido, a caixa da password ganha um painel por baixo, para se ler. */
+.lock.has-bg .lock-card {
+  background: rgba(21, 23, 28, 0.82);
+  padding: 20px;
+  border-radius: 12px;
+  backdrop-filter: blur(6px);
+}
+.lock.hidden-form {
+  cursor: default;
+}

@@ -12,7 +12,7 @@ import { homedir, hostname } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { browserSettingsChanged, browserTitleChanged, initBrowser, openBrowser, stopBrowser } from './browser';
-import { ICON_PRESETS, LOCK_BACKGROUNDS, type AgentState, type AppearanceInfo, type ArtifactPayload, type CopilotInfo, type Executor, type LockImage, type PublicSettings, type SettingsPatch, type UnlockResult } from '../shared';
+import { ICON_PRESETS, LOCK_BACKGROUNDS, NOTIFY_SOUNDS, type AgentState, type AppearanceInfo, type ArtifactPayload, type CopilotInfo, type Executor, type LockImage, type PublicSettings, type SettingsPatch, type UnlockResult } from '../shared';
 
 interface StoredSettings {
   relayUrl: string;
@@ -46,6 +46,10 @@ interface StoredSettings {
   appIcon: string;
   lockBackground: string;
   lockHideForm: boolean;
+  /** Aviso sonoro de pedido respondido: ver PublicSettings. */
+  notifySound: string;
+  notifyOnlyAway: boolean;
+  notifyVolume: number;
 }
 
 const defaults: StoredSettings = {
@@ -68,6 +72,9 @@ const defaults: StoredSettings = {
   appIcon: 'compilot',
   lockBackground: '',
   lockHideForm: false,
+  notifySound: '',
+  notifyOnlyAway: false,
+  notifyVolume: 50,
 };
 
 /** O que o hub aceita (internal/hub/hub.go: modelRe e efforts). */
@@ -107,6 +114,9 @@ function loadSettings(): void {
     if (settings.appIcon !== 'custom' && !ICON_PRESETS.some((i) => i.id === settings.appIcon)) settings.appIcon = defaults.appIcon;
     if (!validLockBackground(settings.lockBackground)) settings.lockBackground = '';
     settings.lockHideForm = settings.lockHideForm === true;
+    if (!validNotifySound(settings.notifySound)) settings.notifySound = '';
+    settings.notifyOnlyAway = settings.notifyOnlyAway === true;
+    settings.notifyVolume = clampVolume(settings.notifyVolume);
   } catch {
     settings = { ...defaults };
   }
@@ -319,6 +329,14 @@ const presetFile = (id: string) => join(app.getAppPath(), 'assets', 'icons', `${
 
 const appTitle = () => settings.windowTitle || 'COMPILOT';
 
+function validNotifySound(v: unknown): v is string {
+  return v === '' || NOTIFY_SOUNDS.some((n) => n.id === v);
+}
+
+function clampVolume(v: unknown): number {
+  return typeof v === 'number' && Number.isFinite(v) ? Math.min(100, Math.max(1, Math.round(v))) : defaults.notifyVolume;
+}
+
 function validLockBackground(v: unknown): v is string {
   return v === '' || v === 'custom' || LOCK_BACKGROUNDS.some((b) => b.id === v);
 }
@@ -508,6 +526,8 @@ function checkAppearancePatch(p: SettingsPatch): () => void {
   if (icon !== 'custom' && !ICON_PRESETS.some((i) => i.id === icon)) throw new Error('Esse ícone não existe.');
   const lockBg = typeof p.lockBackground === 'string' ? p.lockBackground : settings.lockBackground;
   if (!validLockBackground(lockBg)) throw new Error('Esse fundo do bloqueio não existe.');
+  const sound = typeof p.notifySound === 'string' ? p.notifySound : settings.notifySound;
+  if (!validNotifySound(sound)) throw new Error('Esse som não existe.');
   // Uma imagem carregada agora vale só se for a escolhida. Sem o «.new», já foi
   // trocada por um Guardar anterior que falhou depois (no relay do servidor):
   // vale a que lá está. Já escolhida antes e apagada à mão, não impede de
@@ -529,6 +549,9 @@ function checkAppearancePatch(p: SettingsPatch): () => void {
     settings.appIcon = icon;
     settings.lockBackground = lockBg;
     if (typeof p.lockHideForm === 'boolean') settings.lockHideForm = p.lockHideForm;
+    settings.notifySound = sound;
+    if (typeof p.notifyOnlyAway === 'boolean') settings.notifyOnlyAway = p.notifyOnlyAway;
+    if (p.notifyVolume !== undefined) settings.notifyVolume = clampVolume(p.notifyVolume);
   };
 }
 
@@ -877,7 +900,7 @@ if (!app.requestSingleInstanceLock()) {
       // que a interface mostra), o prefixo (a interface manda-o ao agent) e o
       // modelo e esforço por omissão (vão em cada pedido) mudam sem desligar do relay.
       const agentView = () => {
-        const { roots, sessionPrefix, defaultModel, defaultEffort, lockHash, locked, autoLockMinutes, serverRelay, serverRoom, windowTitle, appIcon, lockBackground, lockHideForm, ...rest } = settings;
+        const { roots, sessionPrefix, defaultModel, defaultEffort, lockHash, locked, autoLockMinutes, serverRelay, serverRoom, windowTitle, appIcon, lockBackground, lockHideForm, notifySound, notifyOnlyAway, notifyVolume, ...rest } = settings;
         return JSON.stringify(rest);
       };
       const before = agentView();

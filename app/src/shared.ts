@@ -47,6 +47,12 @@ export interface PublicSettings {
   lockBackground: string;
   /** Bloqueado, a caixa da password só aparece depois de LOCK_REVEAL_CLICKS cliques no fundo. */
   lockHideForm: boolean;
+  /** Som quando um pedido é respondido: '' (nenhum) ou um id de NOTIFY_SOUNDS. */
+  notifySound: string;
+  /** Com som: só toca quando a janela do COMPILOT não está em primeiro plano. */
+  notifyOnlyAway: boolean;
+  /** Volume do aviso, 1 a 100. */
+  notifyVolume: number;
 }
 
 /** Ícones que vêm com a app: app/assets/icons/<id>.png, feitos por app/icons.mjs. */
@@ -69,6 +75,13 @@ export const LOCK_BACKGROUNDS: readonly { id: string; label: string; css: string
   { id: 'ember', label: 'Brasa', css: 'linear-gradient(135deg, #3a0d0d 0%, #8e2b0b 55%, #d35400 100%)' },
   { id: 'dots', label: 'Pontos', css: 'radial-gradient(#ffffff1f 1.5px, transparent 1.5px) 0 0 / 22px 22px, #0f172a' },
   { id: 'grid', label: 'Grelha', css: 'linear-gradient(#ffffff12 1px, transparent 1px) 0 0 / 28px 28px, linear-gradient(90deg, #ffffff12 1px, transparent 1px) 0 0 / 28px 28px, #111827' },
+];
+
+/** Sons do aviso de pedido respondido: discretos (curtos e baixos), feitos na hora com Web Audio, sem ficheiros. */
+export const NOTIFY_SOUNDS: readonly { id: string; label: string }[] = [
+  { id: 'soft', label: 'Suave' },
+  { id: 'drop', label: 'Gota' },
+  { id: 'chime', label: 'Sino baixo' },
 ];
 
 /** Cliques seguidos no fundo do ecrã de bloqueio que mostram a caixa da password (com lockHideForm). */
@@ -128,6 +141,9 @@ export interface SettingsPatch {
   /** Passa a valer a imagem de fundo carregada com uploadLockBackground (só com lockBackground 'custom'). */
   lockBackgroundUploaded?: boolean;
   lockHideForm?: boolean;
+  notifySound?: string;
+  notifyOnlyAway?: boolean;
+  notifyVolume?: number;
   relayToken?: string;
   linkPassword?: string;
 }

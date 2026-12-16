@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
-import { LOCK_BACKGROUNDS, LOCK_REVEAL_CLICKS, type AgentState, type AppearanceInfo, type CompilotApi, type CopilotInfo, type Executor, type PublicSettings, type SettingsPatch } from '../shared';
+import { LOCK_BACKGROUNDS, LOCK_REVEAL_CLICKS, NOTIFY_SOUNDS, type AgentState, type AppearanceInfo, type CompilotApi, type CopilotInfo, type Executor, type PublicSettings, type SettingsPatch } from '../shared';
 import { AgentClient, type AdminStatus, type AttachResult, type CodexInfo, type HistoryMessage, type LinkStatus, type Plan, type Project, type Session, type TurnResult } from './agent';
 import { settleAgents, toolDetail, toolName, type AgentRun } from './agents';
 import { AgentsBadge, AgentsCtx } from './agents-ui';
@@ -8,6 +8,7 @@ import { EFFORTS, EngineCtx, MAX_ATTACHMENTS, MAX_ATTACH_BYTES, MODELS, MessageV
 import { CoworkDialog, IconPeople, type Share, type ShareList } from './coworking';
 import { IconLock, LockScreen, lockBackgroundStyle, lockImageUrl } from './lock';
 import { PlansView } from './plans';
+import { playNotifySound } from './sound';
 import './styles.css';
 
 declare global {
@@ -641,6 +642,9 @@ function SettingsModal(props: {
   const [appIcon, setAppIcon] = useState(s.appIcon || 'compilot');
   const [lockBackground, setLockBackground] = useState(s.lockBackground ?? '');
   const [lockHideForm, setLockHideForm] = useState(!!s.lockHideForm);
+  const [notifySound, setNotifySound] = useState(s.notifySound ?? '');
+  const [notifyOnlyAway, setNotifyOnlyAway] = useState(!!s.notifyOnlyAway);
+  const [notifyVolume, setNotifyVolume] = useState(s.notifyVolume ?? 50);
   const [look, setLook] = useState<AppearanceInfo | null>(null);
   const [iconUploaded, setIconUploaded] = useState(''); // PNG (data URL) carregado nesta janela
   const [lockUrl, setLockUrl] = useState(''); // a imagem de fundo: a guardada ou a carregada agora
@@ -745,6 +749,9 @@ function SettingsModal(props: {
         lockBackground,
         lockBackgroundUploaded: lockBackground === 'custom' && lockUploaded ? true : undefined,
         lockHideForm,
+        notifySound,
+        notifyOnlyAway,
+        notifyVolume,
         instanceId: instanceId.trim(),
         sessionPrefix,
         defaultModel,
@@ -938,6 +945,46 @@ function SettingsModal(props: {
         <label className="check">
           <input type="checkbox" checked={lockHideForm} onChange={(e) => setLockHideForm(e.target.checked)} />
           Esconder a caixa da password: aparece com {LOCK_REVEAL_CLICKS} cliques seguidos no fundo
+        </label>
+
+        <h3>Aviso sonoro</h3>
+        <p className="hint">Um som curto quando um pedido é respondido, nesta máquina. Experimenta o som e o volume antes de guardar.</p>
+        <div className="row even">
+          <label>
+            Som
+            <span className="label-row notify-pick">
+              <select value={notifySound} onChange={(e) => setNotifySound(e.target.value)}>
+                <option value="">nenhum</option>
+                {NOTIFY_SOUNDS.map((n) => (
+                  <option key={n.id} value={n.id}>
+                    {n.label}
+                  </option>
+                ))}
+              </select>
+              <button type="button" className="link" disabled={!notifySound} onClick={() => playNotifySound(notifySound, notifyVolume)}>
+                ouvir
+              </button>
+            </span>
+          </label>
+          <label>
+            Volume <span className="muted">{notifyVolume}%</span>
+            <input
+              type="range"
+              className="notify-volume"
+              min={1}
+              max={100}
+              value={notifyVolume}
+              disabled={!notifySound}
+              onChange={(e) => setNotifyVolume(Number(e.target.value))}
+              // Toca ao largar (rato ou teclado), não a cada passo.
+              onPointerUp={(e) => playNotifySound(notifySound, Number(e.currentTarget.value))}
+              onKeyUp={(e) => /^(Arrow|Page|Home|End)/.test(e.key) && playNotifySound(notifySound, Number(e.currentTarget.value))}
+            />
+          </label>
+        </div>
+        <label className="check">
+          <input type="checkbox" checked={notifyOnlyAway} disabled={!notifySound} onChange={(e) => setNotifyOnlyAway(e.target.checked)} />
+          Só com o COMPILOT em segundo plano
         </label>
 
         <h3>Pastas de projeto nesta máquina</h3>
@@ -1162,6 +1209,17 @@ function coworkLabel(shares: Share[]): string {
 
 function App() {
   const [settings, setSettings] = useState<PublicSettings | null>(null);
+  // Lido no fim dos pedidos, que podem ter começado antes de as Definições mudarem.
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+
+  /** Um pedido foi respondido: toca o aviso, se estiver ligado nas Definições. */
+  function answered() {
+    const st = settingsRef.current;
+    if (!st?.notifySound) return;
+    if (st.notifyOnlyAway && document.hasFocus()) return;
+    playNotifySound(st.notifySound, st.notifyVolume);
+  }
   const [agent, setAgent] = useState<AgentState>({ running: false });
   const [copilot, setCopilot] = useState<CopilotInfo>({ installed: false });
   const [client, setClient] = useState<AgentClient | null>(null);
@@ -1823,6 +1881,7 @@ function App() {
           rekey(plan.sessao);
         }
         setFocusPlan({ root, id: plan.id });
+        answered();
         if (inView()) setShowPlans(true);
         else note(`Plano «${plan.titulo}» pronto em Planos, à espera de aprovação.`);
       } catch (e) {
@@ -1891,6 +1950,7 @@ function App() {
         res = await followTurn(track, { write: req.write, root: req.root }, onEvent, waiting, true);
       }
       update((m) => closeReply(m, res.text, res.is_error));
+      answered();
       if (res.session_id) rekey(res.session_id);
     } catch (e) {
       update((m) => ({ ...m, streaming: false, note: undefined, error: errText(e) }));
@@ -2017,6 +2077,7 @@ function App() {
       const root = folders[pid] || settings?.roots[0] || '';
       const res = await followTurn(track, { write: info.write || undefined, root: root || undefined }, onEvent, waitNote(update), false);
       update((m) => closeReply(m, res.text, res.is_error));
+      answered();
     } catch (e) {
       skipTurns.current.add(info.turn);
       update((m) => ({ ...m, streaming: false, note: undefined, error: errText(e) }));
@@ -2120,6 +2181,7 @@ function App() {
           if (i >= 0 && msgs[i].role === 'assistant') msgs[i] = closeReply(msgs[i], ev.result ?? '', !!ev.is_error);
           return { ...ch, msgs, busy: false, remoteTurn: false, hubSession: null, canInject: false, agents: settleAgents(ch.agents, true) };
         });
+        answered();
         if (projectRef.current === pid) loadSessions(pid);
         drain();
       } else {

@@ -1858,3 +1858,18 @@ button.lock-btn {
 .lock.hidden-form {
   cursor: default;
 }
+
+/* Aviso sonoro: a lista ocupa a largura, «ouvir» fica ao lado. */
+.modal .notify-pick {
+  align-items: center;
+}
+.modal .notify-pick select {
+  flex: 1;
+}
+
+.modal input.notify-volume {
+  width: 100%;
+  padding: 0;
+  margin-top: 10px;
+  accent-color: var(--accent, #6366f1);
+}

@@ -11,6 +11,7 @@ import { accessSync, appendFileSync, closeSync, constants, existsSync, ftruncate
 import { homedir, hostname } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { initPinned, stopPinned, syncPinned } from './pinned';
 import { browserSettingsChanged, browserTitleChanged, initBrowser, openBrowser, stopBrowser } from './browser';
 import { ICON_PRESETS, LOCK_BACKGROUNDS, NOTIFY_SOUNDS, type AgentState, type AppearanceInfo, type ArtifactPayload, type CopilotInfo, type Executor, type LockImage, type PublicSettings, type SettingsPatch, type UnlockResult } from '../shared';
 
@@ -422,6 +423,7 @@ function applyAppearance(): void {
   for (const v of viewers.values()) if (!v.win.isDestroyed()) v.win.setTitle(viewerTitle(v.payload));
   browserTitleChanged();
   updateTray();
+  syncPinned();
 }
 
 /** Tipo da imagem, pelos primeiros bytes (a extensão do ficheiro pode mentir). Sem SVG: pode levar código. */
@@ -1021,6 +1023,16 @@ if (!app.requestSingleInstanceLock()) {
 
     createWindow();
     updateTray();
+    // Só na app instalada: em desenvolvimento o exe é o electron.exe.
+    if (app.isPackaged) {
+      initPinned({
+        pinsDir: join(app.getPath('appData'), 'Microsoft', 'Internet Explorer', 'Quick Launch', 'User Pinned', 'TaskBar'),
+        iconDir: appearanceDir(),
+        exe: process.execPath,
+        icon: appIconImage,
+        log: (line) => fileLog(`${stamp()} COMPILOT: ${line}`),
+      });
+    }
     void startAgent();
   });
 
@@ -1028,6 +1040,7 @@ if (!app.requestSingleInstanceLock()) {
   app.on('before-quit', () => {
     tray?.destroy();
     tray = null;
+    stopPinned();
     stopAgent();
     stopBrowser();
   });

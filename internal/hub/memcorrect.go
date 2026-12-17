@@ -117,7 +117,7 @@ func (h *Hub) readOnlyMemoryArgs(mem *memSession) ([]string, func(), error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	token, release := h.mcp.add(&mcpSession{tools: memorySpecs(), mem: mem})
+	token, release := h.mcp.add(&mcpSession{tools: memorySpecs(), mem: mem, memServer: true})
 	cfg, _ := json.Marshal(map[string]any{"mcpServers": map[string]any{
 		MemoryServerName: map[string]any{
 			"command":    exe,

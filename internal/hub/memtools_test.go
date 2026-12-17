@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 	"testing"
 
 	"github.com/rafaellucena31/controller/internal/memory"
@@ -462,5 +463,39 @@ func TestMemoryReadProvenance(t *testing.T) {
 	text, _ = callMem(t, m, "memory_read", map[string]any{"scope": "empresa", "name": "vpn"})
 	if !strings.Contains(text, "by Claude, approved by the user in conversation s-quote «cotações em lote»") {
 		t.Fatalf("%s", text)
+	}
+}
+
+// A sessão das ferramentas do agent leva a memória do turno até mcpArgs, mas
+// read_file e companhia não podem ir parar à memória (davam «unknown tool»).
+func TestRemoteToolsNotMemory(t *testing.T) {
+	f := newMemFixture(t)
+	m, err := newMCPServer(t.Logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := func(sess *mcpSession, method, params string) map[string]any {
+		var got rpcResponse
+		m.handle(context.Background(), sess, rpcRequest{ID: json.RawMessage(`1`), Method: method, Params: json.RawMessage(params)}, func(r rpcResponse) { got = r })
+		b, _ := json.Marshal(got.Result)
+		var out map[string]any
+		json.Unmarshal(b, &out)
+		return out
+	}
+	remote := &mcpSession{mem: f.session(t, roleMain), tools: json.RawMessage(`[{"name":"read_file"}]`), wait: 10 * time.Millisecond}
+	if info := call(remote, "initialize", `{}`); info["instructions"] != nil {
+		t.Fatalf("o servidor das ferramentas apresentou-se como memória: %v", info)
+	}
+	res := call(remote, "tools/call", `{"name":"read_file","arguments":{"path":"x"}}`)
+	if b, _ := json.Marshal(res); strings.Contains(string(b), "unknown tool") {
+		t.Fatalf("read_file foi para a memória: %s", b)
+	}
+	// O servidor da memória continua a responder.
+	mem := &mcpSession{tools: memorySpecs(), mem: remote.mem, memServer: true}
+	if info := call(mem, "initialize", `{}`); info["instructions"] == nil {
+		t.Fatal("o servidor da memória sem instruções")
+	}
+	if b, _ := json.Marshal(call(mem, "tools/call", `{"name":"memory_list","arguments":{}}`)); strings.Contains(string(b), `"isError":true`) {
+		t.Fatalf("memory_list: %s", b)
 	}
 }

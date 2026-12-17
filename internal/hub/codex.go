@@ -510,7 +510,7 @@ func (c CodexCLI) exec(ctx context.Context, m *mcpServer, x codexExec, onLine fu
 		if err != nil {
 			return "", err
 		}
-		token, release := m.add(&mcpSession{tools: memorySpecs(), mem: x.Memory})
+		token, release := m.add(&mcpSession{tools: memorySpecs(), mem: x.Memory, memServer: true})
 		defer release()
 		env = append(env, EnvMCPMemoryToken+"="+token)
 		srv := "mcp_servers." + MemoryServerName

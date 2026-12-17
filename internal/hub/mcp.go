@@ -87,6 +87,10 @@ type mcpSession struct {
 	// mem, no servidor da memória, é quem a usa neste turno (ver memtools.go).
 	// No servidor das ferramentas do agent leva a memória do turno até mcpArgs.
 	mem *memSession
+	// memServer diz que esta sessão É o servidor da memória. Sem isto, a
+	// sessão das ferramentas do agent, que leva a memória até mcpArgs, mandava
+	// read_file e companhia para a memória («unknown tool»).
+	memServer bool
 	files *tools.Set      // ficheiros do hub que upload_file e download_file alcançam; nil = nenhuns
 
 	// A ligação e o bilhete mudam num processo vivo (controlo remoto) quando o
@@ -361,7 +365,7 @@ func (m *mcpServer) handle(ctx context.Context, sess *mcpSession, req rpcRequest
 			"capabilities":    map[string]any{"tools": map[string]any{}},
 			"serverInfo":      map[string]string{"name": "compilot-remote", "version": protocol.Version},
 		}
-		if sess.mem != nil {
+		if sess.memServer && sess.mem != nil {
 			result["serverInfo"] = map[string]string{"name": "compilot-memory", "version": protocol.Version}
 			result["instructions"] = memoryInstructions
 		}
@@ -386,7 +390,9 @@ func (m *mcpServer) handle(ctx context.Context, sess *mcpSession, req rpcRequest
 		var text string
 		var isErr bool
 		switch {
-		case sess.mem != nil:
+		case sess.memServer && sess.mem == nil:
+			text, isErr = "error: memory is not available in this request", true
+		case sess.memServer:
 			text, isErr = sess.mem.call(ctx, p.Name, p.Arguments)
 		case sess.codex != nil:
 			if p.Name != CodexToolName {
@@ -603,7 +609,7 @@ func (m *mcpServer) mcpArgs(tt turnTools) (args []string, cleanup func(), err er
 
 	if tt.session != nil && tt.session.mem != nil {
 		mem := tt.session.mem
-		bridge(MemoryServerName, &mcpSession{tools: memorySpecs(), mem: mem})
+		bridge(MemoryServerName, &mcpSession{tools: memorySpecs(), mem: mem, memServer: true})
 		releases = append(releases, mem.close)
 		// Sem isto, com as ferramentas embutidas e os conectores ligados, o
 		// Claude Code adia as ferramentas do servidor: o modelo só vê os nomes.

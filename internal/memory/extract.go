@@ -205,7 +205,7 @@ type ExtractConfig struct {
 // esforço baixo. Testado em conversas reais, deu as mesmas notas e citações
 // que o médio.
 func DefaultExtractConfig() ExtractConfig {
-	return ExtractConfig{Engine: ExtractClaude, Threshold: 90, Daily: 40,
+	return ExtractConfig{Engine: ExtractClaude, Threshold: 90, Daily: 150,
 		ClaudeModel: "sonnet", ClaudeEffort: "medium",
 		CodexModel: "gpt-6.2-sol", CodexEffort: "medium",
 		PastClaudeModel: "sonnet", PastClaudeEffort: "low",

@@ -17,6 +17,17 @@
 #   --tls acme --acme-host <ip-com-hifens>.sslip.io[,*.exemplo.com]
 #                                            Let's Encrypt sem comprar domínio; tem de escutar na 443
 #   --tls files --tls-cert ... --tls-key ... certificado obtido por outra ferramenta (ex.: para o IP)
+#
+# Memória externa dos conectores do COMPILOT (desligada por omissão; atualizar o
+# binário não a liga). Guarda os pacotes cifrados que os hubs publicam em
+# /var/lib/controller-relay/mem (StateDirectory); o relay nunca vê o texto.
+# Para a ligar, junte ao ExecStart:
+#   --mem-store
+# e, se quiser mudar os limites (estes são os de omissão):
+#   --mem-max-total-mb 2048 --mem-max-connectors 256 --mem-max-connector-mb 64
+# Atrás de um proxy que termina o TLS (--tls off), diga quem é o proxy, para o
+# limitador ver o IP real dos clientes:
+#   --trusted-proxies 127.0.0.1
 
 [Unit]
 Description=controller-relay: emparelha ligacoes cifradas do controller

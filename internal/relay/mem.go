@@ -81,11 +81,12 @@ type MemConfig struct {
 	MaxTotal        int64         // tudo junto, envios em curso incluídos: 2 GiB
 	PendingTTL      time.Duration // envios sem commit apagados ao fim de: 1 h
 
-	MaxRequests int           // pedidos simultâneos nestas rotas: 32
-	MaxFails    int           // tokens errados por IP antes do bloqueio: 10
-	FailWindow  time.Duration // 5 min
-	Lockout     time.Duration // 10 min
-	SweepEvery  time.Duration // limpeza periódica: 5 min
+	MaxRequests    int           // pedidos simultâneos nestas rotas: 32
+	RequestTimeout time.Duration // prazo de cada pedido destas rotas (ler e responder): 60 s
+	MaxFails       int           // tokens errados por IP antes do bloqueio: 10
+	FailWindow     time.Duration // 5 min
+	Lockout        time.Duration // 10 min
+	SweepEvery     time.Duration // limpeza periódica: 5 min
 
 	// TrustedProxies são os proxies (IPs ou redes) à frente do relay: só de
 	// uma ligação vinda deles se lê o IP do cliente em X-Forwarded-For, para
@@ -121,6 +122,7 @@ func (c *MemConfig) setDefaults() {
 	def(&c.MaxTotal, 2<<30)
 	defd(&c.PendingTTL, time.Hour)
 	defi(&c.MaxRequests, 32)
+	defd(&c.RequestTimeout, time.Minute)
 	defi(&c.MaxFails, 10)
 	defd(&c.FailWindow, 5*time.Minute)
 	defd(&c.Lockout, 10*time.Minute)
@@ -335,6 +337,32 @@ func OpenMem(cfg MemConfig) (*MemStore, error) {
 	return s, nil
 }
 
+// MemStats resume a memória externa, para o log do arranque.
+type MemStats struct {
+	Live, Revoked, Broken int
+	Bytes                 int64
+}
+
+// Stats devolve o número de conectores e o espaço ocupado.
+func (s *MemStore) Stats() MemStats {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := MemStats{Broken: len(s.broken)}
+	for _, c := range s.conns {
+		c.mu.Lock()
+		if c.st.Revoked {
+			st.Revoked++
+		} else {
+			st.Live++
+		}
+		c.mu.Unlock()
+	}
+	s.qmu.Lock()
+	st.Bytes = s.total
+	s.qmu.Unlock()
+	return st
+}
+
 // Close para a limpeza periódica e espera que acabe.
 func (s *MemStore) Close() {
 	s.once.Do(func() { close(s.stop) })
@@ -537,6 +565,17 @@ func (h *Hub) serveMem(w http.ResponseWriter, r *http.Request) bool {
 		memshare.WriteError(w, memshare.CodeBusy)
 		return true
 	}
+	// Prazo só nestas rotas: as salas são ligações longas e não o podem ter.
+	// No fim tira-se (o servidor do Go também o limpa antes do pedido
+	// seguinte da mesma ligação; fica por segurança).
+	rc := http.NewResponseController(w)
+	deadline := time.Now().Add(s.cfg.RequestTimeout)
+	rc.SetReadDeadline(deadline)
+	rc.SetWriteDeadline(deadline)
+	defer func() {
+		rc.SetReadDeadline(time.Time{})
+		rc.SetWriteDeadline(time.Time{})
+	}()
 	if rest == "" && r.Method == http.MethodGet {
 		s.caps(w) // também com o IP bloqueado: diz que o relay tem memória
 		return true

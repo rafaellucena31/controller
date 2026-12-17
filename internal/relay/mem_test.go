@@ -2,12 +2,14 @@ package relay
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -22,7 +24,7 @@ import (
 
 // memEnv é um relay com memória externa e um conector por registar.
 type memEnv struct {
-	t     *testing.T
+	t     testing.TB
 	store *MemStore
 	hub   *Hub
 	url   string
@@ -32,7 +34,7 @@ type memEnv struct {
 	write []byte
 }
 
-func startMem(t *testing.T, dir string, mod func(*MemConfig)) *memEnv {
+func startMem(t testing.TB, dir string, mod func(*MemConfig)) *memEnv {
 	t.Helper()
 	if dir == "" {
 		dir = t.TempDir()
@@ -1004,5 +1006,57 @@ func TestFailTableKeepsLock(t *testing.T) {
 	ft.fail("1.1.1.1")
 	if !ft.locked("1.1.1.1") {
 		t.Fatal("uma falha atrasada apagou o bloqueio")
+	}
+}
+
+// TestMemDeadline: um pedido parado a meio é cortado no prazo e não deixa
+// nada; o prazo sai da ligação reutilizada.
+func TestMemDeadline(t *testing.T) {
+	e := startMem(t, "", func(c *MemConfig) { c.RequestTimeout = 300 * time.Millisecond })
+	e.want(e.register(), 201, "", "registo")
+
+	blob := blobOf(1, 1000)
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	req, _ := http.NewRequest("POST", e.url+"/v1/mem/"+e.id+"/o/"+memshare.BlobName(blob), pr)
+	req.Header.Set(memWriteHeader, hex.EncodeToString(e.write))
+	done := make(chan struct{})
+	go func() {
+		if resp, err := http.DefaultClient.Do(req); err == nil {
+			resp.Body.Close()
+		}
+		close(done)
+	}()
+	pw.Write(blob[:10]) // e para
+	start := time.Now()
+	waitFiles(t, filepath.Join(e.dir, e.id, "tmp"), 1)
+	waitFiles(t, filepath.Join(e.dir, e.id, "tmp"), 0)
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("o envio parado demorou %s a ser cortado", d)
+	}
+	pw.CloseWithError(errors.New("fim"))
+	<-done
+	e.checkTotal(0)
+
+	// Dois pedidos na mesma ligação, com uma pausa maior do que o prazo.
+	reused := false
+	trace := &httptrace.ClientTrace{GotConn: func(i httptrace.GotConnInfo) { reused = i.Reused }}
+	get := func() int {
+		r, _ := http.NewRequestWithContext(httptrace.WithClientTrace(context.Background(), trace), "GET", e.url+"/v1/mem/"+e.id+"/state", nil)
+		r.Header.Set(memWriteHeader, hex.EncodeToString(e.write))
+		resp, err := http.DefaultClient.Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if get() != 200 {
+		t.Fatal("primeiro pedido")
+	}
+	time.Sleep(600 * time.Millisecond)
+	if get() != 200 || !reused {
+		t.Fatalf("pedido na ligação reutilizada depois do prazo: reutilizada=%v", reused)
 	}
 }

@@ -49,6 +49,14 @@ func main() {
 	names := flag.String("names", "", "tls=selfsigned: IPs e nomes a incluir no certificado, separados por vírgula")
 	stateDir := flag.String("state-dir", defaultStateDir(), "pasta para certificados")
 	maxConns := flag.Int("max-conns", 256, "ligações simultâneas máximas")
+	memStore := flag.Bool("mem-store", false, "liga a memória externa dos conectores do COMPILOT: guarda os pacotes cifrados "+
+		"que os hubs publicam, em <state-dir>/mem (o relay nunca vê o texto)")
+	memTotal := flag.Int("mem-max-total-mb", 2048, "memória externa: espaço total, em MiB")
+	memConnsMax := flag.Int("mem-max-connectors", 256, "memória externa: conectores vivos (os revogados não contam)")
+	memConnMB := flag.Int("mem-max-connector-mb", 64, "memória externa: por conector, em MiB, para a geração em vigor "+
+		"(os envios à espera de commit têm outro tanto)")
+	proxies := flag.String("trusted-proxies", "", "IPs ou redes dos proxies à frente do relay, separados por vírgula: "+
+		"só de uma ligação vinda deles se lê X-Forwarded-For (limitador da memória externa)")
 	version := flag.Bool("version", false, "mostra a versão e sai")
 	flag.Parse()
 
@@ -65,7 +73,42 @@ func main() {
 		logger.Fatalf("o token tem de ter pelo menos %d caracteres (use --token-file ou %s)", minTokenLen, relay.EnvToken)
 	}
 
-	hub := relay.NewHub(relay.HubConfig{Token: token, MaxConns: *maxConns, Log: logger})
+	var mem *relay.MemStore
+	if *memStore {
+		if *memTotal <= 0 || *memConnsMax <= 0 || *memConnMB <= 0 {
+			logger.Fatal("os limites da memória externa têm de ser positivos")
+		}
+		var trusted []string
+		for _, p := range strings.Split(*proxies, ",") {
+			if p = strings.TrimSpace(p); p != "" {
+				trusted = append(trusted, p)
+			}
+		}
+		dir := filepath.Join(*stateDir, "mem")
+		mem, err = relay.OpenMem(relay.MemConfig{
+			Dir:             dir,
+			MaxTotal:        int64(*memTotal) << 20,
+			MaxConns:        *memConnsMax,
+			MaxConnBytes:    int64(*memConnMB) << 20,
+			MaxPendingBytes: int64(*memConnMB) << 20,
+			TrustedProxies:  trusted,
+			Log:             logger,
+		})
+		if err != nil {
+			logger.Fatalf("memória externa: %v", err)
+		}
+		st := mem.Stats()
+		logger.Printf("memória externa ligada em %s: %d conectores vivos, %d revogados, %.1f MiB",
+			dir, st.Live, st.Revoked, float64(st.Bytes)/(1<<20))
+		if st.Broken > 0 {
+			logger.Printf("AVISO: memória externa: %d conectores com o estado ilegível, fora de serviço (ver acima)", st.Broken)
+		}
+		if *tlsMode == "off" && len(trusted) == 0 {
+			logger.Printf("AVISO: tls=off sem --trusted-proxies: o limitador da memória externa vê o IP do proxy, " +
+				"e um cliente com tokens errados bloqueia todos os que passam por ele")
+		}
+	}
+	hub := relay.NewHub(relay.HubConfig{Token: token, MaxConns: *maxConns, Log: logger, Mem: mem})
 	srv := &http.Server{
 		Addr:              *listen,
 		Handler:           hub,
@@ -134,6 +177,9 @@ func main() {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		srv.Shutdown(ctx)
 		cancel()
+		if mem != nil {
+			mem.Close()
+		}
 	case err := <-done:
 		if !errors.Is(err, http.ErrServerClosed) {
 			logger.Fatal(err)

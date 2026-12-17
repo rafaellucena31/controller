@@ -234,8 +234,12 @@ export interface BrowserState {
   canForward: boolean;
   loading: boolean;
   tunnel: TunnelState;
-  /** Porque é que o túnel não está de pé. */
+  /** Porque é que o túnel não está de pé (a mensagem original). */
   error: string;
+  /** O que essa mensagem quer dizer e o que fazer (null sem erro). */
+  problem: { title: string; hint: string; code: string } | null;
+  /** Onde fica o registo do browser, para o mostrar na página de erro. */
+  logPath: string;
   /** Aviso do momento (página que não abriu, transferência). */
   note: string;
   /** A página é um artefacto do claude.ai (há cópia offline possível). */

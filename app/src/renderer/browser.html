@@ -6,7 +6,7 @@
     <title>Browser — COMPILOT</title>
     <style>
       * { box-sizing: border-box; }
-      html, body { margin: 0; height: 46px; overflow: hidden; background: #15171c; color: #d8dbe2; font: 13px 'Segoe UI', system-ui, sans-serif; }
+      html, body { margin: 0; height: 100%; overflow: hidden; background: #15171c; color: #d8dbe2; font: 13px 'Segoe UI', system-ui, sans-serif; }
       .bar { display: flex; align-items: center; gap: 6px; height: 46px; padding: 0 8px; border-bottom: 1px solid #2a2e37; }
       button { height: 30px; min-width: 30px; padding: 0 8px; border: 0; border-radius: 6px; background: transparent; color: #d8dbe2; font-size: 15px; cursor: pointer; }
       button:hover:not(:disabled) { background: #262a33; }
@@ -22,6 +22,14 @@
       .retry { font-size: 12px; color: #ef6b6b; }
       .tool { font-size: 12px; color: #aab3c2; border: 1px solid #2f3440; }
       .tool.on { color: #fff; background: #2f5fb3; border-color: #2f5fb3; }
+      .panel { padding: 48px 56px; max-width: 760px; }
+      .panel h2 { margin: 0 0 12px; font-size: 20px; font-weight: 600; color: #f1f3f7; }
+      .panel.bad h2 { color: #ef8a8a; }
+      .panel p { margin: 0 0 14px; line-height: 1.5; font-size: 14px; }
+      .panel pre { margin: 0 0 14px; padding: 10px 12px; border-radius: 6px; background: #0f1115; border: 1px solid #2a2e37; color: #b9c0cc; font: 12px Consolas, monospace; white-space: pre-wrap; word-break: break-word; user-select: text; }
+      .panel .muted { color: #8b93a1; font-size: 12px; user-select: text; }
+      .panel button { font-size: 13px; color: #fff; background: #2f5fb3; padding: 0 14px; }
+      .panel button:hover { background: #3a6cc4; }
       .note { max-width: 30%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #9aa1ad; font-size: 12px; }
     </style>
   </head>
@@ -35,6 +43,13 @@
       <button id="copy" class="tool" hidden title="Abre a cópia deste artefacto guardada no hub, numa janela sem rede (serve sem túnel)">Cópia offline</button>
       <span id="badge" class="badge down"><span class="dot"></span><span id="btext">sem túnel</span></span>
       <button id="retry" class="retry" hidden>Religar</button>
+    </div>
+    <div id="panel" class="panel" hidden>
+      <h2 id="ptitle"></h2>
+      <p id="phint"></p>
+      <pre id="praw" hidden></pre>
+      <p id="plog" class="muted" hidden></p>
+      <button id="pretry" hidden>Tentar de novo</button>
     </div>
     <script src="browser-ui.js"></script>
   </body>

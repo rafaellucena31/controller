@@ -13,9 +13,11 @@
 //   - a senha do proxy fica neste processo: a página e a barra nunca a veem.
 import { app, BrowserWindow, ipcMain, session, shell, WebContentsView, type Session } from 'electron';
 import { spawn, type ChildProcess } from 'node:child_process';
+import { appendFileSync, existsSync, renameSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { ARTIFACT_URL_RE, type BrowserState, type TunnelState } from '../shared';
+import { explainSite, explainTunnel } from './browser-explain';
 
 export interface BrowserDeps {
   /** Caminho do controller-agent. */
@@ -52,6 +54,46 @@ let note = '';
 let pendingUrl = '';
 let ses: Session | null = null;
 const popups = new Set<number>(); // janelas abertas pelas páginas (logins)
+const siteErrors = new Map<string, string>(); // host → último erro do proxy
+
+// ------------------------------------------------------------------ registo
+
+/**
+ * Registo do browser (%APPDATA%\COMPILOT\browser.log): cada tentativa de
+ * ligar o túnel, quanto demorou, porque falhou e as páginas que não abriram.
+ * Serve para diagnosticar depois, noutra máquina, sem lá estar. Nunca leva
+ * segredos: nem o token, nem a password do link, nem a do proxy. Passado
+ * 1 MB, o atual passa a browser.log.1 e começa-se outro.
+ */
+const BLOG_MAX = 1024 * 1024;
+export const browserLogPath = () => join(app.getPath('userData'), 'browser.log');
+
+function blogStamp(d = new Date()): string {
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}/${p(d.getMonth() + 1)}/${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+function blog(line: string, alsoAgentLog = false): void {
+  try {
+    const p = browserLogPath();
+    if (existsSync(p) && statSync(p).size > BLOG_MAX) renameSync(p, p + '.1');
+    appendFileSync(p, `${blogStamp()} ${line}\n`, { mode: 0o600 });
+  } catch {
+    // sem disco para o registo
+  }
+  if (alsoAgentLog) deps.log(`[browser] ${line}`);
+}
+
+/** Variáveis de proxy do sistema que o agent herda (só os nomes e o anfitrião, sem credenciais). */
+function proxyEnv(env: NodeJS.ProcessEnv): string {
+  const out: string[] = [];
+  for (const k of ['HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'NO_PROXY', 'https_proxy', 'http_proxy']) {
+    const v = env[k];
+    if (!v) continue;
+    out.push(k === 'NO_PROXY' ? `${k}=${v}` : `${k}=${v.replace(/\/\/[^@/]*@/, '//***@')}`);
+  }
+  return out.length ? out.join(' ') : 'nenhum';
+}
 
 function browserSession(): Session {
   if (ses) return ses;
@@ -89,6 +131,10 @@ function browserSession(): Session {
 function setTunnel(t: TunnelState, err = ''): void {
   tunnel = t;
   tunnelError = err;
+  if (err) {
+    const pr = explainTunnel(err);
+    blog(`diagnóstico: [${pr.code}] ${pr.title} ${pr.hint}`, true);
+  }
   push();
 }
 
@@ -107,11 +153,18 @@ function startProxy(): Promise<void> {
   if (proxy) return Promise.resolve();
   if (starting) return starting;
   const link = deps.linkArgs();
+  const roomAt = 'args' in link ? link.args.indexOf('--relay-room') : -1;
+  blog(
+    `--- a ligar o túnel: COMPILOT ${app.getVersion()} (${process.platform} ${process.arch}), ` +
+      ('error' in link ? 'sem configuração' : `relay ${link.env.CONTROLLER_RELAY ?? '?'}, sala ${roomAt >= 0 ? link.args[roomAt + 1] : '?'}, proxy do sistema: ${proxyEnv(link.env)}`),
+  );
   if ('error' in link) {
+    blog(`túnel: ${link.error}`, true);
     setTunnel('down', link.error);
     return Promise.resolve();
   }
   setTunnel('starting');
+  const t0 = Date.now();
   const p = spawn(deps.agentPath(), ['--proxy', '127.0.0.1:0', ...link.args], { env: link.env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   proc = p;
   let lastErr = '';
@@ -124,6 +177,7 @@ function startProxy(): Promise<void> {
       if (err) {
         if (proc === p) proc = null;
         p.kill();
+        blog(`túnel falhou ao fim de ${Date.now() - t0} ms: ${err}`, true);
         setTunnel('down', err);
       }
       resolve();
@@ -138,6 +192,7 @@ function startProxy(): Promise<void> {
       await s.setProxy({ mode: 'fixed_servers', proxyRules: `127.0.0.1:${info.port}`, proxyBypassRules: '<-loopback>' });
       await s.closeAllConnections();
       proxy = info;
+      blog(`túnel de pé em ${Date.now() - t0} ms (proxy local na porta ${info.port})`, true);
       setTunnel('up');
       settle();
       if (pendingUrl) {
@@ -148,6 +203,13 @@ function startProxy(): Promise<void> {
     });
     createInterface({ input: p.stderr! }).on('line', (line) => {
       if (/^erro:/.test(line)) lastErr = line;
+      // «proxy: host:porta: erro» — porque é que o hub não abriu um site.
+      const m = /proxy: (\S+?)(?::\d+)?: (.*)$/.exec(line);
+      if (m) {
+        siteErrors.set(m[1], m[2]);
+        if (siteErrors.size > 50) siteErrors.delete(siteErrors.keys().next().value!);
+      }
+      blog(`agent: ${line}`);
       deps.log(`[browser] ${line}`);
     });
     p.on('error', (err) => {
@@ -162,6 +224,7 @@ function startProxy(): Promise<void> {
         // Caiu depois de arrancar: a sessão deixa de ter saída.
         proc = null;
         proxy = null;
+        blog(`túnel caiu (código ${code}): ${why}`, true);
         setTunnel('down', why);
       }
     });
@@ -182,12 +245,17 @@ function state(): BrowserState {
     loading: !!wc && !wc.isDestroyed() && wc.isLoading(),
     tunnel,
     error: tunnelError,
+    problem: tunnelError ? explainTunnel(tunnelError) : null,
+    logPath: browserLogPath(),
     note,
     artifact: ARTIFACT_URL_RE.test(url) || ARTIFACT_URL_RE.test(pendingUrl),
   };
 }
 
 function push(): void {
+  // Sem túnel, a página de erro (na janela da barra) fica à vista: a página
+  // do site esconde-se, em vez de ficar em branco sem explicação.
+  if (view && !view.webContents.isDestroyed()) view.setVisible(tunnel === 'up');
   if (win && !win.isDestroyed()) win.webContents.send('browser:state', state());
 }
 
@@ -313,7 +381,16 @@ export function openBrowser(url?: string): void {
   }
   wc.on('did-fail-load', (_e, code, desc, url, isMain) => {
     if (!isMain || code === -3) return; // -3: cancelado (outra navegação)
-    note = tunnel === 'up' ? `Não abriu ${url}: ${desc}` : 'Sem túnel ao hub: nada sai desta janela.';
+    let host = '';
+    try {
+      host = new URL(url).hostname;
+    } catch {
+      // URL estranho: fica só o código do erro
+    }
+    const hubSaid = siteErrors.get(host);
+    const why = hubSaid ? explainSite(hubSaid) : desc;
+    note = tunnel === 'up' ? `Não abriu ${host || url}: ${why}` : 'Sem túnel ao hub: nada sai desta janela.';
+    blog(`página não abriu: ${host || url} — ${code} ${desc}${hubSaid ? ` — o hub disse: ${hubSaid}` : ''}`);
     push();
   });
   wc.on('before-input-event', (e, input) => {
@@ -331,6 +408,7 @@ export function openBrowser(url?: string): void {
     browserTitleChanged();
   });
   w.on('closed', () => {
+    blog('janela do browser fechada');
     win = null;
     view = null;
     pageTitle = '';

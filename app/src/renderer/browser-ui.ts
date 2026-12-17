@@ -12,6 +12,12 @@ const btext = $<HTMLSpanElement>('btext');
 const retry = $<HTMLButtonElement>('retry');
 const note = $<HTMLSpanElement>('note');
 const copy = $<HTMLButtonElement>('copy');
+const panel = $<HTMLDivElement>('panel');
+const ptitle = $<HTMLHeadingElement>('ptitle');
+const phint = $<HTMLParagraphElement>('phint');
+const praw = $<HTMLPreElement>('praw');
+const plog = $<HTMLParagraphElement>('plog');
+const pretry = $<HTMLButtonElement>('pretry');
 let loading = false;
 
 function render(s: BrowserState | null): void {
@@ -32,7 +38,27 @@ function render(s: BrowserState | null): void {
         : `Nada sai desta janela enquanto o túnel não estiver de pé.${s.error ? '\n' + s.error : ''}`;
   retry.hidden = s.tunnel !== 'down';
   copy.hidden = !s.artifact;
-  const msg = s.tunnel === 'down' && s.error ? s.error : s.note;
+  // Sem túnel, a área da página mostra porquê e o que fazer (a página do site
+  // fica escondida pelo processo principal).
+  panel.hidden = s.tunnel === 'up';
+  const bad = s.tunnel === 'down' && !!s.problem;
+  panel.className = 'panel' + (bad ? ' bad' : '');
+  if (s.tunnel === 'starting') {
+    ptitle.textContent = 'A ligar o browser ao hub…';
+    phint.textContent = 'Tudo o que esta janela abrir vai passar pelo hub. Pode demorar alguns segundos.';
+  } else if (bad) {
+    ptitle.textContent = s.problem!.title;
+    phint.textContent = s.problem!.hint;
+  } else {
+    ptitle.textContent = 'O browser não está ligado ao hub.';
+    phint.textContent = 'Nada sai desta janela enquanto o túnel não estiver de pé.';
+  }
+  praw.hidden = !bad;
+  praw.textContent = bad ? s.error : '';
+  plog.hidden = !bad;
+  plog.textContent = bad ? `Os pormenores ficam no registo do browser: ${s.logPath}` : '';
+  pretry.hidden = s.tunnel !== 'down';
+  const msg = s.tunnel === 'down' ? '' : s.note;
   note.textContent = msg;
   note.title = msg;
 }
@@ -54,6 +80,7 @@ back.onclick = () => bar.cmd('back');
 fwd.onclick = () => bar.cmd('forward');
 reload.onclick = () => bar.cmd(loading ? 'stop' : 'reload');
 retry.onclick = () => bar.cmd('retry');
+pretry.onclick = () => bar.cmd('retry');
 copy.onclick = () => bar.cmd('copy');
 bar.onState(render);
 bar.onFocusAddress(() => {

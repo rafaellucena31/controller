@@ -83,9 +83,10 @@ type Hub struct {
 	finished    map[string]*turnRun     // sessão -> pedido acabado há pouco, à espera de quem o retome
 	live        map[string]*liveSession // sessão -> processo vivo (controlo remoto)
 	arts        *artifactCache
-	accounts    *accounts // o último uso visto das contas do Claude e do Codex
+	accounts    *accounts  // o último uso visto das contas do Claude e do Codex
 	extract     *extractor // a memória automática (memsched.go)
-	cowork      *cowork // links de coworking
+	secrets     secretBook // os achados do assessment de segredos (memsecrets.go)
+	cowork      *cowork    // links de coworking
 }
 
 // runningTurn é um turno em curso: como cancelá-lo e de que instância é.

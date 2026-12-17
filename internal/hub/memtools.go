@@ -285,12 +285,13 @@ func (m *memSession) provenance(sc memory.Scope, name string) string {
 
 func (m *memSession) describeEntry(sc memory.Scope, e memory.Entry) string {
 	who := map[string]string{
-		"claude":   "Claude",
-		"codex":    "Codex",
-		"user":     "the user (in the COMPILOT Memory module)",
-		"import":   "imported from the old Claude Code memory",
-		"external": "changed outside the hub (by hand)",
-		AuthorExtract: "the automatic memory (reading the conversation afterwards)",
+		"claude":         "Claude",
+		"codex":          "Codex",
+		"user":           "the user (in the COMPILOT Memory module)",
+		"import":         "imported from the old Claude Code memory",
+		"external":       "changed outside the hub (by hand)",
+		AuthorExtract:    "the automatic memory (reading the conversation afterwards)",
+		AuthorAssessment: "the secrets assessment (a secret moved to an environment variable)",
 	}[e.Origin.Author]
 	if who == "" {
 		who = e.Origin.Author

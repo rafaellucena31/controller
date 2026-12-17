@@ -516,7 +516,7 @@ func memorySpecs() json.RawMessage {
 			"scope": scope, "name": str("lowercase letters, digits and hyphens, up to 64"),
 			"description": str("one line, up to 150 characters: what the note is about, used to decide when to read it"),
 			"type":        map[string]any{"type": "string", "enum": memory.Types},
-			"body":        str("the note (markdown, up to 16 KB)"), "version": str("the version you read, to update an existing note"),
+			"body":        str("the note (markdown, up to 32 KB)"), "version": str("the version you read, to update an existing note"),
 		}, "name", "description", "type", "body"),
 		tool("memory_delete", `Delete a note (it can be restored by the user). In "empresa" it becomes a proposal. Agents and subagents must not call this.`, map[string]any{"scope": scope, "name": str("note name"), "version": str("the version you read")}, "name", "version"),
 		tool("search", "Search words in the memory notes and in the titles of earlier conversations (this project and linked ones). All words must match.", map[string]any{"query": str("words to search")}, "query"),

@@ -18,7 +18,7 @@ import (
 
 // Limites de uma nota.
 const (
-	MaxBody        = 16 << 10 // bytes do corpo
+	MaxBody        = 32 << 10 // bytes do corpo
 	MaxDescription = 150      // caracteres da descrição
 )
 

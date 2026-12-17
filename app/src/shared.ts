@@ -182,8 +182,25 @@ export interface ArtifactPayload {
 /** Link de um artefacto do claude.ai. */
 export const ARTIFACT_URL_RE = /^https:\/\/claude\.ai\/(?:code\/)?artifact\/[A-Za-z0-9-]{8,64}/;
 
+/** Uma variável de ambiente desta máquina, sem o valor (fica no processo principal). */
+export interface EnvVar {
+  scope: 'user' | 'system';
+  name: string;
+  /** expand = REG_EXPAND_SZ (com %…% por expandir). */
+  kind: 'string' | 'expand';
+  length: number;
+}
+
 export interface CompilotApi {
   getSettings(): Promise<PublicSettings>;
+  /** Variáveis de ambiente desta máquina (do utilizador e do sistema), sem os valores. */
+  envList(): Promise<EnvVar[]>;
+  /** O valor de uma variável, só quando a página o pede. */
+  envReveal(scope: 'user' | 'system', name: string): Promise<string>;
+  /** Cria ou altera uma variável do utilizador. */
+  envSet(name: string, value: string): Promise<void>;
+  /** Apaga uma variável do utilizador. */
+  envDelete(name: string): Promise<void>;
   setSettings(patch: SettingsPatch): Promise<PublicSettings>;
   getAgent(): Promise<AgentState>;
   restartAgent(): Promise<AgentState>;

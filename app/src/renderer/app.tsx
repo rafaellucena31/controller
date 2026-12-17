@@ -7,6 +7,7 @@ import { AgentsBadge, AgentsCtx } from './agents-ui';
 import { EFFORTS, EngineCtx, MAX_ATTACHMENTS, MAX_ATTACH_BYTES, MODELS, MessageView, appendText, applyClaudeEvent, closeReply, fmtSize, fromPhone, replayText, splitForInject, textMsg, tidyPrompt, toBase64, upsertTool, type Att, type Engine, type Msg } from './chat';
 import { CoworkDialog, IconPeople, type Share, type ShareList } from './coworking';
 import { IconLock, LockScreen, lockBackgroundStyle, lockImageUrl } from './lock';
+import { EnvView } from './envvars';
 import { MemoryAutoSettings } from './memauto';
 import { MemoryLinks, MemoryView } from './memory';
 import { PlansView } from './plans';
@@ -610,12 +611,13 @@ function Composer(p: {
 // ---------------------------------------------------------------- definições
 
 /** As secções das Definições: as de formulário partilham o «Guardar»; as outras são módulos. */
-export type SettingsSection = 'ligacao' | 'conversas' | 'memoria' | 'memauto' | 'planos' | 'seguranca' | 'aparencia' | 'atividade';
+export type SettingsSection = 'ligacao' | 'conversas' | 'memoria' | 'memauto' | 'variaveis' | 'planos' | 'seguranca' | 'aparencia' | 'atividade';
 const SECTIONS: { key: SettingsSection; label: string; form: boolean }[] = [
   { key: 'ligacao', label: 'Ligação', form: true },
   { key: 'conversas', label: 'Conversas', form: true },
   { key: 'memoria', label: 'Memória', form: false },
   { key: 'memauto', label: 'Memória automática', form: true },
+  { key: 'variaveis', label: 'Variáveis de ambiente', form: false },
   { key: 'planos', label: 'Planos', form: false },
   { key: 'seguranca', label: 'Segurança', form: true },
   { key: 'aparencia', label: 'Aparência', form: true },
@@ -2855,6 +2857,15 @@ function App() {
               onClose={() => setSettingsAt(null)}
               live={{
                 atividade: activityView,
+                variaveis: (
+                  <EnvView
+                    api={api}
+                    client={client}
+                    connected={connected}
+                    projects={projects}
+                    onRestartAgent={() => void api.restartAgent().then(() => note('Agent reiniciado: já vê as variáveis novas. Se a ligação caiu, volta a ligar.'), fail)}
+                  />
+                ),
                 memoria: (
             <MemoryView
               client={client}

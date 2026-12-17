@@ -9,6 +9,10 @@ function subscribe<T>(channel: string, cb: (v: T) => void): () => void {
 
 const api: CompilotApi = {
   getSettings: () => ipcRenderer.invoke('settings:get'),
+  envList: () => ipcRenderer.invoke('env:list'),
+  envReveal: (scope, name) => ipcRenderer.invoke('env:reveal', scope, name),
+  envSet: (name, value) => ipcRenderer.invoke('env:set', name, value),
+  envDelete: (name) => ipcRenderer.invoke('env:delete', name),
   setSettings: (patch) => ipcRenderer.invoke('settings:set', patch),
   getAgent: () => ipcRenderer.invoke('agent:get'),
   restartAgent: () => ipcRenderer.invoke('agent:restart'),

@@ -28,6 +28,7 @@ func (h *Hub) registerMemory(lc *link.Conn, with func(fn func(string, []byte) ([
 	lc.Handle("memory.trash", with(h.memTrash))
 	lc.Handle("memory.restore", with(h.memRestore))
 	lc.Handle("memory.search", with(h.memSearch))
+	lc.Handle("memory.envrefs", with(h.memEnvRefs))
 	lc.Handle("memory.sessions", with(h.memSessions))
 	lc.Handle("memory.extract.run", with(h.memExtractRun))
 	lc.Handle("memory.backfill.estimate", with(h.memBackfillEstimate))

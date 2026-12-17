@@ -12,6 +12,7 @@ import { homedir, hostname } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { initPinned, stopPinned, syncPinned, taskbarIcon } from './pinned';
+import { deleteEnv, listEnv, revealEnv, setEnv } from './envvars';
 import { browserSettingsChanged, browserTitleChanged, initBrowser, openBrowser, stopBrowser } from './browser';
 import { ICON_PRESETS, LOCK_BACKGROUNDS, NOTIFY_SOUNDS, type AgentState, type AppearanceInfo, type ArtifactPayload, type CopilotInfo, type Executor, type LockImage, type PublicSettings, type SettingsPatch, type UnlockResult } from '../shared';
 
@@ -922,6 +923,14 @@ if (!app.requestSingleInstanceLock()) {
     }, 15_000);
 
     ipcMain.handle('settings:get', () => publicSettings());
+    // Variáveis de ambiente desta máquina (módulo das Definições).
+    const unlocked = () => {
+      if (settings.locked) throw new Error('O COMPILOT está bloqueado.');
+    };
+    ipcMain.handle('env:list', () => (unlocked(), listEnv()));
+    ipcMain.handle('env:reveal', (_e, scope: string, name: string) => (unlocked(), revealEnv(scope, name)));
+    ipcMain.handle('env:set', (_e, name: string, value: string) => (unlocked(), setEnv(name, value)));
+    ipcMain.handle('env:delete', (_e, name: string) => (unlocked(), deleteEnv(name)));
     ipcMain.handle('settings:set', async (_e, patch: SettingsPatch) => {
       if (settings.locked) throw new Error('O COMPILOT está bloqueado.');
       // Só o que o agent usa pede um agent novo. As pastas (pontos de partida

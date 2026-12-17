@@ -60,7 +60,7 @@ func (h *Hub) readChunk(ctx context.Context, job extractJob) error {
 	if err != nil {
 		return err
 	}
-	ask, err := h.askFor(c, job.Session.Engine)
+	ask, err := h.askFor(c, job.Session.Engine, job.Past)
 	if err != nil {
 		return err
 	}
@@ -85,6 +85,15 @@ func (h *Hub) readChunk(ctx context.Context, job extractJob) error {
 	}
 	st := job.State
 	st.Session, st.Project, st.Engine = job.Session.ID, job.Project.ID, ask.Engine
+	if job.Past {
+		// O passado tem cursor e resumo próprios; o da extração automática
+		// (e as falhas dela) fica como está.
+		st.Past = cursorAt(job.Msgs, job.To)
+		if ex.Summary != "" {
+			st.PastSummary = ex.Summary
+		}
+		return h.cfg.Memory.PutSessionState(job.Inst, st)
+	}
 	if ex.Summary != "" {
 		st.Summary = ex.Summary
 	}
@@ -102,8 +111,8 @@ func extractPrompt(job extractJob, index string) string {
 	fmt.Fprintf(&b, "Project: «%s». Conversation: «%s».\n\n", job.Project.Name, job.Session.Title)
 	b.WriteString(index)
 	b.WriteString("\n<summary-so-far>\n")
-	if job.State.Summary != "" {
-		b.WriteString(job.State.Summary)
+	if sum := job.prior(); sum != "" {
+		b.WriteString(sum)
 	} else if job.From > 0 {
 		b.WriteString("(no summary of the earlier messages)")
 	} else {

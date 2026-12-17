@@ -37,8 +37,16 @@ type extractJob struct {
 	// de novo; o que daí sair vai todo para «Por rever».
 	Reread bool
 	// Past: conversa anterior à extração («Processar conversas anteriores»):
-	// também vai tudo para «Por rever».
+	// também vai tudo para «Por rever», e o cursor é State.Past.
 	Past bool
+}
+
+// prior é o resumo do que está antes deste bocado.
+func (j extractJob) prior() string {
+	if j.Past {
+		return j.State.PastSummary
+	}
+	return j.State.Summary
 }
 
 // extractor é o ciclo da memória automática.
@@ -49,6 +57,26 @@ type extractor struct {
 	// run lê um bocado da conversa e grava o resultado: notas, propostas e o
 	// estado (resumo e cursor em To).
 	run func(ctx context.Context, job extractJob) error
+	// back é «Processar conversas anteriores» (nil = nunca correu).
+	back *backfill
+}
+
+// tryLock toma a vez de ler (o ciclo e o botão partilham-na, um bocado de
+// cada vez); false se outra leitura está em curso.
+func (x *extractor) tryLock() bool {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.running {
+		return false
+	}
+	x.running = true
+	return true
+}
+
+func (x *extractor) unlock() {
+	x.mu.Lock()
+	x.running = false
+	x.mu.Unlock()
 }
 
 // Instances devolve as instâncias que têm projetos.
@@ -216,18 +244,10 @@ func (h *Hub) forkStart(p Project, s Session, msgs []Message) int {
 // extractTick é uma volta do ciclo: escolhe uma conversa e lê-a.
 func (h *Hub) extractTick(ctx context.Context) {
 	x := h.extract
-	x.mu.Lock()
-	if x.running {
-		x.mu.Unlock()
+	if !x.tryLock() {
 		return
 	}
-	x.running = true
-	x.mu.Unlock()
-	defer func() {
-		x.mu.Lock()
-		x.running = false
-		x.mu.Unlock()
-	}()
+	defer x.unlock()
 
 	now := x.now()
 	job, ok := h.pickJob(now)

@@ -69,11 +69,15 @@ func (h *Hub) claudeNearLimit(threshold int) bool {
 	return u.Status == "rejected" || u.Max() >= float64(threshold)
 }
 
-// askFor monta o pedido com o motor, o modelo e o esforço das definições.
-func (h *Hub) askFor(c memory.ExtractConfig, convEngine string) (askReq, error) {
+// askFor monta o pedido com o motor, o modelo e o esforço das definições
+// (past: os de «Processar conversas anteriores», se estiverem escolhidos).
+func (h *Hub) askFor(c memory.ExtractConfig, convEngine string, past bool) (askReq, error) {
 	engine, err := h.pickEngine(c, convEngine)
 	if err != nil {
 		return askReq{}, err
+	}
+	if past {
+		c = c.ForPast()
 	}
 	r := askReq{Engine: engine, Model: c.ClaudeModel, Effort: c.ClaudeEffort}
 	if engine == EngineCodex {

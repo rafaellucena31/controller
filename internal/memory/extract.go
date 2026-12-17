@@ -40,6 +40,8 @@ type SessionState struct {
 	// (Past é até onde já leu). nil = a conversa nasceu depois.
 	Baseline *Cursor `json:"baseline,omitempty"`
 	Past     Cursor  `json:"past"`
+	// PastSummary é o resumo do passado até Past (o botão lê-o à parte).
+	PastSummary string `json:"past_summary,omitempty"`
 	// Summary é o resumo da conversa até ao cursor.
 	Summary   string    `json:"summary,omitempty"`
 	Engine    string    `json:"engine,omitempty"` // quem leu da última vez: claude ou codex
@@ -181,22 +183,33 @@ type ExtractConfig struct {
 	ClaudeEffort string `json:"claude_effort,omitempty"`
 	CodexModel   string `json:"codex_model,omitempty"`
 	CodexEffort  string `json:"codex_effort,omitempty"`
-	Daily        int    `json:"daily"`
+	// Past* são o modelo e o esforço de «Processar conversas anteriores»
+	// (o motor é escolhido da mesma maneira). Vazio = os de cima.
+	PastClaudeModel  string `json:"past_claude_model,omitempty"`
+	PastClaudeEffort string `json:"past_claude_effort,omitempty"`
+	PastCodexModel   string `json:"past_codex_model,omitempty"`
+	PastCodexEffort  string `json:"past_codex_effort,omitempty"`
+	Daily            int    `json:"daily"`
 	// EnabledAt é quando foi ligada pela última vez (o hub marca aí a linha
 	// de base das conversas que já existiam).
 	EnabledAt time.Time `json:"enabled_at,omitzero"`
 }
 
-// DefaultExtractConfig são as definições de uma instância que nunca as mudou.
 // DefaultExtractConfig são as definições sugeridas. Ler uma conversa é
 // juízo (o que é durável) e cópia exata (a citação), não raciocínio longo:
 // um modelo do meio com esforço médio chega, e 40 leituras por dia não pesam
 // na conta. Testado numa conversa real: Sonnet/medium em 13 s, gpt-6.2-sol/
 // medium em 27 s, as duas com todas as citações certas.
+//
+// Nas conversas anteriores o texto é muito e tudo vai para «Por rever»:
+// esforço baixo. Testado em conversas reais, deu as mesmas notas e citações
+// que o médio.
 func DefaultExtractConfig() ExtractConfig {
 	return ExtractConfig{Engine: ExtractClaude, Threshold: 90, Daily: 40,
 		ClaudeModel: "sonnet", ClaudeEffort: "medium",
-		CodexModel: "gpt-6.2-sol", CodexEffort: "medium"}
+		CodexModel: "gpt-6.2-sol", CodexEffort: "medium",
+		PastClaudeModel: "sonnet", PastClaudeEffort: "low",
+		PastCodexModel: "gpt-6.2-sol", PastCodexEffort: "low"}
 }
 
 // Validate confere o que não depende do hub (os modelos e os esforços são
@@ -316,4 +329,22 @@ func (s *Store) AddUsage(inst string, runs, kb int) (DayUsage, error) {
 	u.KB += kb
 	b, _ := json.Marshal(u)
 	return u, writeAtomic(filepath.Join(s.root, "tmp"), filepath.Join(s.root, "instances", key, "usage.json"), b)
+}
+
+// ForPast são as definições com o modelo e o esforço de «Processar conversas
+// anteriores» no lugar dos de todos os dias (os que estiverem escolhidos).
+func (c ExtractConfig) ForPast() ExtractConfig {
+	if c.PastClaudeModel != "" {
+		c.ClaudeModel = c.PastClaudeModel
+	}
+	if c.PastClaudeEffort != "" {
+		c.ClaudeEffort = c.PastClaudeEffort
+	}
+	if c.PastCodexModel != "" {
+		c.CodexModel = c.PastCodexModel
+	}
+	if c.PastCodexEffort != "" {
+		c.CodexEffort = c.PastCodexEffort
+	}
+	return c
 }

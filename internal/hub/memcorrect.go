@@ -67,7 +67,7 @@ func (h *Hub) memCorrect(inst string, data []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	ask, err := h.askFor(cfg, "")
+	ask, err := h.askFor(cfg, "", false)
 	if err != nil {
 		return nil, err
 	}

@@ -126,34 +126,51 @@ func (h *Hub) memConfigSet(inst string, data []byte) ([]byte, error) {
 	return h.extractInfo(inst, c)
 }
 
-// checkExtractEngines confere os modelos e os esforços escolhidos.
+// checkExtractEngines confere os modelos e os esforços escolhidos (os da
+// leitura do dia a dia e os das conversas anteriores).
 func (h *Hub) checkExtractEngines(c memory.ExtractConfig) error {
-	if c.ClaudeModel != "" && !modelRe.MatchString(c.ClaudeModel) {
-		return errors.New("modelo do Claude inválido")
-	}
-	if c.ClaudeEffort != "" && !efforts[c.ClaudeEffort] {
-		return errors.New("esforço do Claude inválido: use low, medium, high, xhigh ou max")
-	}
 	usesCodex := c.Engine != memory.ExtractClaude
 	if usesCodex && h.cfg.Codex == nil {
 		return errors.New("este hub não tem o Codex (arranque-o com --codex)")
 	}
-	if c.CodexModel != "" && !codexModelRe.MatchString(c.CodexModel) {
-		return errors.New("modelo do Codex inválido")
-	}
-	if c.CodexEffort != "" && !codexEffortRe.MatchString(c.CodexEffort) {
-		return errors.New("esforço do Codex inválido")
-	}
-	if usesCodex && (c.CodexModel != "" || c.CodexEffort != "") {
+	var models []CodexModel
+	for _, set := range []struct {
+		what                                       string
+		claudeModel, claudeEffort, codexModel, eff string
+	}{
+		{"", c.ClaudeModel, c.ClaudeEffort, c.CodexModel, c.CodexEffort},
+		{" (conversas anteriores)", c.PastClaudeModel, c.PastClaudeEffort, c.PastCodexModel, c.PastCodexEffort},
+	} {
+		if set.claudeModel != "" && !modelRe.MatchString(set.claudeModel) {
+			return errors.New("modelo do Claude inválido" + set.what)
+		}
+		if set.claudeEffort != "" && !efforts[set.claudeEffort] {
+			return errors.New("esforço do Claude inválido" + set.what + ": use low, medium, high, xhigh ou max")
+		}
+		if set.codexModel != "" && !codexModelRe.MatchString(set.codexModel) {
+			return errors.New("modelo do Codex inválido" + set.what)
+		}
+		if set.eff != "" && !codexEffortRe.MatchString(set.eff) {
+			return errors.New("esforço do Codex inválido" + set.what)
+		}
+		if !usesCodex || (set.codexModel == "" && set.eff == "") {
+			continue
+		}
 		cli := h.cfg.Codex
-		model := c.CodexModel
+		if models == nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			models = cli.Models(ctx)
+			cancel()
+		}
+		model := set.codexModel
+		if model == "" {
+			model = c.CodexModel
+		}
 		if model == "" {
 			model = cli.Model
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
-		if msg := (&codexRunner{cli: *cli, models: cli.Models(ctx)}).check(codexCall{Model: model, Effort: c.CodexEffort}); msg != "" {
-			return errors.New(codexCheckPT(msg))
+		if msg := (&codexRunner{cli: *cli, models: models}).check(codexCall{Model: model, Effort: set.eff}); msg != "" {
+			return errors.New(codexCheckPT(msg) + set.what)
 		}
 	}
 	return nil

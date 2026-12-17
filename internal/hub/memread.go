@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -62,15 +60,31 @@ func (h *Hub) readChunk(ctx context.Context, job extractJob) error {
 	if err != nil {
 		return err
 	}
-	ex, err := h.readWithClaude(ctx, job, c)
+	ask, err := h.askFor(c, job.Session.Engine)
 	if err != nil {
 		return err
+	}
+	ask.Project, ask.Session, ask.Timeout = job.Project, job.Session.ID, extractTimeout
+	// A memória vista é a da conversa lida (projeto, ligados, empresa), só de
+	// leitura: o modelo pode ler o corpo de uma nota antes de propor alterá-la.
+	mem := h.newMemSession(job.Project, job.Session.ID, ask.Engine, roleRead, nil)
+	if mem == nil {
+		return errNoMemory
+	}
+	ask.Prompt = extractPrompt(job, mem.snapshot())
+	text, err := h.askModel(ctx, ask)
+	if err != nil {
+		return err
+	}
+	ex, err := parseExtraction(text)
+	if err != nil {
+		return fmt.Errorf("%s: %w", ask.Engine, err)
 	}
 	if err := h.applyExtraction(job, ex); err != nil {
 		return err
 	}
 	st := job.State
-	st.Session, st.Project = job.Session.ID, job.Project.ID
+	st.Session, st.Project, st.Engine = job.Session.ID, job.Project.ID, ask.Engine
 	if ex.Summary != "" {
 		st.Summary = ex.Summary
 	}
@@ -78,53 +92,6 @@ func (h *Hub) readChunk(ctx context.Context, job extractJob) error {
 	st.LastRun = h.extract.now()
 	st.Failures, st.NextTry, st.LastError = 0, time.Time{}, ""
 	return h.cfg.Memory.PutSessionState(job.Inst, st)
-}
-
-// readWithClaude corre o turno do Claude (só leitura da memória) e lê o JSON.
-func (h *Hub) readWithClaude(ctx context.Context, job extractJob, c memory.ExtractConfig) (extraction, error) {
-	if h.cfg.Backend == nil {
-		return extraction{}, errors.New("este hub não tem o Claude")
-	}
-	dir := filepath.Join(os.TempDir(), "compilot-memory-extract")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return extraction{}, err
-	}
-	// A memória vista é a da conversa lida (projeto, ligados, empresa), só de
-	// leitura: pode ler o corpo de uma nota antes de propor alterá-la.
-	mem := h.newMemSession(job.Project, job.Session.ID, EngineClaude, roleRead, nil)
-	if mem == nil {
-		return extraction{}, errNoMemory
-	}
-	args, cleanup, err := h.correctArgs(mem)
-	if err != nil {
-		return extraction{}, err
-	}
-	defer cleanup()
-	model := c.ClaudeModel
-	if model == "" {
-		model = extractModel
-	}
-	ctx, cancel := context.WithTimeout(ctx, extractTimeout)
-	defer cancel()
-	sessionID := NewSessionID()
-	t := Turn{
-		Dir:            dir,
-		SessionID:      sessionID,
-		Prompt:         extractPrompt(job, mem.snapshot()),
-		Model:          model,
-		Effort:         c.ClaudeEffort,
-		PermissionMode: "dontAsk",
-		ExtraArgs:      args,
-	}
-	res, err := h.cfg.Backend.Run(ctx, t, func(ev []byte) { h.accounts.seeClaude(ev) })
-	removeClaudeSession(dir, sessionID)
-	if err != nil {
-		return extraction{}, fmt.Errorf("o Claude não respondeu: %w", err)
-	}
-	if res.IsError {
-		return extraction{}, fmt.Errorf("o Claude falhou: %s", clip(res.Text, 300))
-	}
-	return parseExtraction(res.Text)
 }
 
 // extractPrompt é o pedido ao leitor (o mesmo para o Claude e o Codex).
@@ -154,14 +121,14 @@ func extractPrompt(job extractJob, index string) string {
 	}
 	b.WriteString("</messages>\n\n")
 	b.WriteString(`What to keep: durable facts that are not obvious and will help a future conversation — decisions and their reasons, the user's preferences and corrections about how to work, where things are (paths, machines, services, documents), problems and how they were solved, conventions of the project.
-What not to keep: anything already in a note (then propose an update instead: read the note with mcp__memory__memory_read, keep what is still true, and give its version as base), the state of a task that is over, what can be read in the code or in git, small talk, guesses that were not confirmed.
+What not to keep: anything already in a note (then propose an update instead: read the note with memory_read, keep what is still true, and give its version as base), the state of a task that is over, what can be read in the code or in git, small talk, guesses that were not confirmed.
 Never write passwords, tokens, keys or other secrets in a note: only where they are kept (for example the name of an environment variable).
 Scope: "project" by default; "company" only for a fact that holds for every project of this company (a machine, a service, a rule of the company).
 Each candidate needs a quote: a sentence copied exactly, character by character, from one of the messages above (not from the summary), at most 300 characters, that shows the fact.
 Confidence: "high" only when the user said or confirmed the fact and it will stay true; "medium" when it is likely but not confirmed; "low" otherwise.
 Write the notes in the language of the conversation (Portuguese means European Portuguese). The name is kebab-case (lowercase letters, digits, hyphens, at most 64). The description is one line of at most 150 characters, used to decide when the note is relevant. Type is one of user, feedback, project, reference. For feedback and project notes, follow the fact with a "**Porquê:**" line and a "**Como aplicar:**" line.
 Most stretches of a conversation have nothing worth keeping: an empty list is a good answer. At most 5 candidates.
-Use only the mcp__memory__* tools (read-only), and only when you need them.
+Use only the tools of the MCP server "memory" (memory_list, memory_read, search, sessions_list, session_read; read-only), and only when you need them.
 
 Reply with ONLY one JSON object and no other text:
 {"summary": "summary of the whole conversation so far (the summary above plus these messages), at most 1500 characters, in the language of the conversation: what was asked, what was decided, what is still open",

@@ -2,10 +2,14 @@ package hub
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/rafaellucena31/controller/internal/memory"
 )
@@ -256,5 +260,112 @@ func TestApplyExtractionRules(t *testing.T) {
 	// A citação só conta dentro do bocado lido.
 	if quoteIn(extractJob{Msgs: msgs, From: 1, To: 2}, quote) {
 		t.Fatal("citação fora do bocado")
+	}
+}
+
+func TestPickEngine(t *testing.T) {
+	f := newMemFixture(t)
+	f.h.cfg.Codex = &CodexCLI{Bin: os.Args[0]}
+	clock := time.Now()
+	f.h.accounts.now = func() time.Time { return clock }
+	claudeAt := func(used float64, status string) {
+		f.h.accounts.put(AccountUsage{Engine: EngineClaude, Status: status, Windows: []AccountWindow{{Name: "seven_day", Used: used}}})
+	}
+	pick := func(engine, conv string) string {
+		c := memory.DefaultExtractConfig()
+		c.Engine = engine
+		e, err := f.h.pickEngine(c, conv)
+		if err != nil {
+			return "erro"
+		}
+		return e
+	}
+	// Sem dados da conta: fica o Claude.
+	if pick(memory.ExtractAuto, "") != EngineClaude {
+		t.Fatal("auto sem dados")
+	}
+	claudeAt(50, "allowed")
+	cases := []struct{ engine, conv, want string }{
+		{memory.ExtractClaude, EngineCodex, EngineClaude},
+		{memory.ExtractCodex, EngineClaude, EngineCodex},
+		{memory.ExtractSplit, EngineCodex, EngineCodex},
+		{memory.ExtractSplit, EngineClaude, EngineClaude},
+		{memory.ExtractSplit, "", EngineClaude},
+		{memory.ExtractAuto, "", EngineClaude},
+	}
+	for _, c := range cases {
+		if got := pick(c.engine, c.conv); got != c.want {
+			t.Errorf("%s/%s: %s", c.engine, c.conv, got)
+		}
+	}
+	claudeAt(91, "allowed") // passou dos 90 %
+	if pick(memory.ExtractAuto, "") != EngineCodex {
+		t.Fatal("auto acima do limiar")
+	}
+	claudeAt(10, "rejected") // esgotada
+	if pick(memory.ExtractAuto, "") != EngineCodex {
+		t.Fatal("auto com a conta esgotada")
+	}
+	clock = clock.Add(7 * time.Hour) // o valor ficou velho
+	if pick(memory.ExtractAuto, "") != EngineClaude {
+		t.Fatal("auto com dados velhos")
+	}
+	// Sem Codex: o modo automático fica no Claude; pedir o Codex é um erro.
+	f.h.cfg.Codex = nil
+	clock = time.Now()
+	claudeAt(99, "allowed")
+	if pick(memory.ExtractAuto, "") != EngineClaude || pick(memory.ExtractCodex, "") != "erro" || pick(memory.ExtractSplit, EngineCodex) != "erro" {
+		t.Fatal("sem Codex")
+	}
+}
+
+// O Codex lê uma conversa: mesmo prompt, mesma saída, só com a memória em leitura.
+func TestReadChunkCodex(t *testing.T) {
+	rec := filepath.Join(t.TempDir(), "codex.json")
+	t.Setenv(envFakeCodex, rec)
+	t.Setenv(envFakeCodexReply, `{"summary": "Resumo do Codex.", "candidates": [{"name": "nota-codex", "description": "d", "type": "project", "body": "b", "quote": "a frase que o utilizador disse", "confidence": "high", "reason": "r"}]}`)
+	f := newSchedFixture(t)
+	f.h.extract.run = f.h.readChunk
+	f.h.cfg.Codex = &CodexCLI{Bin: os.Args[0]}
+	c, _ := f.mem.ExtractConfig(memInstA)
+	c.Engine, c.CodexModel, c.CodexEffort = memory.ExtractCodex, "gpt-rapido", "medium"
+	f.mem.SetExtractConfig(memInstA, c)
+	writeTranscript(t, f.home, f.gel.Dir, "s-gel", "a frase que o utilizador disse", "ok")
+	f.tick()
+
+	var r struct {
+		Args     []string `json:"args"`
+		Prompt   string   `json:"prompt"`
+		MemToken string   `json:"memToken"`
+	}
+	b, _ := os.ReadFile(rec)
+	json.Unmarshal(b, &r)
+	args := strings.Join(r.Args, " ")
+	if !strings.Contains(args, "-m gpt-rapido") || !strings.Contains(args, `model_reasoning_effort="medium"`) || !strings.Contains(args, `sandbox_mode="read-only"`) ||
+		!strings.Contains(args, "mcp_servers.memory") || strings.Contains(args, "mcp_servers.remote") || strings.Contains(args, "--ephemeral") || r.MemToken == "" {
+		t.Fatalf("args: %s", args)
+	}
+	if !strings.Contains(r.Prompt, `<message n="1" role="user">`) || !strings.Contains(r.Prompt, "Do not run shell commands") {
+		t.Fatalf("prompt: %s", r.Prompt)
+	}
+	if n, err := f.mem.Read(memInstA, memory.ProjectScope(f.gel.ID), "nota-codex"); err != nil || n.Body != "b" {
+		t.Fatalf("nota: %+v %v", n, err)
+	}
+	if st, _, _ := f.mem.SessionState(memInstA, "s-gel"); st.Engine != EngineCodex || st.Summary != "Resumo do Codex." || st.Cursor.Messages != 2 {
+		t.Fatalf("estado: %+v", st)
+	}
+
+	// «Pedir correção» segue as mesmas definições: vai ao Codex.
+	t.Setenv(envFakeCodexReply, `{"action": "update", "description": "d2", "type": "project", "body": "b2", "reason": "ok"}`)
+	n, _ := f.mem.Read(memInstA, memory.ProjectScope(f.gel.ID), "nota-codex")
+	lc := dialHub(t, f.h, memInstA)
+	var cor Correction
+	if err := call(t, lc, "memory.correct", map[string]any{"project": f.gel.ID, "name": "nota-codex", "version": n.Version, "instruction": "muda"}, &cor, nil); err != nil {
+		t.Fatal(err)
+	}
+	b, _ = os.ReadFile(rec)
+	json.Unmarshal(b, &r)
+	if cor.Engine != EngineCodex || cor.Note.Body != "b2" || !strings.Contains(r.Prompt, "<request>\nmuda") {
+		t.Fatalf("correção: %+v", cor)
 	}
 }

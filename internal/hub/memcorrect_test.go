@@ -45,7 +45,7 @@ func TestMemoryCorrect(t *testing.T) {
 	}
 	// O turno: modelo barato, só leitura da memória, nada mais.
 	args := strings.Join(got.ExtraArgs, " ")
-	if got.Model != correctModel || got.PermissionMode != "dontAsk" || !strings.Contains(args, "--strict-mcp-config") ||
+	if got.Model != extractModel || got.PermissionMode != "dontAsk" || !strings.Contains(args, "--strict-mcp-config") ||
 		!strings.Contains(args, "mcp__memory__memory_read") || strings.Contains(args, "memory_write") || strings.Contains(args, "memory_delete") {
 		t.Fatalf("turno: %+v", got)
 	}

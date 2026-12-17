@@ -24,13 +24,11 @@ type Correction struct {
 	Action string      `json:"action"` // update, delete ou none
 	Note   memory.Note `json:"note"`   // a nota proposta (em update)
 	Reason string      `json:"reason"`
-	Base   string      `json:"base"` // a versão corrigida: é a que memory.write tem de levar
+	Base   string      `json:"base"`   // a versão corrigida: é a que memory.write tem de levar
+	Engine string      `json:"engine"` // quem corrigiu: claude ou codex
 }
 
-const (
-	correctModel   = "sonnet"
-	correctTimeout = 4 * time.Minute
-)
+const correctTimeout = 4 * time.Minute
 
 func (h *Hub) memCorrect(inst string, data []byte) ([]byte, error) {
 	var req struct {
@@ -53,9 +51,6 @@ func (h *Hub) memCorrect(inst string, data []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if h.cfg.Backend == nil {
-		return nil, errors.New("este hub não tem o Claude")
-	}
 	n, err := h.cfg.Memory.Read(inst, sc, req.Name)
 	if err != nil {
 		return nil, err
@@ -67,72 +62,56 @@ func (h *Hub) memCorrect(inst string, data []byte) ([]byte, error) {
 	if req.Project != "" {
 		p, _ = h.cfg.Store.Project(req.Project, inst)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), correctTimeout)
-	defer cancel()
-	c, err := h.correctNote(ctx, p, sc, n, req.Instruction)
+	// O motor, o modelo e o esforço são os da memória automática (Definições).
+	cfg, err := h.cfg.Memory.ExtractConfig(inst)
 	if err != nil {
 		return nil, err
 	}
-	h.cfg.Log.Printf("memória: correção pedida para %s (%s)", n.Name, c.Action)
+	ask, err := h.askFor(cfg, "")
+	if err != nil {
+		return nil, err
+	}
+	ask.Project, ask.Timeout = p, correctTimeout
+	c, err := h.correctNote(context.Background(), ask, sc, n, req.Instruction)
+	if err != nil {
+		return nil, err
+	}
+	h.cfg.Log.Printf("memória: correção pedida para %s (%s, %s)", n.Name, c.Action, c.Engine)
 	return reply(c)
 }
 
-// correctNote corre o turno do Claude e lê a resposta (um objeto JSON).
-func (h *Hub) correctNote(ctx context.Context, p Project, sc memory.Scope, n memory.Note, instruction string) (Correction, error) {
-	dir := filepath.Join(os.TempDir(), "compilot-memory-correct")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return Correction{}, err
-	}
-	sessionID := NewSessionID()
-	// Só leitura: pode procurar noutras notas e nas conversas, nunca gravar.
-	mem := h.newMemSession(p, sessionID, "claude", roleRead, nil)
-	args, cleanup, err := h.correctArgs(mem)
-	if err != nil {
-		return Correction{}, err
-	}
-	defer cleanup()
-
+// correctNote faz o pedido ao motor e lê a resposta (um objeto JSON).
+func (h *Hub) correctNote(ctx context.Context, ask askReq, sc memory.Scope, n memory.Note, instruction string) (Correction, error) {
 	where := "the company memory (read by every project of this company)"
 	if !sc.IsCompany() {
-		where = "the memory of the project «" + p.Name + "»"
+		where = "the memory of the project «" + ask.Project.Name + "»"
 	}
-	prompt := "You maintain the notes of the user's COMPILOT memory. The user asks you to correct one note of " + where + ".\n\n" +
+	ask.Prompt = "You maintain the notes of the user's COMPILOT memory. The user asks you to correct one note of " + where + ".\n\n" +
 		"<note>\nname: " + n.Name + "\ndescription: " + n.Description + "\ntype: " + n.Type + "\n\n" + n.Body + "\n</note>\n\n" +
 		"<request>\n" + instruction + "\n</request>\n\n" +
-		"Rewrite the note so that it follows the request. You may use the mcp__memory__* tools (read-only) to check other notes or earlier conversations when the request refers to them; do not use anything else. " +
+		"Rewrite the note so that it follows the request. You may use the tools of the MCP server `memory` (read-only) to check other notes or earlier conversations when the request refers to them; do not use anything else. " +
 		"Do not invent facts beyond the request and what you find. Keep the note's language and style (if it is in Portuguese, European Portuguese), and keep everything the request does not touch. " +
 		"The description is one line of at most 150 characters; type is one of user, feedback, project, reference. Never write passwords, tokens or other secrets, only where they are kept.\n\n" +
 		"Reply with ONLY one JSON object and no other text:\n" +
 		`{"action": "update" | "delete" | "none", "description": "...", "type": "...", "body": "...", "reason": "one or two sentences in European Portuguese saying what you changed and why"}` + "\n" +
 		`Use "delete" only if the user asks to remove the note or it is entirely wrong, and "none" if nothing needs to change (then explain why in reason).`
-	t := Turn{
-		Dir:            dir,
-		SessionID:      sessionID,
-		Prompt:         prompt,
-		Model:          correctModel,
-		PermissionMode: "dontAsk", // o que não está em --allowedTools é recusado
-		ExtraArgs:      args,
-	}
-	res, err := h.cfg.Backend.Run(ctx, t, func([]byte) {})
-	// A conversa do turno não interessa a ninguém: sai do histórico do Claude Code.
-	removeClaudeSession(dir, sessionID)
+	text, err := h.askModel(ctx, ask)
 	if err != nil {
-		return Correction{}, fmt.Errorf("o Claude não respondeu: %w", err)
+		return Correction{}, err
 	}
-	if res.IsError {
-		return Correction{}, fmt.Errorf("o Claude falhou: %s", clip(res.Text, 300))
-	}
-	return parseCorrection(res.Text, n)
+	c, err := parseCorrection(text, n)
+	c.Engine = ask.Engine
+	return c, err
 }
 
-// correctArgs liga o servidor da memória (só leitura) e mais nenhum.
-func (h *Hub) correctArgs(mem *memSession) ([]string, func(), error) {
+// readOnlyMemoryArgs liga ao Claude o servidor da memória (só leitura) e mais
+// nenhum.
+func (h *Hub) readOnlyMemoryArgs(mem *memSession) ([]string, func(), error) {
 	if mem == nil {
 		return nil, nil, errNoMemory
 	}
-	h.mcpOnce.Do(func() { h.mcp, h.mcpErr = newMCPServer(h.cfg.Log.Printf) })
-	if h.mcpErr != nil {
-		return nil, nil, fmt.Errorf("servidor MCP indisponível: %w", h.mcpErr)
+	if err := h.ensureMCP(); err != nil {
+		return nil, nil, err
 	}
 	exe, err := os.Executable()
 	if err != nil {

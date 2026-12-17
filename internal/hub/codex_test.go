@@ -22,6 +22,9 @@ import (
 // ficheiro: grava lá o que recebeu e escreve os eventos que o Codex escreveria.
 const envFakeCodex = "COMPILOT_FAKE_CODEX"
 
+// envFakeCodexReply, se existir, é a resposta final do Codex de teste.
+const envFakeCodexReply = "COMPILOT_FAKE_CODEX_REPLY"
+
 func fakeCodex(out string) {
 	if len(os.Args) > 1 && os.Args[1] == "--version" {
 		fmt.Println("codex-cli 9.9.9")
@@ -38,6 +41,13 @@ func fakeCodex(out string) {
 	cwd, _ := os.Getwd()
 	rec, _ := json.Marshal(map[string]any{"args": os.Args[1:], "prompt": string(prompt), "token": os.Getenv(EnvMCPToken) != "", "memToken": os.Getenv(EnvMCPMemoryToken), "remoteToken": os.Getenv(EnvMCPToken), "cwd": cwd})
 	os.WriteFile(out, rec, 0o600)
+	if reply := os.Getenv(envFakeCodexReply); reply != "" {
+		text, _ := json.Marshal(reply)
+		fmt.Println(`{"type":"thread.started","thread_id":"t-resposta"}`)
+		fmt.Println(`{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":` + string(text) + `,"phase":"final_answer"}}`)
+		fmt.Println(`{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}`)
+		return
+	}
 	if strings.Contains(string(prompt), "ESPERA") {
 		time.Sleep(time.Minute) // até ser cancelado
 	}

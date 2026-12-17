@@ -42,6 +42,7 @@ type SessionState struct {
 	Past     Cursor  `json:"past"`
 	// Summary é o resumo da conversa até ao cursor.
 	Summary   string    `json:"summary,omitempty"`
+	Engine    string    `json:"engine,omitempty"` // quem leu da última vez: claude ou codex
 	LastRun   time.Time `json:"last_run,omitzero"`
 	Failures  int       `json:"failures,omitempty"`
 	NextTry   time.Time `json:"next_try,omitzero"`
@@ -187,8 +188,15 @@ type ExtractConfig struct {
 }
 
 // DefaultExtractConfig são as definições de uma instância que nunca as mudou.
+// DefaultExtractConfig são as definições sugeridas. Ler uma conversa é
+// juízo (o que é durável) e cópia exata (a citação), não raciocínio longo:
+// um modelo do meio com esforço médio chega, e 40 leituras por dia não pesam
+// na conta. Testado numa conversa real: Sonnet/medium em 13 s, gpt-6.2-sol/
+// medium em 27 s, as duas com todas as citações certas.
 func DefaultExtractConfig() ExtractConfig {
-	return ExtractConfig{Engine: ExtractClaude, Threshold: 90, ClaudeModel: "sonnet", Daily: 40}
+	return ExtractConfig{Engine: ExtractClaude, Threshold: 90, Daily: 40,
+		ClaudeModel: "sonnet", ClaudeEffort: "medium",
+		CodexModel: "gpt-6.2-sol", CodexEffort: "medium"}
 }
 
 // Validate confere o que não depende do hub (os modelos e os esforços são

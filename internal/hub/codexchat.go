@@ -337,9 +337,9 @@ func (h *Hub) codexTurn(tctx context.Context, cli *CodexCLI, run *turnRun, p Pro
 		if err := h.cfg.Store.TouchCodexSession(id, p.ID, req.Prompt, req.TitlePrefix, th); err != nil {
 			h.cfg.Log.Printf("gravar índice: %v", err)
 		}
-		msgs := []Message{{Role: "user", Text: req.Prompt}}
+		msgs := []Message{{Role: "user", Text: req.Prompt, Time: start}}
 		if said != "" {
-			msgs = append(msgs, Message{Role: "assistant", Text: said})
+			msgs = append(msgs, Message{Role: "assistant", Text: said, Time: time.Now()})
 		}
 		h.codexAppend(id, msgs...)
 		// O uso da conta do Codex está no registo da conversa.

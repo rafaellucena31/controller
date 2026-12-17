@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 )
 
@@ -383,6 +384,8 @@ func resolveBin(bin string) string {
 type Message struct {
 	Role string `json:"role"` // "user" ou "assistant"
 	Text string `json:"text"`
+	// Time é quando a mensagem foi escrita (vazio nos registos antigos).
+	Time time.Time `json:"time,omitzero"`
 }
 
 // History lê as mensagens de texto de uma sessão a partir do armazenamento do
@@ -408,9 +411,10 @@ func History(projectDir, sessionID string) ([]Message, error) {
 		line, rerr := r.ReadBytes('\n')
 		if len(bytes.TrimSpace(line)) > 0 {
 			var rec struct {
-				Type        string `json:"type"`
-				IsSidechain bool   `json:"isSidechain"`
-				IsMeta      bool   `json:"isMeta"`
+				Type        string    `json:"type"`
+				IsSidechain bool      `json:"isSidechain"`
+				IsMeta      bool      `json:"isMeta"`
+				Timestamp   time.Time `json:"timestamp"`
 				Message     struct {
 					Role    string          `json:"role"`
 					Content json.RawMessage `json:"content"`
@@ -418,7 +422,7 @@ func History(projectDir, sessionID string) ([]Message, error) {
 			}
 			if json.Unmarshal(line, &rec) == nil && (rec.Type == "user" || rec.Type == "assistant") && !rec.IsSidechain && !rec.IsMeta {
 				if txt := contentText(rec.Message.Content); txt != "" {
-					out = append(out, Message{Role: rec.Type, Text: txt})
+					out = append(out, Message{Role: rec.Type, Text: txt, Time: rec.Timestamp})
 				}
 			}
 		}

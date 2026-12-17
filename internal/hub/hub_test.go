@@ -512,7 +512,7 @@ func TestHistoryParsing(t *testing.T) {
 	os.MkdirAll(dir, 0o700)
 	lines := []string{
 		`{"type":"summary","summary":"x"}`,
-		`{"type":"user","message":{"role":"user","content":"primeira pergunta"}}`,
+		`{"type":"user","timestamp":"2026-12-16T09:30:00Z","message":{"role":"user","content":"primeira pergunta"}}`,
 		`{"type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":"..."},{"type":"text","text":"primeira resposta"}]}}`,
 		`{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","name":"Read"}]}}`,
 		`{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"..."}]}}`,
@@ -524,7 +524,7 @@ func TestHistoryParsing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(msgs) != 2 || msgs[0] != (Message{"user", "primeira pergunta"}) || msgs[1] != (Message{"assistant", "primeira resposta"}) {
+	if len(msgs) != 2 || msgs[0] != (Message{Role: "user", Text: "primeira pergunta", Time: time.Date(2026, 12, 16, 9, 30, 0, 0, time.UTC)}) || msgs[1] != (Message{Role: "assistant", Text: "primeira resposta"}) {
 		t.Fatalf("mensagens %+v", msgs)
 	}
 	if msgs, err := History(proj, "nao-existe"); err != nil || msgs != nil {

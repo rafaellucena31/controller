@@ -455,7 +455,7 @@ func TestCodexConversation(t *testing.T) {
 	if err := call(t, lc, "session.history", map[string]string{"session": r1.SessionID}, &msgs, nil); err != nil {
 		t.Fatal(err)
 	}
-	if len(msgs) != 4 || msgs[0] != (Message{Role: "user", Text: "Qual é o segredo?"}) || msgs[1] != (Message{Role: "assistant", Text: "Vou ler o ficheiro.\n\nO segredo é AZUL."}) || msgs[2].Text != "e agora?" {
+	if len(msgs) != 4 || msgs[0].Role != "user" || msgs[0].Text != "Qual é o segredo?" || msgs[1].Role != "assistant" || msgs[1].Text != "Vou ler o ficheiro.\n\nO segredo é AZUL." || msgs[2].Text != "e agora?" || msgs[0].Time.IsZero() || msgs[1].Time.Before(msgs[0].Time) {
 		t.Fatalf("histórico = %+v", msgs)
 	}
 

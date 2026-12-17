@@ -108,7 +108,10 @@ func extractPrompt(job extractJob, index string) string {
 	var b strings.Builder
 	b.WriteString("You read a conversation between the user and an AI assistant in COMPILOT, after it ended, and keep the COMPILOT memory up to date: notes that later conversations of this project read when they start. ")
 	b.WriteString("The assistant of the conversation could save notes while it ran, but it often forgets. Your job is to find what it should have saved and did not.\n\n")
-	fmt.Fprintf(&b, "Project: «%s». Conversation: «%s».\n\n", job.Project.Name, job.Session.Title)
+	fmt.Fprintf(&b, "Project: «%s». Conversation: «%s».\n", job.Project.Name, job.Session.Title)
+	// As datas relativas («ontem», «na sexta») só se convertem sabendo o dia
+	// de cada mensagem; nos registos antigos, sem hora, vale a da conversa.
+	fmt.Fprintf(&b, "Today is %s. The conversation was last active on %s.\n\n", extractDay(time.Now()), extractDay(job.Session.Updated))
 	b.WriteString(index)
 	b.WriteString("\n<summary-so-far>\n")
 	if sum := job.prior(); sum != "" {
@@ -126,7 +129,11 @@ func extractPrompt(job extractJob, index string) string {
 		if len(text) > extractChunk {
 			text = clip(text, extractChunk/2) + "\n[… message cut …]"
 		}
-		fmt.Fprintf(&b, "<message n=\"%d\" role=\"%s\">\n%s\n</message>\n", i+1, m.Role, text)
+		when := ""
+		if !m.Time.IsZero() {
+			when = fmt.Sprintf(" date=\"%s\"", extractDay(m.Time))
+		}
+		fmt.Fprintf(&b, "<message n=\"%d\" role=\"%s\"%s>\n%s\n</message>\n", i+1, m.Role, when, text)
 	}
 	b.WriteString("</messages>\n\n")
 	b.WriteString(`What to keep: durable facts that are not obvious and will help a future conversation — decisions and their reasons, the user's preferences and corrections about how to work, where things are (paths, machines, services, documents), problems and how they were solved, conventions of the project.
@@ -136,14 +143,24 @@ Scope: "project" by default; "company" only for a fact that holds for every proj
 Each candidate needs a quote: a sentence copied exactly, character by character, from one of the messages above (not from the summary), at most 300 characters, that shows the fact.
 Confidence: "high" only when the user said or confirmed the fact and it will stay true; "medium" when it is likely but not confirmed; "low" otherwise.
 Write the notes in the language of the conversation (Portuguese means European Portuguese). The name is kebab-case (lowercase letters, digits, hyphens, at most 64). The description is one line of at most 150 characters, used to decide when the note is relevant. Type is one of user, feedback, project, reference. For feedback and project notes, follow the fact with a "**Porquê:**" line and a "**Como aplicar:**" line.
+The "**Porquê:**" line gives only a reason that was said in the conversation by the user, or stated by the assistant and accepted by the user. Never infer one, and never use the assistant's general explanations of a topic as the reason for a decision: with no reason given, leave the "**Porquê:**" line out.
+Turn every relative date into an absolute one (YYYY-MM-DD), counted from the date of the message that says it (or the day the conversation was last active, when a message has no date): "fechado ontem" in a message of 2026-12-17 becomes "decidido em 2026-12-16". Keep the date of a decision in the note.
 Most stretches of a conversation have nothing worth keeping: an empty list is a good answer. At most 5 candidates.
 Use only the tools of the MCP server "memory" (memory_list, memory_read, search, sessions_list, session_read; read-only), and only when you need them.
 
 Reply with ONLY one JSON object and no other text:
-{"summary": "summary of the whole conversation so far (the summary above plus these messages), at most 1500 characters, in the language of the conversation: what was asked, what was decided, what is still open",
+{"summary": "summary of the whole conversation so far (the summary above plus these messages), at most 1500 characters, in the language of the conversation: what was asked, what was decided (with absolute dates), what is still open; leave out how the user wanted the answer formatted and other details of the exchange itself",
  "candidates": [{"scope": "project" | "company", "action": "create" | "update", "name": "...", "description": "...", "type": "...", "body": "...", "base": "version read (update only)", "quote": "...", "confidence": "high" | "medium" | "low", "reason": "one sentence in European Portuguese: why this is worth keeping"}]}
 `)
 	return b.String()
+}
+
+// extractDay é o dia de t na hora local do hub, como o leitor o vê.
+func extractDay(t time.Time) string {
+	if t.IsZero() {
+		return "an unknown day"
+	}
+	return t.Local().Format("2006-01-02 (Monday)")
 }
 
 // parseExtraction lê o objeto JSON da resposta (tolera texto ou ``` à volta).

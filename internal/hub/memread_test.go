@@ -153,8 +153,11 @@ func TestReadChunkIndex(t *testing.T) {
 	var prompt string
 	f.h.cfg.Backend = backendFunc(func(tn Turn) TurnResult { prompt = tn.Prompt; return TurnResult{Text: `{"summary": "s"}`} })
 	writeTranscript(t, f.home, f.gel.Dir, "s-gel", "a", "b")
-	if err := f.h.readChunk(context.Background(), extractJob{Inst: memInstA, Project: f.gel, Session: Session{ID: "s-gel"}, Msgs: []Message{{"user", "a"}, {"assistant", "b"}}, To: 2}); err != nil {
+	if err := f.h.readChunk(context.Background(), extractJob{Inst: memInstA, Project: f.gel, Session: Session{ID: "s-gel"}, Msgs: []Message{{Role: "user", Text: "a", Time: time.Date(2026, 12, 17, 12, 0, 0, 0, time.Local)}, {Role: "assistant", Text: "b"}}, To: 2}); err != nil {
 		t.Fatal(err)
+	}
+	if !strings.Contains(prompt, `<message n="1" role="user" date="2026-12-17 (Thursday)">`) || !strings.Contains(prompt, `<message n="2" role="assistant">`) || !strings.Contains(prompt, "Today is ") || !strings.Contains(prompt, "Never infer one") {
+		t.Fatalf("datas e regras: %s", prompt)
 	}
 	if !strings.Contains(prompt, "do-quote") || strings.Contains(prompt, "do-outro") {
 		t.Fatalf("índice: %s", prompt)
@@ -166,8 +169,8 @@ func TestApplyExtractionRules(t *testing.T) {
 	f := newSchedFixture(t)
 	sc := memory.ProjectScope(f.gel.ID)
 	msgs := []Message{
-		{"user", "a base de dados de testes fica no servidor   SQL02, na instância GELTEST"},
-		{"assistant", "Combinado: passo a usar sempre o SQL02\\GELTEST nos testes."},
+		{Role: "user", Text: "a base de dados de testes fica no servidor   SQL02, na instância GELTEST"},
+		{Role: "assistant", Text: "Combinado: passo a usar sempre o SQL02\\GELTEST nos testes."},
 	}
 	job := extractJob{Inst: memInstA, Project: f.gel, Session: Session{ID: "s-gel"}, Msgs: msgs, To: 2}
 	quote := "a base de dados de testes fica no servidor SQL02, na instância GELTEST" // espaços normalizados
@@ -374,8 +377,8 @@ func TestReadChunkCodex(t *testing.T) {
 func TestSummaries(t *testing.T) {
 	f := newSchedFixture(t)
 	writeTranscript(t, f.home, f.gel.Dir, "s-gel", "a", "b", "c")
-	b := cursorAt([]Message{{"user", "a"}}, 1)
-	f.mem.PutSessionState(memInstA, memory.SessionState{Session: "s-gel", Project: f.gel.ID, Summary: "Compilámos o AngelGit na .119 com o MSBuild.", Cursor: cursorAt([]Message{{"user", "a"}, {"assistant", "b"}}, 2), Baseline: &b, Engine: EngineCodex})
+	b := cursorAt([]Message{{Role: "user", Text: "a"}}, 1)
+	f.mem.PutSessionState(memInstA, memory.SessionState{Session: "s-gel", Project: f.gel.ID, Summary: "Compilámos o AngelGit na .119 com o MSBuild.", Cursor: cursorAt([]Message{{Role: "user", Text: "a"}, {Role: "assistant", Text: "b"}}, 2), Baseline: &b, Engine: EngineCodex})
 	f.mem.PutSessionState(memInstA, memory.SessionState{Session: "s-outro", Project: f.outro.ID, Summary: "Outro projeto, também MSBuild."})
 	m := f.session(t, roleRead)
 

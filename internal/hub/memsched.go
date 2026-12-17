@@ -1,0 +1,277 @@
+package hub
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/rafaellucena31/controller/internal/memory"
+)
+
+// Memória automática: de 5 em 5 minutos, o hub escolhe UMA conversa parada
+// com mensagens por ler e entrega-a a quem a lê (extractJob). Só corre com o
+// hub sem pedidos a correr e dentro do limite diário da instância.
+
+const (
+	extractEvery   = 5 * time.Minute  // de quanto em quanto tempo procura
+	extractIdle    = 20 * time.Minute // há quanto tempo a conversa tem de estar parada
+	extractMinNew  = 2                // mensagens novas, no mínimo
+	extractMaxWait = 6 * time.Hour    // espera máxima depois de falhas seguidas
+)
+
+// extractJob é uma conversa a ler, das mensagens From a To (exclusive).
+type extractJob struct {
+	Inst    string
+	Project Project
+	Session Session
+	State   memory.SessionState
+	Msgs    []Message // a conversa inteira (texto)
+	From    int
+	// Reread: a conversa foi reescrita (o hash do cursor já não bate) e é lida
+	// de novo desde o início; o que daí sair vai todo para «Por rever».
+	Reread bool
+}
+
+// extractor é o ciclo da memória automática.
+type extractor struct {
+	mu      sync.Mutex
+	running bool // há uma leitura em curso (só uma de cada vez)
+	now     func() time.Time
+	// run lê a conversa e grava o resultado (notas, propostas, estado).
+	run func(ctx context.Context, job extractJob) error
+}
+
+// Instances devolve as instâncias que têm projetos.
+func (s *Store) Instances() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.refresh()
+	seen := map[string]bool{}
+	var out []string
+	for _, p := range s.data.Projects {
+		if p.Instance != "" && !seen[p.Instance] {
+			seen[p.Instance] = true
+			out = append(out, p.Instance)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// hubBusy diz se o hub tem algum pedido a correr (turnos ou processos vivos).
+// O estado de cada processo vivo é perguntado sem h.mu (cada um tem o seu).
+func (h *Hub) hubBusy() bool {
+	h.mu.Lock()
+	busy := len(h.running) > 0
+	lives := make([]*liveSession, 0, len(h.live))
+	for _, lv := range h.live {
+		lives = append(lives, lv)
+	}
+	h.mu.Unlock()
+	if busy {
+		return true
+	}
+	for _, lv := range lives {
+		if lv.isBusy() {
+			return true
+		}
+	}
+	return false
+}
+
+// sessionBusy diz se esta conversa tem um pedido a correr.
+func (h *Hub) sessionBusy(id string) bool {
+	h.mu.Lock()
+	_, busy := h.running[id]
+	lv := h.live[id]
+	h.mu.Unlock()
+	return busy || (lv != nil && lv.isBusy())
+}
+
+// lastActivity é a última vez que a conversa mexeu: no índice ou no ficheiro
+// do Claude Code (um processo vivo escreve nele antes de o índice saber).
+func lastActivity(s Session, p Project) time.Time {
+	t := s.Updated
+	if s.Engine != EngineCodex {
+		if home, err := os.UserHomeDir(); err == nil {
+			if fi, err := os.Stat(filepath.Join(home, ".claude", "projects", encodeDir(p.Dir), s.ID+".jsonl")); err == nil && fi.ModTime().After(t) {
+				t = fi.ModTime()
+			}
+		}
+	}
+	return t
+}
+
+// pickJob escolhe a conversa a ler agora (ok = false se nenhuma). Entre as
+// que podem, escolhe a que está parada há mais tempo.
+func (h *Hub) pickJob(now time.Time) (extractJob, bool) {
+	if h.cfg.Memory == nil || !h.cfg.MemoryExtract || h.hubBusy() {
+		return extractJob{}, false
+	}
+	var best extractJob
+	var bestAt time.Time
+	found := false
+	for _, inst := range h.cfg.Store.Instances() {
+		c, err := h.cfg.Memory.ExtractConfig(inst)
+		if err != nil || !c.Enabled {
+			continue
+		}
+		if u, err := h.cfg.Memory.UsageToday(inst); err != nil || u.Runs >= c.Daily {
+			continue
+		}
+		for _, p := range h.cfg.Store.Projects(inst) {
+			for _, s := range h.cfg.Store.Sessions(p.ID) {
+				at := lastActivity(s, p)
+				if now.Sub(at) < extractIdle || (found && !at.Before(bestAt)) || h.sessionBusy(s.ID) {
+					continue
+				}
+				job, ok := h.jobFor(inst, p, s, now)
+				if ok {
+					best, bestAt, found = job, at, true
+				}
+			}
+		}
+	}
+	return best, found
+}
+
+// jobFor vê se a conversa tem mensagens por ler e de onde começar.
+func (h *Hub) jobFor(inst string, p Project, s Session, now time.Time) (extractJob, bool) {
+	st, ok, err := h.cfg.Memory.SessionState(inst, s.ID)
+	if err != nil {
+		return extractJob{}, false
+	}
+	if ok && now.Before(st.NextTry) {
+		return extractJob{}, false
+	}
+	msgs, err := h.conversationText(s, p)
+	if err != nil {
+		return extractJob{}, false
+	}
+	job := extractJob{Inst: inst, Project: p, Session: s, State: st, Msgs: msgs}
+	switch {
+	case !ok:
+		// Conversa sem estado: nasceu depois de a extração ser ligada. Um fork
+		// começa onde a original estava.
+		job.State = memory.SessionState{Session: s.ID, Project: p.ID}
+		job.From = h.forkStart(p, s, msgs)
+	case cursorAt(msgs, st.Cursor.Messages).Hash != st.Cursor.Hash || st.Cursor.Messages > len(msgs):
+		job.From, job.Reread = 0, true
+	default:
+		job.From = st.Cursor.Messages
+	}
+	if len(msgs)-job.From < extractMinNew {
+		return extractJob{}, false
+	}
+	return job, true
+}
+
+// forkStart é onde começa a leitura de uma conversa nova: 0, ou o ponto do
+// fork. Para os forks antigos (sem ForkAt), o prefixo comum mais longo com
+// outra conversa do mesmo projeto.
+func (h *Hub) forkStart(p Project, s Session, msgs []Message) int {
+	if s.ForkOf != "" {
+		if s.ForkAt <= len(msgs) {
+			return s.ForkAt
+		}
+		return 0
+	}
+	best := 0
+	for _, o := range h.cfg.Store.Sessions(p.ID) {
+		if o.ID == s.ID || o.Engine != s.Engine || !o.Created.Before(s.Created) {
+			continue
+		}
+		other, err := h.conversationText(o, p)
+		if err != nil {
+			continue
+		}
+		n := 0
+		for n < len(msgs) && n < len(other) && msgs[n] == other[n] {
+			n++
+		}
+		best = max(best, n)
+	}
+	if best < 2 { // uma mensagem igual não faz um fork
+		return 0
+	}
+	return best
+}
+
+// extractTick é uma volta do ciclo: escolhe uma conversa e lê-a.
+func (h *Hub) extractTick(ctx context.Context) {
+	x := h.extract
+	x.mu.Lock()
+	if x.running {
+		x.mu.Unlock()
+		return
+	}
+	x.running = true
+	x.mu.Unlock()
+	defer func() {
+		x.mu.Lock()
+		x.running = false
+		x.mu.Unlock()
+	}()
+
+	now := x.now()
+	job, ok := h.pickJob(now)
+	if !ok {
+		return
+	}
+	h.runJob(ctx, job, now)
+}
+
+// runJob lê a conversa e conta a execução no uso de hoje. Uma falha deixa o
+// cursor onde estava e afasta a próxima tentativa (5 min, 10, 20, ... até 6 h).
+func (h *Hub) runJob(ctx context.Context, job extractJob, now time.Time) {
+	kb := 0
+	for _, m := range job.Msgs[job.From:] {
+		kb += len(m.Text)
+	}
+	kb = (kb + 1023) / 1024
+	if _, err := h.cfg.Memory.AddUsage(job.Inst, 1, kb); err != nil {
+		h.cfg.Log.Printf("memória automática: contar o uso: %v", err)
+	}
+	err := h.extract.run(ctx, job)
+	if err == nil {
+		return
+	}
+	st, ok, rerr := h.cfg.Memory.SessionState(job.Inst, job.Session.ID)
+	if rerr != nil {
+		return
+	}
+	if !ok {
+		st = job.State
+	}
+	st.Failures++
+	wait := extractEvery << min(st.Failures-1, 7)
+	st.NextTry = now.Add(min(wait, extractMaxWait))
+	st.LastError = err.Error()
+	if perr := h.cfg.Memory.PutSessionState(job.Inst, st); perr != nil {
+		h.cfg.Log.Printf("memória automática: gravar a falha: %v", perr)
+	}
+	h.cfg.Log.Printf("memória automática: a leitura da conversa %s falhou (%d.ª vez, volta às %s): %v", job.Session.ID, st.Failures, st.NextTry.Local().Format("15:04"), err)
+}
+
+// StartExtractor arranca o ciclo da memória automática (só com --memory e
+// --memory-extract). Acaba com ctx.
+func (h *Hub) StartExtractor(ctx context.Context) {
+	if h.cfg.Memory == nil || !h.cfg.MemoryExtract || h.extract.run == nil {
+		return
+	}
+	go func() {
+		t := time.NewTicker(extractEvery)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				h.extractTick(ctx)
+			}
+		}
+	}()
+}

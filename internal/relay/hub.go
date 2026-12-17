@@ -74,7 +74,7 @@ type Hub struct {
 
 	mu    sync.Mutex
 	rooms map[string]*room
-	fails map[string]*failEntry
+	fails *failTable
 
 	guests guestDoor // convidados dos links de coworking (ver cowork.go)
 }
@@ -82,12 +82,6 @@ type Hub struct {
 type room struct {
 	listeners []*peer
 	dialers   []*peer
-}
-
-type failEntry struct {
-	n           int
-	first       time.Time
-	lockedUntil time.Time
 }
 
 type peer struct {
@@ -109,7 +103,7 @@ func NewHub(cfg HubConfig) *Hub {
 		cfg:   cfg,
 		sem:   make(chan struct{}, cfg.MaxConns),
 		rooms: map[string]*room{},
-		fails: map[string]*failEntry{},
+		fails: newFailTable(cfg.MaxFails, cfg.FailWindow, cfg.Lockout),
 	}
 }
 
@@ -131,13 +125,13 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if h.locked(ip) {
+	if h.fails.locked(ip) {
 		http.Error(w, "bloqueado", http.StatusTooManyRequests)
 		return
 	}
 	tok, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if subtle.ConstantTimeCompare([]byte(tok), []byte(h.cfg.Token)) != 1 {
-		if h.fail(ip) {
+		if h.fails.fail(ip) {
 			h.cfg.Log.Printf("token errado de %s: IP bloqueado por %s", ip, h.cfg.Lockout)
 		} else {
 			h.cfg.Log.Printf("token errado de %s", ip)
@@ -363,37 +357,4 @@ func (h *Hub) leave(p *peer) bool {
 		delete(h.rooms, p.room)
 	}
 	return true
-}
-
-func (h *Hub) locked(ip string) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	e := h.fails[ip]
-	return e != nil && time.Now().Before(e.lockedUntil)
-}
-
-// fail regista um token errado e devolve true se o IP ficou bloqueado agora.
-func (h *Hub) fail(ip string) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	now := time.Now()
-	if len(h.fails) > 4096 {
-		for k, e := range h.fails {
-			if now.Sub(e.first) > h.cfg.FailWindow && now.After(e.lockedUntil) {
-				delete(h.fails, k)
-			}
-		}
-	}
-	e := h.fails[ip]
-	if e == nil || now.Sub(e.first) > h.cfg.FailWindow {
-		e = &failEntry{first: now}
-		h.fails[ip] = e
-	}
-	e.n++
-	if e.n >= h.cfg.MaxFails {
-		e.lockedUntil = now.Add(h.cfg.Lockout)
-		e.n, e.first = 0, now
-		return true
-	}
-	return false
 }

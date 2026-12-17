@@ -10,7 +10,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,6 +23,8 @@ import (
 // memEnv é um relay com memória externa e um conector por registar.
 type memEnv struct {
 	t     *testing.T
+	store *MemStore
+	hub   *Hub
 	url   string
 	dir   string
 	id    string
@@ -41,9 +45,11 @@ func startMem(t *testing.T, dir string, mod func(*MemConfig)) *memEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ts := httptest.NewServer(NewHub(HubConfig{Token: testToken, Mem: s}))
+	t.Cleanup(s.Close)
+	hub := NewHub(HubConfig{Token: testToken, Mem: s})
+	ts := httptest.NewServer(hub)
 	t.Cleanup(ts.Close)
-	return &memEnv{t: t, url: ts.URL, dir: dir, id: memshare.NewID(), read: memshare.NewToken(), write: memshare.NewToken()}
+	return &memEnv{t: t, store: s, hub: hub, url: ts.URL, dir: dir, id: memshare.NewID(), read: memshare.NewToken(), write: memshare.NewToken()}
 }
 
 type memResp struct {
@@ -287,7 +293,7 @@ func TestMemLimits(t *testing.T) {
 	e.want(e.put(small), 204, "", "blob pequeno")
 	bigMan := append([]byte{1}, bytes.Repeat([]byte{3}, 600)...)
 	e.want(e.commit(1, bigMan, small), 413, memshare.CodeTooLarge, "manifesto grande")
-	keep := make([][]byte, memMaxKeep+1)
+	keep := make([][]byte, 513)
 	for i := range keep {
 		keep[i] = []byte{byte(i), byte(i >> 8)}
 	}
@@ -465,19 +471,37 @@ func TestMemFaults(t *testing.T) {
 	if left, _ := filepath.Glob(filepath.Join(e.dir, e.id, "state-*.tmp")); len(left) != 0 {
 		t.Fatalf("temporários do estado deixados: %v", left)
 	}
+	// O arranque apaga os envios sem commit: B tem de ser enviado de novo.
+	if _, err := os.Stat(filepath.Join(e.dir, e.id, "o", memshare.BlobName(b))); !os.IsNotExist(err) {
+		t.Fatalf("o envio sem commit sobreviveu ao arranque: %v", err)
+	}
+	e.want(e.put(b), 204, "", "B de novo")
 
 	// Falha depois do rename (sem fsync da pasta): vale a nova, mas nada se
 	// apaga, e a repetição dá sucesso.
 	setFault(t, "state-sync")
 	e.want(e.commit(2, m2, b), 500, memshare.CodeInternal, "commit sem fsync")
+	// Enquanto a pasta não se sincroniza, nada é servido e a limpeza guarda a
+	// geração anterior (é a que uma falha de energia traria de volta).
+	setFault(t, "settle")
+	e.want(e.do("GET", "/v1/mem/"+e.id+"/manifest", "read", nil), 500, memshare.CodeInternal, "manifesto por sincronizar")
+	e.want(e.commit(2, m2, b), 500, memshare.CodeInternal, "repetição por sincronizar")
+	e.store.sweep(time.Now().Add(2 * time.Hour))
+	pathA := filepath.Join(e.dir, e.id, "o", memshare.BlobName(a))
+	if _, err := os.Stat(pathA); err != nil {
+		t.Fatalf("a limpeza apagou a geração durável: %v", err)
+	}
+	e.checkTotal(int64(len(a) + len(b) + len(m2)))
 	memFault = nil
+	e.want(e.commit(2, m2, b), 200, "", "repetição depois de sincronizar")
 	if !bytes.Equal(man(e), m2) {
 		t.Fatal("a geração nova não ficou em vigor")
 	}
-	if _, err := os.Stat(filepath.Join(e.dir, e.id, "o", memshare.BlobName(a))); err != nil {
-		t.Fatalf("o blob da geração anterior foi apagado sem fsync: %v", err)
+	e.checkTotal(int64(len(b) + len(m2)))
+	e.store.sweep(time.Now())
+	if _, err := os.Stat(pathA); !os.IsNotExist(err) {
+		t.Fatalf("depois de sincronizar, a geração anterior ficou: %v", err)
 	}
-	e.want(e.commit(2, m2, b), 200, "", "repetição depois da falha")
 
 	// Falha a promover um envio: nada fica à espera nem em tmp/.
 	c := blobOf(5, 100)
@@ -557,5 +581,428 @@ func TestMemOverlap(t *testing.T) {
 	rest, err := io.ReadAll(resp.Body)
 	if err != nil || !bytes.Equal(append(head, rest...), a) {
 		t.Fatalf("leitura aberta cortada: %d bytes, %v", len(head)+len(rest), err)
+	}
+}
+
+// other é outro conector no mesmo relay.
+func (e *memEnv) other() *memEnv {
+	o := *e
+	o.id, o.read, o.write = memshare.NewID(), memshare.NewToken(), memshare.NewToken()
+	return &o
+}
+
+// checkTotal confere que o total do relay é a soma das pegadas.
+func (e *memEnv) checkTotal(want int64) {
+	e.t.Helper()
+	s := e.store
+	s.mu.Lock()
+	var sum int64
+	for _, c := range s.conns {
+		c.mu.Lock()
+		sum += c.footprint()
+		c.mu.Unlock()
+	}
+	s.mu.Unlock()
+	s.qmu.Lock()
+	total := s.total
+	s.qmu.Unlock()
+	if total != sum || (want >= 0 && total != want) {
+		e.t.Fatalf("total %d, soma das pegadas %d, quero %d", total, sum, want)
+	}
+}
+
+func TestMemRevoke(t *testing.T) {
+	e := startMem(t, "", func(c *MemConfig) { c.MaxConns = 1 })
+	e.want(e.register(), 201, "", "registo")
+	a, m := blobOf(1, 100), blobOf(2, 60)
+	e.want(e.put(a), 204, "", "envio")
+	e.want(e.commit(1, m, a), 200, "", "commit")
+	e.want(e.put(blobOf(3, 100)), 204, "", "envio à espera")
+	f := e.other()
+	e.want(f.register(), 507, memshare.CodeQuota, "segundo conector vivo com MaxConns 1")
+
+	e.want(e.do("POST", "/v1/mem/"+e.id+"/revoke", "read", nil), 401, memshare.CodeBadToken, "revogar com o token de leitura")
+	e.want(e.do("POST", "/v1/mem/"+e.id+"/revoke", "write", nil), 200, "", "revogar")
+	base := "/v1/mem/" + e.id
+	e.want(e.do("GET", base+"/manifest", "read", nil), 410, memshare.CodeRevoked, "manifesto")
+	e.want(e.do("GET", base+"/o/"+memshare.BlobName(a), "read", nil), 410, memshare.CodeRevoked, "blob")
+	e.want(e.do("GET", base+"/state", "write", nil), 410, memshare.CodeRevoked, "estado")
+	e.want(e.put(a), 410, memshare.CodeRevoked, "envio")
+	e.want(e.commit(2, m, a), 410, memshare.CodeRevoked, "commit")
+	e.want(e.do("POST", base+"/revoke", "write", nil), 410, memshare.CodeRevoked, "revogar de novo")
+	e.want(e.register(), 409, memshare.CodeExists, "registar o id revogado")
+	if left, _ := os.ReadDir(filepath.Join(e.dir, e.id, "o")); len(left) != 0 {
+		t.Fatalf("ficaram %d blobs depois de revogar", len(left))
+	}
+	e.checkTotal(0)
+	e.want(f.register(), 201, "", "o revogado não conta para MaxConns")
+
+	// Depois de reabrir continua revogado, e o estado guardado não tem dados.
+	e2 := startMem(t, e.dir, func(c *MemConfig) { c.MaxConns = 1 })
+	e2.id, e2.read, e2.write = e.id, e.read, e.write
+	e2.want(e2.do("GET", base+"/manifest", "read", nil), 410, memshare.CodeRevoked, "manifesto depois de reabrir")
+	e2.want(e2.register(), 409, memshare.CodeExists, "registar o revogado depois de reabrir")
+	raw, _ := os.ReadFile(filepath.Join(e.dir, e.id, memStateFile))
+	var st memState
+	if json.Unmarshal(raw, &st) != nil || !st.Revoked || len(st.Manifest) != 0 || len(st.Blobs) != 0 || st.Seq != 1 {
+		t.Fatalf("estado revogado: %s", raw)
+	}
+}
+
+// TestMemRevokeDuringUpload: um envio que acaba depois da revogação é recusado
+// e não deixa nada.
+func TestMemRevokeDuringUpload(t *testing.T) {
+	e := startMem(t, "", nil)
+	e.want(e.register(), 201, "", "registo")
+	blob := blobOf(4, 100000)
+	pr, pw := io.Pipe()
+	req, _ := http.NewRequest("POST", e.url+"/v1/mem/"+e.id+"/o/"+memshare.BlobName(blob), pr)
+	req.Header.Set(memWriteHeader, hex.EncodeToString(e.write))
+	got := make(chan int, 1)
+	go func() {
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			got <- -1
+			return
+		}
+		defer resp.Body.Close()
+		if pe := memshare.ReadError(resp); pe != nil && pe.Code == memshare.CodeRevoked {
+			got <- 410
+			return
+		}
+		got <- -resp.StatusCode // sem o erro do protocolo
+	}()
+	pw.Write(blob[:50000])
+	waitFiles(t, filepath.Join(e.dir, e.id, "tmp"), 1) // o envio já passou a autorização
+	e.want(e.do("POST", "/v1/mem/"+e.id+"/revoke", "write", nil), 200, "", "revogar a meio do envio")
+	pw.Write(blob[50000:])
+	pw.Close()
+	if code := <-got; code != 410 {
+		t.Fatalf("envio acabado depois da revogação: %d", code)
+	}
+	if left, _ := os.ReadDir(filepath.Join(e.dir, e.id, "o")); len(left) != 0 {
+		t.Fatalf("o envio deixou %d blobs", len(left))
+	}
+	e.checkTotal(0)
+}
+
+// waitFiles espera até a pasta ter n entradas.
+func waitFiles(t *testing.T, dir string, n int) {
+	t.Helper()
+	for i := 0; ; i++ {
+		left, _ := os.ReadDir(dir)
+		if len(left) == n {
+			return
+		}
+		if i == 200 {
+			t.Fatalf("%s: %d entradas, quero %d", dir, len(left), n)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestMemQuotas(t *testing.T) {
+	e := startMem(t, "", func(c *MemConfig) {
+		c.MaxBlob, c.MaxConnBytes, c.MaxPendingBytes, c.MaxPendingBlobs, c.MaxTotal = 1100, 2500, 2500, 3, 5000
+	})
+	e.want(e.register(), 201, "", "registo")
+	a, b, c := blobOf(1, 1000), blobOf(2, 1000), blobOf(3, 1000)
+	m := blobOf(9, 60)
+	e.want(e.put(a), 204, "", "A")
+	e.want(e.put(b), 204, "", "B")
+	e.want(e.put(c), 507, memshare.CodeQuota, "C passa a quota dos envios à espera")
+	e.want(e.commit(1, m, a, b), 200, "", "commit A+B")
+	e.checkTotal(int64(len(a) + len(b) + len(m)))
+
+	// Cheio (2063 de 2500), consegue publicar a geração seguinte: a quota
+	// dos envios à espera é à parte.
+	c2 := blobOf(4, 1000)
+	e.want(e.put(c), 204, "", "C")
+	e.want(e.put(c2), 204, "", "C2")
+	e.want(e.commit(2, m, a, b, c), 507, memshare.CodeQuota, "geração acima da quota do conector")
+	e.want(e.commit(2, m, c, c2), 200, "", "geração seguinte com o conector cheio")
+	e.checkTotal(int64(len(c) + len(c2) + len(m)))
+
+	// Em número de envios à espera.
+	small := func(i byte) []byte { return blobOf(10+i, 50) }
+	for i := byte(0); i < 3; i++ {
+		e.want(e.put(small(i)), 204, "", "pequeno")
+	}
+	e.want(e.put(small(3)), 507, memshare.CodeQuota, "quarto envio à espera com MaxPendingBlobs 3")
+
+	// O total do relay: o outro conector só tem o que sobra, e a reserva
+	// conta antes de ler (sem Content-Length reserva MaxBlob).
+	f := e.other()
+	e.want(f.register(), 201, "", "outro conector")
+	e.checkTotal(-1)
+	used := e.store.total
+	room := e.store.cfg.MaxTotal - used // 5000 - 2063 - 150 = 2787
+	e.want(f.put(blobOf(5, 1000)), 204, "", "cabe no total")
+	e.want(f.put(blobOf(6, 1000)), 204, "", "cabe no total")
+	if room-2002 >= 1001 {
+		t.Fatalf("o teste esperava o total quase cheio: sobram %d", room-2002)
+	}
+	e.want(f.put(blobOf(7, 1000)), 507, memshare.CodeQuota, "passa do total")
+	e.checkTotal(-1)
+}
+
+func TestMemSweep(t *testing.T) {
+	e := startMem(t, "", nil)
+	e.want(e.register(), 201, "", "registo")
+	a, loose, m := blobOf(1, 100), blobOf(2, 100), blobOf(3, 60)
+	e.want(e.put(a), 204, "", "A")
+	e.want(e.commit(1, m, a), 200, "", "commit")
+	e.want(e.put(loose), 204, "", "envio sem commit")
+	dir := filepath.Join(e.dir, e.id)
+	orphan := filepath.Join(dir, "o", strings.Repeat("ab", 32))
+	os.WriteFile(orphan, []byte("x"), 0o600)
+	oldTmp, newTmp := filepath.Join(dir, "tmp", "up-velho"), filepath.Join(dir, "tmp", "up-novo")
+	os.WriteFile(oldTmp, []byte("x"), 0o600)
+	os.WriteFile(newTmp, []byte("x"), 0o600)
+	os.Chtimes(oldTmp, time.Now().Add(-2*time.Hour), time.Now().Add(-2*time.Hour))
+
+	// Antes da hora: só saem o órfão e o temporário velho.
+	e.store.sweep(time.Now())
+	exists := func(p string) bool { _, err := os.Stat(p); return err == nil }
+	if exists(orphan) || exists(oldTmp) || !exists(newTmp) || !exists(filepath.Join(dir, "o", memshare.BlobName(loose))) {
+		t.Fatal("a limpeza tirou o que não devia, ou deixou o que devia tirar")
+	}
+	e.checkTotal(int64(len(a) + len(m) + len(loose)))
+
+	// Passada a hora, o envio sem commit sai; a geração em vigor fica.
+	e.store.sweep(time.Now().Add(2 * time.Hour))
+	if exists(filepath.Join(dir, "o", memshare.BlobName(loose))) || !exists(filepath.Join(dir, "o", memshare.BlobName(a))) {
+		t.Fatal("o envio velho ficou, ou a geração em vigor saiu")
+	}
+	e.checkTotal(int64(len(a) + len(m)))
+	e.want(e.commit(2, blobOf(4, 60), a, loose), 409, memshare.CodeMissingBlob, "commit com o envio expirado")
+}
+
+// TestMemLimiter: tokens errados bloqueiam o IP na memória, não nas salas.
+func TestMemLimiter(t *testing.T) {
+	e := startMem(t, "", func(c *MemConfig) { c.MaxFails = 3 })
+	e.want(e.register(), 201, "", "registo")
+	e.want(e.commit(1, blobOf(1, 60)), 200, "", "commit")
+	bad := *e
+	bad.read = memshare.NewToken()
+	for i := 0; i < 3; i++ {
+		bad.want(bad.do("GET", "/v1/mem/"+e.id+"/manifest", "read", nil), 401, memshare.CodeBadToken, "token errado")
+	}
+	r := e.do("GET", "/v1/mem/"+e.id+"/manifest", "read", nil)
+	e.want(r, 503, memshare.CodeBusy, "token certo com o IP bloqueado")
+	if r.header.Get("Retry-After") == "" {
+		t.Fatal("503 sem Retry-After")
+	}
+	if r := e.do("GET", "/v1/mem", "", nil); r.status != 200 {
+		t.Fatalf("capacidades com o IP bloqueado: %d", r.status)
+	}
+	if e.hub.fails.locked("127.0.0.1") {
+		t.Fatal("o bloqueio da memória chegou às salas")
+	}
+}
+
+// TestMemBusy: acima de MaxRequests pedidos ao mesmo tempo, busy.
+func TestMemBusy(t *testing.T) {
+	e := startMem(t, "", func(c *MemConfig) { c.MaxRequests = 1 })
+	e.want(e.register(), 201, "", "registo")
+	blob := blobOf(5, 1000)
+	pr, pw := io.Pipe()
+	req, _ := http.NewRequest("POST", e.url+"/v1/mem/"+e.id+"/o/"+memshare.BlobName(blob), pr)
+	req.Header.Set(memWriteHeader, hex.EncodeToString(e.write))
+	done := make(chan int, 1)
+	go func() {
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			done <- -1
+			return
+		}
+		resp.Body.Close()
+		done <- resp.StatusCode
+	}()
+	pw.Write(blob[:10])
+	waitFiles(t, filepath.Join(e.dir, e.id, "tmp"), 1)
+	e.want(e.do("GET", "/v1/mem/"+e.id+"/state", "write", nil), 503, memshare.CodeBusy, "segundo pedido")
+	e.want(e.do("GET", "/v1/mem", "", nil), 503, memshare.CodeBusy, "capacidades também contam")
+	pw.Write(blob[10:])
+	pw.Close()
+	if code := <-done; code != 204 {
+		t.Fatalf("o primeiro pedido: %d", code)
+	}
+	e.want(e.do("GET", "/v1/mem/"+e.id+"/state", "write", nil), 200, "", "depois de acabar")
+}
+
+// TestMemConcurrent: envios, commits, leituras e uma revogação ao mesmo
+// tempo; no fim o total bate certo e nada fica para trás.
+func TestMemConcurrent(t *testing.T) {
+	e := startMem(t, "", func(c *MemConfig) { c.MaxRequests = 64 })
+	e.want(e.register(), 201, "", "registo")
+	var wg sync.WaitGroup
+	for w := 0; w < 4; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < 15; i++ {
+				b := blobOf(byte(w*16+i), 2000)
+				if e.put(b).status != 204 {
+					return // revogado entretanto
+				}
+				seq := uint64(w*100 + i + 1)
+				e.commit(seq, blobOf(byte(i), 60), b)
+				e.do("GET", "/v1/mem/"+e.id+"/manifest", "read", nil)
+				e.do("GET", "/v1/mem/"+e.id+"/o/"+memshare.BlobName(b), "read", nil)
+			}
+		}(w)
+	}
+	time.Sleep(30 * time.Millisecond)
+	e.do("POST", "/v1/mem/"+e.id+"/revoke", "write", nil)
+	wg.Wait()
+	e.want(e.do("GET", "/v1/mem/"+e.id+"/manifest", "read", nil), 410, memshare.CodeRevoked, "depois")
+	e.checkTotal(0)
+	e.store.sweep(time.Now()) // no Windows um blob aberto não se apaga: fica para a limpeza
+	if left, _ := os.ReadDir(filepath.Join(e.dir, e.id, "o")); len(left) != 0 {
+		t.Fatalf("ficaram %d blobs", len(left))
+	}
+}
+
+// TestMemRevokeUnsynced: uma revogação sem fsync da pasta só é confirmada
+// (revoked) depois de sincronizar; até lá os dados ficam e nada é servido.
+func TestMemRevokeUnsynced(t *testing.T) {
+	e := startMem(t, "", nil)
+	e.want(e.register(), 201, "", "registo")
+	a := blobOf(1, 100)
+	e.want(e.put(a), 204, "", "envio")
+	e.want(e.commit(1, blobOf(2, 60), a), 200, "", "commit")
+	setFault(t, "state-sync")
+	e.want(e.do("POST", "/v1/mem/"+e.id+"/revoke", "write", nil), 500, memshare.CodeInternal, "revogar sem fsync")
+	setFault(t, "settle")
+	e.want(e.do("POST", "/v1/mem/"+e.id+"/revoke", "write", nil), 500, memshare.CodeInternal, "repetição por sincronizar")
+	e.want(e.do("GET", "/v1/mem/"+e.id+"/o/"+memshare.BlobName(a), "read", nil), 500, memshare.CodeInternal, "blob por sincronizar")
+	e.store.sweep(time.Now())
+	if left, _ := os.ReadDir(filepath.Join(e.dir, e.id, "o")); len(left) != 1 {
+		t.Fatalf("a limpeza apagou dados de uma revogação por confirmar: %d", len(left))
+	}
+	memFault = nil
+	e.want(e.do("POST", "/v1/mem/"+e.id+"/revoke", "write", nil), 410, memshare.CodeRevoked, "repetição depois de sincronizar")
+	e.store.sweep(time.Now())
+	if left, _ := os.ReadDir(filepath.Join(e.dir, e.id, "o")); len(left) != 0 {
+		t.Fatalf("revogado e sincronizado, ficaram %d blobs", len(left))
+	}
+	e.checkTotal(0)
+}
+
+// TestMemAccounting: um blob em vigor e enviado de novo conta uma vez; um
+// envio lento não perde o temporário na limpeza.
+func TestMemAccounting(t *testing.T) {
+	e := startMem(t, "", nil)
+	e.want(e.register(), 201, "", "registo")
+	a, m := blobOf(1, 1000), blobOf(2, 60)
+	e.want(e.put(a), 204, "", "envio")
+	e.want(e.commit(1, m, a), 200, "", "commit")
+	e.want(e.put(a), 204, "", "A de novo")
+	e.checkTotal(int64(len(a) + len(m)))
+
+	slow := blobOf(3, 5000)
+	pr, pw := io.Pipe()
+	req, _ := http.NewRequest("POST", e.url+"/v1/mem/"+e.id+"/o/"+memshare.BlobName(slow), pr)
+	req.Header.Set(memWriteHeader, hex.EncodeToString(e.write))
+	req.ContentLength = int64(len(slow))
+	done := make(chan int, 1)
+	go func() {
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			done <- -1
+			return
+		}
+		resp.Body.Close()
+		done <- resp.StatusCode
+	}()
+	pw.Write(slow[:100])
+	tmp := filepath.Join(e.dir, e.id, "tmp")
+	waitFiles(t, tmp, 1)
+	e.checkTotal(int64(len(a) + len(m) + len(slow))) // a reserva conta
+	left, _ := os.ReadDir(tmp)
+	old := time.Now().Add(-3 * time.Hour)
+	os.Chtimes(filepath.Join(tmp, left[0].Name()), old, old)
+	e.store.sweep(time.Now())
+	if l, _ := os.ReadDir(tmp); len(l) != 1 {
+		t.Fatal("a limpeza apagou o temporário de um envio em curso")
+	}
+	pw.Write(slow[100:])
+	pw.Close()
+	if code := <-done; code != 204 {
+		t.Fatalf("envio lento: %d", code)
+	}
+	e.checkTotal(int64(len(a) + len(m) + len(slow)))
+}
+
+// TestMemProxyIP: atrás de um proxy de confiança o limitador vê o cliente;
+// numa ligação direta, X-Forwarded-For não conta.
+func TestMemProxyIP(t *testing.T) {
+	s, err := OpenMem(MemConfig{Dir: t.TempDir(), TrustedProxies: []string{"10.0.0.0/8", "127.0.0.1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for _, c := range []struct{ remote, xff, want string }{
+		{"127.0.0.1:1", "1.2.3.4", "1.2.3.4"},
+		{"127.0.0.1:1", "9.9.9.9, 1.2.3.4, 10.1.2.3", "1.2.3.4"},
+		{"127.0.0.1:1", "", "127.0.0.1"},
+		{"127.0.0.1:1", "lixo", "127.0.0.1"},
+		{"8.8.8.8:1", "1.2.3.4", "8.8.8.8"},
+	} {
+		r := httptest.NewRequest("GET", "/v1/mem", nil)
+		r.RemoteAddr = c.remote
+		if c.xff != "" {
+			r.Header.Set("X-Forwarded-For", c.xff)
+		}
+		if got := s.clientIP(r); got != c.want {
+			t.Errorf("%s + %q = %s, quero %s", c.remote, c.xff, got, c.want)
+		}
+	}
+	if _, err := OpenMem(MemConfig{Dir: t.TempDir(), TrustedProxies: []string{"não-é-ip"}}); err == nil {
+		t.Fatal("proxy inválido aceite")
+	}
+
+	// Pelo mesmo proxy, um cliente com tokens errados não bloqueia outro.
+	e := startMem(t, "", func(c *MemConfig) { c.MaxFails, c.TrustedProxies = 2, []string{"127.0.0.1"} })
+	e.want(e.register(), 201, "", "registo")
+	e.want(e.commit(1, blobOf(1, 60)), 200, "", "commit")
+	bad := *e
+	bad.read = memshare.NewToken()
+	for i := 0; i < 2; i++ {
+		bad.want(bad.do("GET", "/v1/mem/"+e.id+"/manifest", "read", nil, "X-Forwarded-For", "1.1.1.1"), 401, memshare.CodeBadToken, "errado")
+	}
+	e.want(e.do("GET", "/v1/mem/"+e.id+"/manifest", "read", nil, "X-Forwarded-For", "1.1.1.1"), 503, memshare.CodeBusy, "o cliente bloqueado")
+	if r := e.do("GET", "/v1/mem/"+e.id+"/manifest", "read", nil, "X-Forwarded-For", "2.2.2.2"); r.status != 200 {
+		t.Fatalf("outro cliente pelo mesmo proxy: %d", r.status)
+	}
+}
+
+func TestMemBadSizes(t *testing.T) {
+	e := startMem(t, "", nil)
+	e.want(e.register(), 201, "", "registo")
+	a := blobOf(1, 100)
+	e.want(e.put(a), 204, "", "envio")
+	e.want(e.commit(1, blobOf(2, 60), a), 200, "", "commit")
+	path := filepath.Join(e.dir, e.id, memStateFile)
+	raw, _ := os.ReadFile(path)
+	raw = bytes.Replace(raw, []byte(`":`+strconv.Itoa(len(a))+`}`), []byte(`":-1000000}`), 1)
+	os.WriteFile(path, raw, 0o600)
+	e2 := startMem(t, e.dir, nil)
+	e2.id, e2.read = e.id, e.read
+	e2.want(e2.do("GET", "/v1/mem/"+e.id+"/manifest", "read", nil), 500, memshare.CodeInternal, "tamanho negativo")
+	e2.checkTotal(0)
+}
+
+func TestFailTableKeepsLock(t *testing.T) {
+	ft := newFailTable(2, time.Millisecond, time.Hour)
+	ft.fail("1.1.1.1")
+	if !ft.fail("1.1.1.1") || !ft.locked("1.1.1.1") {
+		t.Fatal("não bloqueou")
+	}
+	time.Sleep(5 * time.Millisecond) // a janela acabou, o bloqueio não
+	ft.fail("1.1.1.1")
+	if !ft.locked("1.1.1.1") {
+		t.Fatal("uma falha atrasada apagou o bloqueio")
 	}
 }

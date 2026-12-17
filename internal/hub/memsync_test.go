@@ -33,8 +33,8 @@ type syncRig struct {
 	// onUpload corre dentro do handler de cada envio, antes do relay.
 	onUpload func()
 	// onReq corre dentro do handler de cada pedido (register, upload,
-	// commit, state, revoke), antes do relay: uma barreira a meio de uma
-	// visita.
+	// commit, state, revoke, manifest, blob), antes do relay: uma barreira
+	// a meio de uma visita.
 	onReq func(kind string)
 
 	registers, uploads, commits, states, total atomic.Int32
@@ -91,6 +91,10 @@ func newSyncRig(t *testing.T) *syncRig {
 					fn("state")
 				case revoke:
 					fn("revoke")
+				case req.Method == http.MethodGet && strings.Contains(p, "/o/"):
+					fn("blob")
+				case req.Method == http.MethodGet && strings.HasSuffix(p, "/manifest"):
+					fn("manifest")
 				}
 			}
 			m := r.mode.Load()

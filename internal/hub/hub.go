@@ -89,6 +89,7 @@ type Hub struct {
 	accounts    *accounts   // o último uso visto das contas do Claude e do Codex
 	extract     *extractor  // a memória automática (memsched.go)
 	conns       *connSyncer // a publicação dos conectores (memsync.go)
+	exts        *extSyncer  // o espelho das memórias externas (memext.go)
 	secrets     secretBook  // os achados do assessment de segredos (memsecrets.go)
 	cowork      *cowork     // links de coworking
 	guestRAM    sync.Map    // marcas de convidado que não se conseguiram gravar (inst/sessão)
@@ -130,7 +131,7 @@ func New(cfg Config) *Hub {
 	if cfg.Lockout <= 0 {
 		cfg.Lockout = 10 * time.Minute
 	}
-	h := &Hub{cfg: cfg, running: map[string]runningTurn{}, finished: map[string]*turnRun{}, live: map[string]*liveSession{}, cowork: newCowork(), arts: newArtifactCache(filepath.Join(cfg.Store.dir, "artifacts")), accounts: newAccounts(filepath.Join(cfg.Store.dir, "usage-accounts.json")), extract: &extractor{now: time.Now}, conns: newConnSyncer()}
+	h := &Hub{cfg: cfg, running: map[string]runningTurn{}, finished: map[string]*turnRun{}, live: map[string]*liveSession{}, cowork: newCowork(), arts: newArtifactCache(filepath.Join(cfg.Store.dir, "artifacts")), accounts: newAccounts(filepath.Join(cfg.Store.dir, "usage-accounts.json")), extract: &extractor{now: time.Now}, conns: newConnSyncer(), exts: newExtSyncer()}
 	h.sweepOrphanNotes()
 	return h
 }

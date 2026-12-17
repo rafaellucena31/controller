@@ -106,6 +106,14 @@ func SealPackage(k Keys, conn, project string, plain []byte) ([]byte, error) {
 // manifesto diz (sum) e deixa de fora as notas inválidas ou repetidas, que
 // devolve à parte. Devolve também quantos bytes o pacote tinha em claro.
 func OpenPackage(k Keys, conn, project string, blob []byte, sum string, maxPlain int64) ([]memory.Note, []Rejected, int64, error) {
+	return OpenPackageN(k, conn, project, blob, sum, maxPlain, -1)
+}
+
+// OpenPackageN é OpenPackage com o número de notas que o manifesto declara
+// (notes; -1 sem número, só com o teto do conector): o pacote tem de ter
+// exatamente essas (aceites e de fora). As notas são contadas à medida que
+// se leem: um pacote com elementos a mais é recusado sem os ler todos.
+func OpenPackageN(k Keys, conn, project string, blob []byte, sum string, maxPlain int64, notes int) ([]memory.Note, []Rejected, int64, error) {
 	if len(blob) > MaxBlob {
 		return nil, nil, 0, ErrTooLarge
 	}
@@ -122,14 +130,16 @@ func OpenPackage(k Keys, conn, project string, blob []byte, sum string, maxPlain
 	}
 	// As notas são lidas uma a uma: o encoding/json trocaria em silêncio bytes
 	// que não são UTF-8 por U+FFFD, e uma nota assim tem de ficar de fora.
-	var p struct {
-		V       int               `json:"v"`
-		Project string            `json:"project"`
-		Notes   []json.RawMessage `json:"notes"`
+	limit := notes
+	if limit < 0 || limit > MaxConnectorNotes {
+		limit = MaxConnectorNotes
 	}
-	dec := json.NewDecoder(bytes.NewReader(plain))
-	if err := dec.Decode(&p); err != nil || dec.More() {
-		return nil, nil, 0, fmt.Errorf("%w: pacote mal formado", ErrFormat)
+	p, err := decodePackage(plain, limit)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	if notes >= 0 && len(p.Notes) != notes {
+		return nil, nil, 0, fmt.Errorf("%w: o pacote tem %d notas e o manifesto diz %d", ErrSum, len(p.Notes), notes)
 	}
 	if p.V != FormatVersion || p.Project != project {
 		return nil, nil, 0, fmt.Errorf("%w: pacote de outra versão ou de outro projeto", ErrFormat)
@@ -177,6 +187,71 @@ func OpenPackage(k Keys, conn, project string, blob []byte, sum string, maxPlain
 		ok = kept
 	}
 	return ok, bad, int64(len(plain)), nil
+}
+
+// rawPackage é um pacote lido sem descodificar as notas.
+type rawPackage struct {
+	V       int
+	Project string
+	Notes   []json.RawMessage
+}
+
+// decodePackage lê {"v","project","notes":[…]} elemento a elemento, com no
+// máximo limit notas, e exige o fim do documento depois.
+func decodePackage(plain []byte, limit int) (rawPackage, error) {
+	bad := fmt.Errorf("%w: pacote mal formado", ErrFormat)
+	var p rawPackage
+	dec := json.NewDecoder(bytes.NewReader(plain))
+	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
+		return p, bad
+	}
+	seen := map[string]bool{}
+	for dec.More() {
+		t, err := dec.Token()
+		key, ok := t.(string)
+		if err != nil || !ok || seen[key] {
+			return p, bad
+		}
+		seen[key] = true
+		switch key {
+		case "v":
+			err = dec.Decode(&p.V)
+		case "project":
+			err = dec.Decode(&p.Project)
+		case "notes":
+			if t, err := dec.Token(); err != nil || t != json.Delim('[') {
+				return p, bad
+			}
+			for dec.More() {
+				if len(p.Notes) >= limit {
+					return p, fmt.Errorf("%w: mais de %d notas no pacote", ErrTooLarge, limit)
+				}
+				var raw json.RawMessage
+				if err := dec.Decode(&raw); err != nil {
+					return p, bad
+				}
+				p.Notes = append(p.Notes, raw)
+			}
+			if t, err := dec.Token(); err != nil || t != json.Delim(']') {
+				return p, bad
+			}
+		default:
+			return p, bad
+		}
+		if err != nil {
+			return p, bad
+		}
+	}
+	if t, err := dec.Token(); err != nil || t != json.Delim('}') {
+		return p, bad
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return p, bad // lixo depois do documento
+	}
+	if !seen["notes"] {
+		return p, bad
+	}
+	return p, nil
 }
 
 // gunzip descomprime até max bytes: um pacote maior (uma bomba de gzip) é

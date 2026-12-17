@@ -207,6 +207,10 @@ func main() {
 		if err != nil {
 			logger.Fatal(err)
 		}
+		// Antes de servir pedidos: nenhuma descarga pode estar a meio.
+		if err := mem.CleanExternals(); err != nil {
+			logger.Printf("memória externa: limpeza: %v", err)
+		}
 		cfg.Memory = mem
 		cfg.MemoryExtract = *memoryExtract
 		logger.Printf("memória entre conversas ligada (%s)", filepath.Join(*stateDir, "memory"))

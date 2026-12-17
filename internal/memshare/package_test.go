@@ -286,3 +286,59 @@ func TestProtocolErrors(t *testing.T) {
 		t.Fatal("o corpo normal, com a quebra de linha do Encoder, não foi aceite")
 	}
 }
+
+// O pacote tem de ter as notas que o manifesto declara; elementos a mais são
+// recusados sem os ler todos; lixo depois do documento é recusado.
+func TestPackageCounts(t *testing.T) {
+	seal := func(plain []byte) ([]byte, string) {
+		t.Helper()
+		blob, err := SealPackage(testKeys, testConn, "p1", plain)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return blob, Sum(plain)
+	}
+	plain, _, _ := EncodePackage("p1", []memory.Note{note("alfa", "a"), note("beta", "b")})
+	blob, sum := seal(plain)
+	if got, _, _, err := OpenPackageN(testKeys, testConn, "p1", blob, sum, MaxConnectorPlain, 2); err != nil || len(got) != 2 {
+		t.Fatalf("certo: %v", err)
+	}
+	if _, _, _, err := OpenPackageN(testKeys, testConn, "p1", blob, sum, MaxConnectorPlain, 3); !errors.Is(err, ErrSum) {
+		t.Fatalf("menos do que o declarado: %v", err)
+	}
+	if _, _, _, err := OpenPackageN(testKeys, testConn, "p1", blob, sum, MaxConnectorPlain, 1); !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("mais do que o declarado: %v", err)
+	}
+	junk := []byte(`{"v":1,"project":"p1","notes":[` + strings.Repeat(`0,`, MaxConnectorNotes+10) + `0]}`)
+	jb, js := seal(junk)
+	if _, _, _, err := OpenPackage(testKeys, testConn, "p1", jb, js, MaxConnectorPlain); !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("elementos sem fim: %v", err)
+	}
+	for _, tail := range []string{"]", "}", " x", "{}"} {
+		b, s := seal(append(bytes.Clone(plain), tail...))
+		if _, _, _, err := OpenPackage(testKeys, testConn, "p1", b, s, MaxConnectorPlain); !errors.Is(err, ErrFormat) {
+			t.Errorf("lixo %q no fim: %v", tail, err)
+		}
+	}
+	for _, bad := range []string{`{"v":1,"project":"p1"}`, `{"v":1,"project":"p1","notes":[],"notes":[]}`, `{"v":1,"project":"p1","notes":[],"x":1}`} {
+		b, s := seal([]byte(bad))
+		if _, _, _, err := OpenPackage(testKeys, testConn, "p1", b, s, MaxConnectorPlain); !errors.Is(err, ErrFormat) {
+			t.Errorf("%s: %v", bad, err)
+		}
+	}
+}
+
+func TestManifestTrailing(t *testing.T) {
+	m := Manifest{V: FormatVersion, Seq: 1, Name: "ALS", Projects: []ManifestProject{}}
+	plain, _ := json.Marshal(m)
+	for _, tail := range []string{"", "}", "]", " {}"} {
+		blob, err := Seal(testKeys, testConn, KindManifest, "", append(bytes.Clone(plain), tail...))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = OpenManifest(testKeys, testConn, blob)
+		if (tail == "") != (err == nil) {
+			t.Errorf("fim %q: %v", tail, err)
+		}
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -62,8 +63,11 @@ func OpenManifest(k Keys, conn string, blob []byte) (Manifest, error) {
 	var m Manifest
 	dec := json.NewDecoder(bytes.NewReader(plain))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&m); err != nil || dec.More() {
+	if err := dec.Decode(&m); err != nil {
 		return Manifest{}, fmt.Errorf("%w: mal formado", ErrManifest)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return Manifest{}, fmt.Errorf("%w: lixo depois do manifesto", ErrManifest)
 	}
 	if err := m.Check(); err != nil {
 		return Manifest{}, err

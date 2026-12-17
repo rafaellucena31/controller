@@ -398,8 +398,10 @@ func (c *MemClient) Manifest(ctx context.Context, id string, read []byte, etag s
 	if resp.StatusCode == http.StatusNotModified {
 		return nil, etag, true, nil
 	}
-	if len(raw) == 0 || resp.Header.Get("ETag") == "" {
-		return nil, "", false, fmt.Errorf("%w: manifesto vazio ou sem ETag", ErrForeign)
+	// O ETag é o SHA-256 do manifesto cifrado: um ETag de outro manifesto
+	// daria mais tarde um 304 para um manifesto que não é este.
+	if len(raw) == 0 || resp.Header.Get("ETag") != `"`+memshare.Sum(raw)+`"` {
+		return nil, "", false, fmt.Errorf("%w: manifesto vazio ou com o ETag errado", ErrForeign)
 	}
 	return raw, resp.Header.Get("ETag"), false, nil
 }

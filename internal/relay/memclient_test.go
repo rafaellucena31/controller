@@ -298,6 +298,13 @@ func TestMemClientStrict(t *testing.T) {
 	if _, _, nm, err := marked(304, "", "ETag", `"x"`).Manifest(ctx, id, tok, `"x"`); err != nil || !nm {
 		t.Fatalf("304 certo: %v %v", nm, err)
 	}
+	// O ETag de um 200 é o SHA-256 do manifesto cifrado.
+	body := "manifesto cifrado"
+	_, _, _, err = marked(200, body, "ETag", `"`+memshare.Sum([]byte("outro"))+`"`).Manifest(ctx, id, tok, "")
+	foreign(err, "ETag de outro manifesto")
+	if raw, tag, _, err := marked(200, body, "ETag", `"`+memshare.Sum([]byte(body))+`"`).Manifest(ctx, id, tok, ""); err != nil || string(raw) != body || tag == "" {
+		t.Fatalf("ETag certo: %v", err)
+	}
 
 	// Um 101 que fica pendurado não passa do prazo.
 	c := fakeRelay(t, func(w http.ResponseWriter, r *http.Request) {

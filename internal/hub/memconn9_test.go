@@ -31,7 +31,7 @@ func revokedOnRelay(t *testing.T, link string) bool {
 	if err != nil {
 		t.Fatal(err)
 	}
-	client, _ := relay.MemClientFor(l.Relay, l.Pin)
+	client, _ := relay.MemClientFor(l.Relay, l.Pin, memRelayToken)
 	keys := memshare.DeriveKeys(syncPW, l.Secret)
 	_, _, _, err = client.Manifest(context.Background(), l.ID, keys.Read[:], "")
 	var pe *memshare.Error

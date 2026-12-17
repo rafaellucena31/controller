@@ -1,8 +1,9 @@
 package relay
 
-// Cliente da memória externa do relay (lado do hub). Fala HTTPS simples, no
-// mesmo nome e porta do WSS. Ver mem.go (o servidor) e o plano «memória
-// externa por conectores», secção 5.
+// Cliente da memória externa do relay (lado do hub). Os pedidos vão em
+// pacotes cifrados pelo túnel (memtunnel.go): por fora só se vê o upgrade
+// do WebSocket. Ver mem.go (o servidor) e o plano «memória externa por
+// conectores», secções 5 e 24.
 //
 // Uma resposta só conta como do relay se tiver X-Compilot-Mem e o estado que
 // mem.go dá a essa operação; tudo o resto é ErrForeign, que nunca leva a
@@ -24,7 +25,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/rafaellucena31/controller/internal/memshare"
+	"github.com/rafaellucena31/controller/internal/secure"
 )
 
 var (
@@ -50,16 +53,28 @@ var (
 // contexto com prazo.
 const memTimeout = time.Minute
 
+// memTunIdle: o cliente fecha um túnel sem pedidos há tanto tempo (antes do
+// relay, que espera tunnelIdle).
+var memTunIdle = time.Minute
+
 // memAllowHTTP deixa usar http:// e ws:// para localhost. Só os testes o
 // ligam: em produção os tokens nunca vão em claro.
 var memAllowHTTP = false
 
-// MemClient fala com a memória externa de um relay. Não tem estado mutável:
-// é seguro usar o mesmo em várias goroutines, e MemClientFor devolve sempre o
-// mesmo para o mesmo relay e pin, para reaproveitar as ligações.
+// MemClient fala com a memória externa de um relay, pelo túnel cifrado (ver
+// memtunnel.go): um WebSocket para TunnelPath, com o canal secure por cima e
+// a chave derivada do token do relay. Reaproveita o túnel entre pedidos e
+// abre outro se cair. É seguro usar o mesmo em várias goroutines, e
+// MemClientFor devolve sempre o mesmo para o mesmo relay, pin e token.
 type MemClient struct {
 	base string // https://host[:porta]
-	hc   *http.Client
+	ws   string // wss://host[:porta]/v1/ws
+	psk  []byte
+	hc   *http.Client // só para o upgrade: pin, sem redirecionamentos
+
+	mu      sync.Mutex
+	tun     *memTun
+	dialing chan struct{} // fechado quando acaba a abertura em curso
 }
 
 var (
@@ -67,11 +82,16 @@ var (
 	memClients   = map[string]*MemClient{}
 )
 
+// ErrTunnelAuth: o relay fechou a ligação no handshake do túnel. Quase
+// sempre é o token do relay a não conferir.
+var ErrTunnelAuth = errors.New("relay: o relay recusou a ligação cifrada (o token do relay não confere?)")
+
 // MemClientFor devolve o cliente de um relay. relay é o endereço do link
 // (https://host) ou o do hub (wss://host). pin é o SHA-256 do certificado,
 // para relays autoassinados; um pin que não o seja é recusado (nunca fica
-// sem pin por engano).
-func MemClientFor(relay, pin string) (*MemClient, error) {
+// sem pin por engano). token é o token do relay, de onde sai a chave do
+// túnel: o relay só aceita quem o tem.
+func MemClientFor(relay, pin, token string) (*MemClient, error) {
 	base, err := memBase(relay)
 	if err != nil {
 		return nil, err
@@ -79,20 +99,27 @@ func MemClientFor(relay, pin string) (*MemClient, error) {
 	if pin != "" && !validPin(pin) {
 		return nil, errPin
 	}
+	if token == "" {
+		return nil, errors.New("relay: falta o token do relay (a memória externa só passa pelo túnel cifrado)")
+	}
 	pin = normalizePin(pin)
-	key := base + "#" + pin
+	psk := tunnelKey(token)
+	key := base + "#" + pin + "#" + hex.EncodeToString(psk)
 	memClientsMu.Lock()
 	defer memClientsMu.Unlock()
 	if c := memClients[key]; c != nil {
 		return c, nil
 	}
 	tr := pinnedTransport(pin)
-	tr.MaxIdleConnsPerHost = 4
 	tr.ResponseHeaderTimeout = 30 * time.Second
-	c := &MemClient{base: base, hc: &http.Client{
+	ws := "wss" + strings.TrimPrefix(base, "https")
+	if strings.HasPrefix(base, "http://") {
+		ws = "ws" + strings.TrimPrefix(base, "http")
+	}
+	c := &MemClient{base: base, ws: ws + TunnelPath, psk: psk, hc: &http.Client{
 		Transport: tr,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse // o 3xx chega a do, que o recusa
+			return http.ErrUseLastResponse // o 3xx chega a dial, que o recusa
 		},
 	}}
 	memClients[key] = c
@@ -135,39 +162,44 @@ type memReq struct {
 	max          int64  // limite ao corpo da resposta
 }
 
-// do faz um pedido. Só aceita o estado q.ok (ou o 304 de um pedido
-// condicional) com X-Compilot-Mem; um erro do protocolo vem como
-// *memshare.Error. Qualquer outro estado é recusado antes de ler o corpo.
+// memTunMax é o maior pacote que o cliente aceita: o maior corpo (um blob),
+// mais a folga do cabeçalho.
+const memTunMax = memshare.MaxBlob + tunnelSlack
+
+// do faz um pedido pelo túnel. Só aceita o estado q.ok (ou o 304 de um
+// pedido condicional) com X-Compilot-Mem; um erro do protocolo vem como
+// *memshare.Error. Qualquer outro estado é recusado.
 func (c *MemClient) do(ctx context.Context, q memReq) (*http.Response, []byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, memTimeout)
 	defer cancel()
-	var body io.Reader
-	if q.body != nil {
-		body = bytes.NewReader(q.body)
+	head := tunnelHead{Method: q.method, Path: q.path, Header: map[string]string{}}
+	if q.bearer != "" {
+		head.Header["Authorization"] = "Bearer " + q.bearer
 	}
-	req, err := http.NewRequestWithContext(ctx, q.method, c.base+q.path, body)
+	if q.write != nil {
+		head.Header[memWriteHeader] = hex.EncodeToString(q.write)
+	}
+	if q.etag != "" {
+		head.Header["If-None-Match"] = q.etag
+	}
+	t, err := c.tunnel(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
-	if q.bearer != "" {
-		req.Header.Set("Authorization", "Bearer "+q.bearer)
-	}
-	if q.write != nil {
-		req.Header.Set(memWriteHeader, hex.EncodeToString(q.write))
-	}
-	if q.etag != "" {
-		req.Header.Set("If-None-Match", q.etag)
-	}
-	resp, err := c.hc.Do(req)
+	rh, raw, err := t.roundTrip(ctx, head, q.body)
 	if err != nil {
 		return nil, nil, c.netErr(err)
 	}
-	defer resp.Body.Close()
+	resp := &http.Response{StatusCode: rh.Status, Header: http.Header{}, ContentLength: int64(len(raw)),
+		Body: io.NopCloser(bytes.NewReader(raw))}
+	for k, v := range rh.Header {
+		resp.Header.Set(k, v)
+	}
 	marked := resp.Header.Get(memshare.HeaderMem) == "1"
 	notModified := q.etag != "" && resp.StatusCode == http.StatusNotModified && resp.Header.Get("ETag") == q.etag
 	switch {
 	case resp.StatusCode >= 300 && resp.StatusCode < 400 && resp.StatusCode != http.StatusNotModified:
-		return nil, nil, fmt.Errorf("%w (HTTP %d)", ErrRedirect, resp.StatusCode) // sem o Location: pode trazer um token
+		return nil, nil, fmt.Errorf("%w (HTTP %d)", ErrRedirect, resp.StatusCode)
 	case resp.StatusCode >= 400:
 		if pe := memshare.ReadError(resp); pe != nil {
 			return resp, nil, pe
@@ -178,22 +210,14 @@ func (c *MemClient) do(ctx context.Context, q memReq) (*http.Response, []byte, e
 	case notModified:
 		return resp, nil, nil
 	}
-	if resp.ContentLength > q.max {
-		return resp, nil, ErrTooLarge
-	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, q.max+1))
-	if err != nil {
-		return resp, nil, c.netErr(err)
-	}
 	if int64(len(raw)) > q.max {
 		return resp, nil, ErrTooLarge
 	}
 	return resp, raw, nil
 }
 
-// netErr dá um erro de rede sem o URL (tem o id do conector) e sem o que o
-// servidor tenha posto num Location estragado; mantém os prazos e os
-// cancelamentos reconhecíveis.
+// netErr dá um erro de rede sem o URL e sem o que o servidor tenha posto
+// num Location estragado; mantém os prazos e os cancelamentos reconhecíveis.
 func (c *MemClient) netErr(err error) error {
 	var ue *url.Error
 	if errors.As(err, &ue) {
@@ -203,6 +227,225 @@ func (c *MemClient) netErr(err error) error {
 		return fmt.Errorf("%w (Location inválido)", ErrRedirect)
 	}
 	return fmt.Errorf("relay %s: %w", c.base, err)
+}
+
+// tunnel devolve um túnel aberto, já com o pedido contado (inflight). Só
+// uma abertura de cada vez; quem espera por ela pode desistir pelo ctx.
+func (c *MemClient) tunnel(ctx context.Context) (*memTun, error) {
+	for {
+		c.mu.Lock()
+		if t := c.tun; t != nil && t.acquire() {
+			c.mu.Unlock()
+			return t, nil
+		}
+		if d := c.dialing; d != nil {
+			c.mu.Unlock()
+			select {
+			case <-d:
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		d := make(chan struct{})
+		c.dialing = d
+		c.mu.Unlock()
+		t, err := c.dial(ctx)
+		c.mu.Lock()
+		c.dialing = nil
+		if err == nil {
+			c.tun = t
+			t.acquire()
+		}
+		c.mu.Unlock()
+		close(d)
+		return t, err
+	}
+}
+
+// dial abre um túnel: upgrade (com o pin), handshake e o leitor.
+func (c *MemClient) dial(ctx context.Context) (*memTun, error) {
+	ws, resp, err := websocket.Dial(ctx, c.ws, &websocket.DialOptions{HTTPClient: c.hc})
+	if err != nil {
+		if resp != nil {
+			switch s := resp.StatusCode; {
+			case s >= 300 && s < 400:
+				return nil, fmt.Errorf("%w (HTTP %d)", ErrRedirect, s) // sem o Location: pode trazer um token
+			case s == http.StatusTooManyRequests:
+				return nil, fmt.Errorf("relay %s: demasiadas tentativas ou ligações; tente mais tarde", c.base)
+			case s != http.StatusSwitchingProtocols:
+				return nil, fmt.Errorf("%w: HTTP %d no túnel", ErrForeign, s)
+			}
+		}
+		return nil, c.netErr(err)
+	}
+	ws.SetReadLimit(maxFrame)
+	life, cancel := context.WithCancel(context.Background())
+	go pinger(life, ws, cancel)
+	raw := newConn(life, cancel, ws, "memória")
+	if dl, ok := ctx.Deadline(); ok {
+		raw.SetDeadline(dl)
+	}
+	stop := context.AfterFunc(ctx, func() { raw.Close() })
+	sc, err := secure.Client(raw, c.psk)
+	if !stop() && err == nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		raw.Close()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if errors.Is(err, secure.ErrRejected) || errors.Is(err, secure.ErrAuth) {
+			return nil, ErrTunnelAuth
+		}
+		return nil, c.netErr(err)
+	}
+	raw.SetDeadline(time.Time{})
+	sc.MaxMessage = memTunMax
+	t := &memTun{sc: sc, pending: map[uint64]chan memTunResp{}, done: make(chan struct{}), last: time.Now()}
+	go t.read()
+	go t.idle()
+	return t, nil
+}
+
+// memTun é um túnel aberto. Os pedidos esperam pela resposta com o seu id.
+type memTun struct {
+	sc *secure.Conn
+
+	mu       sync.Mutex
+	next     uint64
+	pending  map[uint64]chan memTunResp
+	inflight int
+	last     time.Time
+	err      error // o motivo do fecho; não nil = fechado
+	done     chan struct{}
+}
+
+type memTunResp struct {
+	head tunnelHead
+	body []byte
+}
+
+var errTunIdle = errors.New("túnel parado")
+
+// acquire conta mais um pedido, se o túnel ainda estiver aberto.
+func (t *memTun) acquire() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.err != nil {
+		return false
+	}
+	t.inflight++
+	return true
+}
+
+func (t *memTun) fail(err error) {
+	t.mu.Lock()
+	if t.err != nil {
+		t.mu.Unlock()
+		return
+	}
+	t.err = err
+	t.mu.Unlock()
+	close(t.done)
+	t.sc.Close()
+}
+
+// read entrega as respostas a quem as espera; a de um pedido que já desistiu
+// vai fora. Qualquer erro fecha o túnel.
+func (t *memTun) read() {
+	for {
+		msg, err := t.sc.ReadMessage()
+		if err != nil {
+			t.fail(fmt.Errorf("a ligação ao relay caiu: %w", err))
+			return
+		}
+		head, body, err := decodePacket(msg)
+		if err != nil || head.Status == 0 || head.Method != "" {
+			t.fail(errors.New("resposta inválida no túnel"))
+			return
+		}
+		t.mu.Lock()
+		ch := t.pending[head.ID]
+		delete(t.pending, head.ID)
+		t.mu.Unlock()
+		if ch != nil {
+			ch <- memTunResp{head, body}
+		}
+	}
+}
+
+// idle fecha o túnel quando fica sem pedidos memTunIdle.
+func (t *memTun) idle() {
+	tick := time.NewTicker(memTunIdle / 4)
+	defer tick.Stop()
+	for {
+		select {
+		case <-t.done:
+			return
+		case <-tick.C:
+		}
+		t.mu.Lock()
+		quiet := t.inflight == 0 && time.Since(t.last) >= memTunIdle && t.err == nil
+		if quiet {
+			t.err = errTunIdle // já ninguém o apanha em acquire
+		}
+		t.mu.Unlock()
+		if quiet {
+			close(t.done)
+			t.sc.Close()
+			return
+		}
+	}
+}
+
+// roundTrip manda um pedido e espera pela resposta. Desistir a meio da
+// escrita fecha o túnel (uma mensagem partida estraga as seguintes).
+func (t *memTun) roundTrip(ctx context.Context, head tunnelHead, body []byte) (tunnelHead, []byte, error) {
+	ch := make(chan memTunResp, 1)
+	t.mu.Lock()
+	t.next++
+	head.ID = t.next
+	t.pending[head.ID] = ch
+	t.mu.Unlock()
+	defer func() {
+		t.mu.Lock()
+		delete(t.pending, head.ID)
+		t.inflight--
+		t.last = time.Now()
+		t.mu.Unlock()
+	}()
+	pkt, err := encodePacket(head, body)
+	if err != nil {
+		return tunnelHead{}, nil, err
+	}
+	wrote := make(chan error, 1)
+	go func() { wrote <- t.sc.WriteMessage(pkt) }()
+	select {
+	case err := <-wrote:
+		if err != nil {
+			t.fail(fmt.Errorf("a ligação ao relay caiu: %w", err))
+			return tunnelHead{}, nil, t.closedErr()
+		}
+	case <-ctx.Done():
+		t.fail(ctx.Err())
+		return tunnelHead{}, nil, ctx.Err()
+	}
+	select {
+	case r := <-ch:
+		return r.head, r.body, nil
+	case <-t.done:
+		return tunnelHead{}, nil, t.closedErr()
+	case <-ctx.Done():
+		return tunnelHead{}, nil, ctx.Err()
+	}
+}
+
+func (t *memTun) closedErr() error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.err
 }
 
 // doJSON faz um pedido e lê a resposta JSON em out.

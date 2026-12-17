@@ -134,7 +134,7 @@ func (r *syncRig) swapRelay() {
 		r.t.Fatal(err)
 	}
 	r.t.Cleanup(s.Close)
-	var h http.Handler = relay.NewHub(relay.HubConfig{Token: memRelayToken, Mem: s})
+	h := relay.NewHub(relay.HubConfig{Token: memRelayToken, Mem: s}).MemHandler()
 	r.relay.Store(&h)
 }
 
@@ -220,7 +220,7 @@ func published(t *testing.T, link, password string) (memshare.Manifest, map[stri
 	if err != nil {
 		t.Fatal(err)
 	}
-	client, err := relay.MemClientFor(l.Relay, l.Pin)
+	client, err := relay.MemClientFor(l.Relay, l.Pin, memRelayToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -481,7 +481,7 @@ func TestConnSyncStops(t *testing.T) {
 	// por outro): para, sem insistir.
 	r.swapRelay()
 	ca := r.conn(a.Connector.ID)
-	client, _ := relay.MemClientFor(ca.Relay, ca.Pin)
+	client, _ := relay.MemClientFor(ca.Relay, ca.Pin, memRelayToken)
 	if err := client.RegisterHashed(context.Background(), memRelayToken, ca.ID, ca.ReadHash, memshare.NewToken()); err != nil {
 		t.Fatal(err)
 	}
@@ -522,7 +522,7 @@ func TestConnSyncOtherRelay(t *testing.T) {
 	// Um conector «a registar» de outro relay, que não o conhece: o hub não
 	// tem o token desse relay e nunca manda o seu a outro.
 	other := memRelayTLS(t, true, nil)
-	oc, err := relay.MemClientFor(other.URL, other.Pin)
+	oc, err := relay.MemClientFor(other.URL, other.Pin, memRelayToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -624,7 +624,7 @@ func TestConnSyncRelayAhead(t *testing.T) {
 	out := r.create(map[string]any{"name": "ALS", "projects": []string{r.f.gel.ID}, "password": syncPW})
 	r.tick(0)
 	c := r.conn(out.Connector.ID)
-	client, _ := relay.MemClientFor(c.Relay, c.Pin)
+	client, _ := relay.MemClientFor(c.Relay, c.Pin, memRelayToken)
 	write, _ := hex.DecodeString(c.WriteToken)
 	if _, err := client.Commit(context.Background(), c.ID, write, 10, append([]byte{memshare.FormatVersion}, make([]byte, 200)...), nil); err != nil {
 		t.Fatal(err)
@@ -675,7 +675,7 @@ func TestConnSyncMissingBlob(t *testing.T) {
 	// Um relay novo que conhece o conector (os mesmos tokens) mas não os blobs.
 	r.swapRelay()
 	c := r.conn(out.Connector.ID)
-	client, _ := relay.MemClientFor(c.Relay, c.Pin)
+	client, _ := relay.MemClientFor(c.Relay, c.Pin, memRelayToken)
 	write, _ := hex.DecodeString(c.WriteToken)
 	if err := client.RegisterHashed(context.Background(), memRelayToken, c.ID, c.ReadHash, write); err != nil {
 		t.Fatal(err)
@@ -780,7 +780,13 @@ func TestConnSyncRelayToken(t *testing.T) {
 	r.mode.Store(rigUp)
 	r.f.h.cfg.MemRelay.Token = "outro-token-qualquer-com-24+"
 	r.tick(0)
-	r.expect("token recusado", [4]int32{1, 0, 0, 2})
+	// Com outro token, o túnel não passa do handshake: nenhum pedido chega.
+	r.expect("token recusado", [4]int32{0, 0, 0, 0})
+	for _, x := range []connCreated{a, b} {
+		if c := r.conn(x.Connector.ID); c.State != memory.ConnRegistering || !strings.Contains(c.Error, "ligação cifrada") {
+			t.Fatalf("com o token errado: %s %q", c.State, c.Error)
+		}
+	}
 	r.registers.Store(0)
 	if err := call(t, r.lc, "memory.conn.create", map[string]any{"name": "c", "company": true}, nil, nil); err == nil || !strings.Contains(err.Error(), "reinicia o hub") {
 		t.Fatalf("criação com o token recusado: %v", err)

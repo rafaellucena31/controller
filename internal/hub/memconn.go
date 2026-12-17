@@ -168,7 +168,7 @@ func (h *Hub) memConnPreview(inst string, data []byte) ([]byte, error) {
 	}
 	resp := map[string]any{"items": items, "future": sc.All}
 	if h.cfg.MemRelay != nil {
-		if c, err := relay.MemClientFor(h.cfg.MemRelay.URL, h.cfg.MemRelay.Pin); err == nil {
+		if c, err := h.memClient(h.cfg.MemRelay.URL, h.cfg.MemRelay.Pin); err == nil {
 			resp["relay"] = c.Base()
 		}
 	}
@@ -270,6 +270,8 @@ func connErrText(err error) string {
 		return "o relay não tem memória externa"
 	case errors.Is(err, relay.ErrRedirect):
 		return "o relay respondeu com um redirecionamento"
+	case errors.Is(err, relay.ErrTunnelAuth):
+		return "o relay recusou a ligação cifrada (o token do relay deste hub não confere)"
 	case errors.Is(err, relay.ErrForeign), errors.Is(err, relay.ErrTooLarge):
 		return "uma resposta que não é do relay (um proxy pelo caminho?)"
 	}
@@ -393,13 +395,16 @@ func (h *Hub) memConnCreate(inst string, data []byte) ([]byte, error) {
 	if live >= memory.MaxConnectors {
 		return nil, memory.ErrConnLimit // o AddConnector volta a contar; isto evita ir ao relay
 	}
-	client, err := relay.MemClientFor(h.cfg.MemRelay.URL, h.cfg.MemRelay.Pin)
+	client, err := h.memClient(h.cfg.MemRelay.URL, h.cfg.MemRelay.Pin)
 	if err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	if _, err := client.Caps(ctx); err != nil {
+		if errors.Is(err, relay.ErrTunnelAuth) {
+			return nil, errRelayTokenFix
+		}
 		if errors.Is(err, relay.ErrNoMem) {
 			return nil, fmt.Errorf("o relay %s não tem memória externa (falta --mem-store)", client.Base())
 		}

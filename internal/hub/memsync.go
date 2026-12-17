@@ -67,6 +67,10 @@ var (
 	errRelayToken    = errors.New("o relay recusou o token do relay deste hub")
 	errRelayTokenFix = errors.New("o relay recusou o token do relay deste hub; corrige-o e reinicia o hub")
 	errNoOrigin      = errors.New("o conector é de outro relay")
+	// errOtherRelay: o endereço é de outro relay. A memória externa só
+	// passa pelo túnel cifrado, com a chave do token do relay, e o hub só
+	// tem o token do seu.
+	errOtherRelay = errors.New("é de outro relay: a ligação cifrada precisa do token desse relay, e este hub só tem o do seu")
 	errTooMuch       = errors.New("as notas a partilhar passam do limite")
 )
 
@@ -558,13 +562,40 @@ func sameBlobs(have []string, bs []memory.ConnBlob) bool {
 	return true
 }
 
+// memClient devolve o cliente da memória externa do relay addr (com o
+// pin), pelo túnel cifrado com o token do relay deste hub. Só serve o relay
+// deste hub: outro dá errOtherRelay (o hub nunca tenta o seu token noutro).
+// Um endereço inválido dá o erro de relay.MemClientFor.
+func (h *Hub) memClient(addr, pin string) (*relay.MemClient, error) {
+	own := h.cfg.MemRelay
+	if own == nil {
+		return nil, errNoMemRelay
+	}
+	c, err := relay.MemClientFor(addr, pin, own.Token)
+	if err != nil {
+		return nil, err
+	}
+	if mine, err := relay.MemClientFor(own.URL, own.Pin, own.Token); err != nil || mine != c {
+		return nil, errOtherRelay
+	}
+	return c, nil
+}
+
 // sameRelay diz se c nasceu no relay deste hub (o único cujo token o hub tem).
 func (h *Hub) sameRelay(c memory.Connector) bool {
-	if h.cfg.MemRelay == nil {
-		return false
+	_, err := h.memClient(c.Relay, c.Pin)
+	return err == nil
+}
+
+// connClientFail grava porque não há cliente para o relay de c.
+func (h *Hub) connClientFail(c memory.Connector, err error) error {
+	if errors.Is(err, errOtherRelay) {
+		return h.connFail(c, "precisa do token do relay de origem ("+c.Relay+"): este hub está noutro relay", errNoOrigin)
 	}
-	cl, err := relay.MemClientFor(h.cfg.MemRelay.URL, h.cfg.MemRelay.Pin)
-	return err == nil && cl.Base() == c.Relay && normPin(h.cfg.MemRelay.Pin) == c.Pin
+	if errors.Is(err, errNoMemRelay) {
+		return h.connFail(c, "este hub não tem relay com memória externa", err)
+	}
+	return h.connFail(c, "o endereço do relay deste conector é inválido", err)
 }
 
 // connUpdate grava uma mudança no conector e devolve-o como ficou.
@@ -598,9 +629,9 @@ func (h *Hub) connStop(c memory.Connector, v *connVisitState, fn func(*memory.Co
 
 // connVisit é uma visita a um conector.
 func (h *Hub) connVisit(ctx context.Context, c memory.Connector, v *connVisitState, cache connPkgs) error {
-	client, err := relay.MemClientFor(c.Relay, c.Pin)
+	client, err := h.memClient(c.Relay, c.Pin)
 	if err != nil {
-		return h.connFail(c, "o endereço do relay deste conector é inválido", err)
+		return h.connClientFail(c, err)
 	}
 	write, err := hex.DecodeString(c.WriteToken)
 	if err != nil {
@@ -919,14 +950,14 @@ func (h *Hub) connSend(ctx context.Context, client *relay.MemClient, write []byt
 	return err
 }
 
-// connRevoke pede ao relay a revogação de um conector «a revogar». Só
-// precisa do token de escrita (funciona noutro relay). O relay com memória a
-// dizer que não conhece o conector também a conclui: não há nada a servir.
+// connRevoke pede ao relay a revogação de um conector «a revogar», com o
+// token de escrita (pelo túnel: só no relay deste hub). O relay com memória
+// a dizer que não conhece o conector também a conclui: não há nada a servir.
 // Nunca regista de novo.
 func (h *Hub) connRevoke(ctx context.Context, c memory.Connector, v *connVisitState) error {
-	client, err := relay.MemClientFor(c.Relay, c.Pin)
+	client, err := h.memClient(c.Relay, c.Pin)
 	if err != nil {
-		return h.connFail(c, "o endereço do relay deste conector é inválido", err)
+		return h.connClientFail(c, err)
 	}
 	write, err := hex.DecodeString(c.WriteToken)
 	if err != nil {

@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -544,5 +546,33 @@ func TestExtSameConnectorTwoInstances(t *testing.T) {
 	}
 	if n, _, err := r.f.mem.ExternalNotes(memInstB, b.ID, prov.ID); err != nil || len(n) != 1 || n[0].Body != "de C" {
 		t.Fatalf("a WS perdeu a sua: %v", err)
+	}
+}
+
+// TestExtOtherRelay: um link de outro relay dá um erro claro e não chega a
+// ligar: o túnel precisa do token desse relay, e o hub só tem o do seu.
+func TestExtOtherRelay(t *testing.T) {
+	r := newExtRig(t)
+	var hits atomic.Int32
+	other := memRelayTLS(t, true, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			hits.Add(1)
+			next.ServeHTTP(w, req)
+		})
+	})
+	l, err := memshare.ParseLink(r.link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Relay = strings.Replace(other.URL, "wss://", "https://", 1)
+	l.Pin = other.Pin
+	for _, m := range []string{"memory.ext.probe", "memory.ext.add"} {
+		err := call(t, r.ws, m, map[string]any{"link": l.String(), "password": syncPW, "alias": "fora"}, nil, nil)
+		if err == nil || !strings.Contains(err.Error(), "outro relay") {
+			t.Fatalf("%s: %v", m, err)
+		}
+	}
+	if hits.Load() != 0 {
+		t.Fatal("o hub falou com o outro relay")
 	}
 }

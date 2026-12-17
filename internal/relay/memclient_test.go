@@ -34,7 +34,7 @@ func TestMemClientFlow(t *testing.T) {
 	defer s.Close()
 	ts := httptest.NewServer(NewHub(HubConfig{Token: testToken, Mem: s}))
 	defer ts.Close()
-	c, err := MemClientFor(strings.Replace(ts.URL, "http://", "ws://", 1), "") // o endereço do hub também serve
+	c, err := MemClientFor(strings.Replace(ts.URL, "http://", "ws://", 1), "", testToken) // o endereço do hub também serve
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +89,7 @@ func TestMemClientFlow(t *testing.T) {
 	_, _, _, err = c.Manifest(ctx, id, read, "")
 	wantCode(t, err, memshare.CodeRevoked, "manifesto revogado")
 
-	if c2, _ := MemClientFor(ts.URL, ""); c2 != c {
+	if c2, _ := MemClientFor(ts.URL, "", testToken); c2 != c {
 		t.Fatal("o cliente não é reaproveitado")
 	}
 }
@@ -106,26 +106,26 @@ func TestMemClientPin(t *testing.T) {
 	pin := hex.EncodeToString(sum[:])
 	ctx := context.Background()
 
-	c, _ := MemClientFor(ts.URL, pin)
+	c, _ := MemClientFor(ts.URL, pin, testToken)
 	if _, err := c.Caps(ctx); err != nil {
 		t.Fatalf("com o pin certo: %v", err)
 	}
-	bad, _ := MemClientFor(ts.URL, strings.Repeat("0", 64))
+	bad, _ := MemClientFor(ts.URL, strings.Repeat("0", 64), testToken)
 	if _, err := bad.Caps(ctx); err == nil || !strings.Contains(err.Error(), "pin") {
 		t.Fatalf("com o pin errado: %v", err)
 	}
-	none, _ := MemClientFor(ts.URL, "")
+	none, _ := MemClientFor(ts.URL, "", testToken)
 	if _, err := none.Caps(ctx); err == nil || errors.Is(err, ErrNoMem) {
 		t.Fatalf("sem pin, certificado autoassinado: %v", err)
 	}
 }
 
-// fakeRelay responde com h a todos os pedidos.
+// fakeRelay é um relay cujo túnel responde com h a todos os pedidos.
 func fakeRelay(t *testing.T, h http.HandlerFunc) *MemClient {
 	t.Helper()
-	ts := httptest.NewServer(h)
+	ts := httptest.NewServer(NewHub(HubConfig{Token: testToken, MemWrap: func(http.Handler) http.Handler { return h }}))
 	t.Cleanup(ts.Close)
-	c, err := MemClientFor(ts.URL, "")
+	c, err := MemClientFor(ts.URL, "", testToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +139,7 @@ func TestMemClientErrors(t *testing.T) {
 	// Relay sem memória externa.
 	ts := httptest.NewServer(NewHub(HubConfig{Token: testToken}))
 	defer ts.Close()
-	c, _ := MemClientFor(ts.URL, "")
+	c, _ := MemClientFor(ts.URL, "", testToken)
 	if _, err := c.Caps(ctx); !errors.Is(err, ErrNoMem) {
 		t.Fatalf("relay sem memória: %v", err)
 	}
@@ -237,21 +237,21 @@ func TestMemBase(t *testing.T) {
 		}
 	}
 	pin := strings.Repeat("ab", 32)
-	a, _ := MemClientFor("https://relay.exemplo", strings.ToUpper(pin))
-	b, _ := MemClientFor("https://relay.exemplo", pin)
-	c, _ := MemClientFor("https://relay.exemplo", "")
+	a, _ := MemClientFor("https://relay.exemplo", strings.ToUpper(pin), testToken)
+	b, _ := MemClientFor("https://relay.exemplo", pin, testToken)
+	c, _ := MemClientFor("https://relay.exemplo", "", testToken)
 	if a == nil || a != b || a == c {
 		t.Fatal("um cliente por relay e pin")
 	}
 	for _, bad := range []string{"::", " ", "abc", strings.Repeat("z", 64)} {
-		if _, err := MemClientFor("https://relay.exemplo", bad); err == nil {
+		if _, err := MemClientFor("https://relay.exemplo", bad, testToken); err == nil {
 			t.Errorf("pin %q aceite", bad)
 		}
 	}
 	// Em produção nunca há http, nem para localhost; e o erro não repete o endereço.
 	memAllowHTTP = false
 	defer func() { memAllowHTTP = true }()
-	if _, err := MemClientFor("http://127.0.0.1:1", ""); err == nil {
+	if _, err := MemClientFor("http://127.0.0.1:1", "", testToken); err == nil {
 		t.Fatal("http aceite sem ser em testes")
 	}
 	if _, err := memBase("https://u:segredo@relay.exemplo/m/x#chave"); err == nil || strings.Contains(err.Error(), "segredo") {
@@ -306,19 +306,9 @@ func TestMemClientStrict(t *testing.T) {
 		t.Fatalf("ETag certo: %v", err)
 	}
 
-	// Um 101 que fica pendurado não passa do prazo.
-	c := fakeRelay(t, func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set(memshare.HeaderMem, "1")
-		w.Header().Set("Connection", "Upgrade")
-		w.Header().Set("Upgrade", "x")
-		w.WriteHeader(http.StatusSwitchingProtocols)
-		w.(http.Flusher).Flush()
-		<-r.Context().Done()
-	})
-	start := time.Now()
-	_, err = c.Caps(ctx)
-	if err == nil || time.Since(start) > 5*time.Second {
-		t.Fatalf("101: %v em %s", err, time.Since(start))
+	// Um 1xx dentro do túnel não é sucesso.
+	if _, err := marked(http.StatusSwitchingProtocols, "").Caps(ctx); !errors.Is(err, ErrNoMem) {
+		t.Fatalf("101: %v", err)
 	}
 
 	// Ids e tokens inválidos não chegam a fazer um pedido.

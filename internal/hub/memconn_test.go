@@ -33,11 +33,8 @@ func memRelayTLS(t *testing.T, mem bool, wrap func(http.Handler) http.Handler) *
 		t.Cleanup(s.Close)
 		cfg.Mem = s
 	}
-	var h http.Handler = relay.NewHub(cfg)
-	if wrap != nil {
-		h = wrap(h)
-	}
-	ts := httptest.NewTLSServer(h)
+	cfg.MemWrap = wrap // os pedidos da memória, já fora do túnel
+	ts := httptest.NewTLSServer(relay.NewHub(cfg))
 	t.Cleanup(ts.Close)
 	sum := sha256.Sum256(ts.Certificate().Raw)
 	return &MemRelay{URL: strings.Replace(ts.URL, "https://", "wss://", 1), Token: memRelayToken, Pin: hex.EncodeToString(sum[:])}
@@ -59,7 +56,7 @@ func openLink(t *testing.T, link, password string) {
 	if err != nil {
 		t.Fatalf("link: %v", err)
 	}
-	client, err := relay.MemClientFor(l.Relay, l.Pin)
+	client, err := relay.MemClientFor(l.Relay, l.Pin, memRelayToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -172,7 +169,7 @@ func TestMemConnCreate(t *testing.T) {
 	if cs[0].EncKey != hex.EncodeToString(keys.Enc[:]) || cs[0].ReadHash != memshare.TokenHash(keys.Read[:]) || cs[0].Instance != memInstA {
 		t.Fatal("as chaves guardadas não batem com a password e o link")
 	}
-	client, err := relay.MemClientFor(l.Relay, l.Pin)
+	client, err := relay.MemClientFor(l.Relay, l.Pin, memRelayToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -265,7 +262,7 @@ func TestMemConnCreateFails(t *testing.T) {
 			next.ServeHTTP(w, r)
 		})
 	})
-	client, err := relay.MemClientFor(f.h.cfg.MemRelay.URL, f.h.cfg.MemRelay.Pin)
+	client, err := relay.MemClientFor(f.h.cfg.MemRelay.URL, f.h.cfg.MemRelay.Pin, memRelayToken)
 	if err != nil {
 		t.Fatal(err)
 	}

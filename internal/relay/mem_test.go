@@ -49,7 +49,9 @@ func startMem(t testing.TB, dir string, mod func(*MemConfig)) *memEnv {
 	}
 	t.Cleanup(s.Close)
 	hub := NewHub(HubConfig{Token: testToken, Mem: s})
-	ts := httptest.NewServer(hub)
+	// O tratamento dos pedidos, sem o túnel: o que o túnel chama depois de
+	// decifrar cada pacote (o túnel tem os seus testes em memtunnel_test.go).
+	ts := httptest.NewServer(hub.MemHandler())
 	t.Cleanup(ts.Close)
 	return &memEnv{t: t, store: s, hub: hub, url: ts.URL, dir: dir, id: memshare.NewID(), read: memshare.NewToken(), write: memshare.NewToken()}
 }
@@ -120,17 +122,32 @@ func (e *memEnv) want(r memResp, status int, code memshare.Code, what string) {
 	}
 }
 
+// TestMemOff: sem memória, as rotas dão 404 sem o cabeçalho; e de fora (sem
+// o túnel) nunca são servidas, mesmo com memória.
 func TestMemOff(t *testing.T) {
-	ts := httptest.NewServer(NewHub(HubConfig{Token: testToken}))
-	defer ts.Close()
-	for _, p := range []string{"/v1/mem", "/v1/mem/" + memshare.NewID() + "/manifest"} {
-		resp, err := http.Get(ts.URL + p)
-		if err != nil {
-			t.Fatal(err)
-		}
-		resp.Body.Close()
-		if resp.StatusCode != 404 || resp.Header.Get(memshare.HeaderMem) != "" || memshare.ReadError(resp) != nil {
-			t.Fatalf("%s sem memória: %d, cabeçalho %q", p, resp.StatusCode, resp.Header.Get(memshare.HeaderMem))
+	s, err := OpenMem(MemConfig{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	on := NewHub(HubConfig{Token: testToken, Mem: s})
+	off := NewHub(HubConfig{Token: testToken})
+	var ts *httptest.Server
+	for _, c := range []struct {
+		what string
+		h    http.Handler
+	}{{"sem memória", off.MemHandler()}, {"de fora, com memória", on}, {"de fora, sem memória", off}} {
+		ts = httptest.NewServer(c.h)
+		defer ts.Close()
+		for _, p := range []string{"/v1/mem", "/v1/mem/" + memshare.NewID() + "/manifest"} {
+			resp, err := http.Get(ts.URL + p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != 404 || resp.Header.Get(memshare.HeaderMem) != "" || memshare.ReadError(resp) != nil {
+				t.Fatalf("%s, %s: %d, cabeçalho %q", c.what, p, resp.StatusCode, resp.Header.Get(memshare.HeaderMem))
+			}
 		}
 	}
 	// O resto do relay não muda.

@@ -116,8 +116,9 @@ type extProbed struct {
 	etag   string
 }
 
-// extOpen lê o manifesto de um link, com a password.
-func extOpen(ctx context.Context, link, password string) (extProbed, error) {
+// extOpen lê o manifesto de um link, com a password. Só links do relay
+// deste hub: a memória passa pelo túnel cifrado, com o token do relay.
+func (h *Hub) extOpen(ctx context.Context, link, password string) (extProbed, error) {
 	l, err := memshare.ParseLink(link)
 	if err != nil {
 		return extProbed{}, errors.New("o link não é de uma memória externa")
@@ -126,7 +127,13 @@ func extOpen(ctx context.Context, link, password string) (extProbed, error) {
 		return extProbed{}, errors.New("falta a password")
 	}
 	p := extProbed{link: l, keys: memshare.DeriveKeys(password, l.Secret)}
-	if p.client, err = relay.MemClientFor(l.Relay, l.Pin); err != nil {
+	if p.client, err = h.memClient(l.Relay, l.Pin); err != nil {
+		switch {
+		case errors.Is(err, errOtherRelay):
+			return extProbed{}, errors.New("o link é de outro relay (" + l.Relay + "): a ligação cifrada precisa do token desse relay, e este hub só tem o do seu")
+		case errors.Is(err, errNoMemRelay):
+			return extProbed{}, err
+		}
 		return extProbed{}, errors.New("o endereço do relay do link é inválido")
 	}
 	blob, etag, _, err := p.client.Manifest(ctx, l.ID, p.keys.Read[:], "")
@@ -362,8 +369,14 @@ func (h *Hub) extSync(ctx context.Context, inst, id, epoch string, useStored boo
 	if err != nil {
 		return err
 	}
-	client, err := relay.MemClientFor(e.Relay, e.Pin)
+	client, err := h.memClient(e.Relay, e.Pin)
 	if err != nil {
+		switch {
+		case errors.Is(err, errOtherRelay):
+			return h.extFail(e, "é de outro relay ("+e.Relay+"): este hub só tem o token do seu", err)
+		case errors.Is(err, errNoMemRelay):
+			return h.extFail(e, "este hub não tem relay com memória externa", err)
+		}
 		return h.extFail(e, "o endereço do relay desta memória é inválido", err)
 	}
 	stored := extManifest(e)
@@ -624,7 +637,7 @@ func (h *Hub) memExtProbe(inst string, data []byte) ([]byte, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), extTimeout)
 	defer cancel()
-	p, err := extOpen(ctx, req.Link, req.Password)
+	p, err := h.extOpen(ctx, req.Link, req.Password)
 	if err != nil {
 		return nil, err
 	}
@@ -678,7 +691,7 @@ func (h *Hub) memExtAdd(inst string, data []byte) ([]byte, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), extTimeout)
 	defer cancel()
-	p, err := extOpen(ctx, req.Link, req.Password)
+	p, err := h.extOpen(ctx, req.Link, req.Password)
 	if err != nil {
 		return nil, err
 	}

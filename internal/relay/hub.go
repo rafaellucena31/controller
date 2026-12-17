@@ -19,15 +19,18 @@ const statusNoListener websocket.StatusCode = 4404
 
 // HubConfig define os limites do servidor de relay.
 type HubConfig struct {
-	Token       string        // token exigido a todas as ligações
-	MaxConns    int           // ligações simultâneas no total
-	MaxWaiting  int           // ligações à espera por sala e por papel
-	DialWait    time.Duration // quanto tempo um iniciador espera por alguém à escuta
-	MaxFails    int           // tokens errados por IP antes do bloqueio
-	FailWindow  time.Duration
-	Lockout     time.Duration
-	Log         *log.Logger
-	Mem         *MemStore     // memória externa (conectores); nil = desligada
+	Token      string        // token exigido a todas as ligações
+	MaxConns   int           // ligações simultâneas no total
+	MaxWaiting int           // ligações à espera por sala e por papel
+	DialWait   time.Duration // quanto tempo um iniciador espera por alguém à escuta
+	MaxFails   int           // tokens errados por IP antes do bloqueio
+	FailWindow time.Duration
+	Lockout    time.Duration
+	Log        *log.Logger
+	Mem        *MemStore // memória externa (conectores); nil = desligada
+	// MemWrap envolve o tratamento dos pedidos da memória que chegam pelo
+	// túnel (só para testes: contar pedidos, perder respostas).
+	MemWrap     func(http.Handler) http.Handler
 	pingEvery   time.Duration // só para testes
 	pingTimeout time.Duration
 }
@@ -77,6 +80,8 @@ type Hub struct {
 	fails *failTable
 
 	guests guestDoor // convidados dos links de coworking (ver cowork.go)
+
+	mem http.Handler // os pedidos da memória, já decifrados (ver memtunnel.go)
 }
 
 type room struct {
@@ -99,12 +104,17 @@ type peer struct {
 // NewHub cria o servidor de relay.
 func NewHub(cfg HubConfig) *Hub {
 	cfg.setDefaults()
-	return &Hub{
+	h := &Hub{
 		cfg:   cfg,
 		sem:   make(chan struct{}, cfg.MaxConns),
 		rooms: map[string]*room{},
 		fails: newFailTable(cfg.MaxFails, cfg.FailWindow, cfg.Lockout),
 	}
+	h.mem = http.HandlerFunc(h.memInner)
+	if cfg.MemWrap != nil {
+		h.mem = cfg.MemWrap(h.mem)
+	}
+	return h
 }
 
 func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -113,10 +123,11 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("ok\n"))
 		return
 	}
-	if h.serveMem(w, r) {
+	ip, _, _ := net.SplitHostPort(r.RemoteAddr)
+	if r.URL.Path == TunnelPath {
+		h.serveTunnel(w, r, ip)
 		return
 	}
-	ip, _, _ := net.SplitHostPort(r.RemoteAddr)
 	if h.servePage(w, r) || h.serveGuest(w, r, ip) {
 		return
 	}

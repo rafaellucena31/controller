@@ -3,7 +3,8 @@
 // hoje, aprova o que ficou «Por rever», procura, corrige e recupera do lixo.
 // Recarrega ao abrir e depois de cada ação feita aqui (sem stream).
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import type { AgentClient, MemEntry, MemNote, MemProposal, MemScope, Project, Session } from './agent';
+import type { AgentClient, ExtractInfo, MemEntry, MemNote, MemOrigin, MemProposal, MemScope, MemSessionState, Project, Session } from './agent';
+import { AccountsBar, BackfillPanel, engineName } from './memauto';
 import { Markdown } from './md';
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -11,8 +12,16 @@ const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const TYPES: Record<string, string> = { user: 'Utilizador', feedback: 'Como trabalhar', project: 'Projeto', reference: 'Referência' };
 const ACTIONS: Record<string, string> = { create: 'Criada', update: 'Alterada', delete: 'Apagada', restore: 'Recuperada', external: 'Mudou por fora' };
 const PROPOSAL_ACTIONS: Record<string, string> = { create: 'Nova', update: 'Alterar', delete: 'Apagar' };
+const AUTHORS: Record<string, string> = { user: 'tu', claude: 'Claude', codex: 'Codex', import: 'importação', external: 'mudou por fora', extract: 'memória automática' };
+const CONFIDENCE: Record<string, string> = { high: 'confiança alta', medium: 'confiança média', low: 'confiança baixa' };
+const FLAGS: Record<string, string> = {
+  'no-quote': 'A citação não foi encontrada tal e qual na conversa: confirma antes de aceitar.',
+  reread: 'De uma conversa que foi reescrita e relida: pode repetir o que já foi lido.',
+  past: 'De uma conversa anterior à memória automática («Processar conversas anteriores»).',
+};
 
-type View = { k: 'today' } | { k: 'review' } | { k: 'search' } | { k: 'trash' } | { k: 'scope'; project: string; open?: string };
+type Who = (o: MemOrigin) => string;
+type View = { k: 'today' } | { k: 'review' } | { k: 'search' } | { k: 'trash' } | { k: 'scope'; project: string; open?: string; tab?: 'notes' | 'sessions' };
 
 function fmtTime(ts: string): string {
   const d = new Date(ts);
@@ -150,11 +159,13 @@ export function MemoryView(props: {
   const [error, setError] = useState('');
   const [tick, setTick] = useState(0); // recarregar depois de uma ação
   const reload = () => setTick((t) => t + 1);
+  // A memória automática (definições, uso de hoje, contas); null = o hub não a tem.
+  const [extract, setExtract] = useState<ExtractInfo | null>(null);
 
   const projectName = useCallback((id?: string) => (id ? (projects.find((p) => p.id === id)?.name ?? `projeto ${id}`) : 'Empresa'), [projects]);
   const scopeLabel = (s: MemScope) => projectName(s.project);
-  const who = (o: { session?: string; author: string }) => {
-    const author = o.author === 'user' ? 'tu' : o.author;
+  const who: Who = (o) => {
+    const author = AUTHORS[o.author] ?? o.author;
     if (!o.session) return author;
     return `${author} · «${titles[o.session] ?? (o.session.startsWith('fork-') ? 'fork' : o.session.slice(0, 8))}»`;
   };
@@ -183,6 +194,14 @@ export function MemoryView(props: {
       .then((r) => setEnabled(!!r?.enabled))
       .catch(() => setEnabled(false));
   }, [client, connected]);
+  useEffect(() => {
+    if (!client || !connected || !enabled) return;
+    client
+      .call<ExtractInfo>('memory.config.get')
+      .then((i) => setExtract(i?.config ? i : null))
+      .catch(() => setExtract(null));
+  }, [client, connected, enabled, tick]);
+  const auto = !!extract?.allowed && !!extract.config.enabled;
   useEffect(() => {
     if (!client || !connected || !enabled) return;
     client
@@ -262,7 +281,22 @@ export function MemoryView(props: {
       <div className="plans-main">
         <div className="plan">
           {error && <div className="plan-error">{error}</div>}
-          {view.k === 'today' && <Today key={tick} client={client} pendingCount={pending.length} openReview={() => setView({ k: 'review' })} scopeLabel={scopeLabel} who={who} fail={fail} />}
+          {view.k === 'today' && (
+            <Today
+              key={tick}
+              client={client}
+              extract={extract}
+              pendingCount={pending.length}
+              openReview={() => setView({ k: 'review' })}
+              openNote={(project, name) => setView({ k: 'scope', project, open: name })}
+              busy={busy}
+              act={act}
+              reload={reload}
+              scopeLabel={scopeLabel}
+              who={who}
+              fail={fail}
+            />
+          )}
           {view.k === 'review' && (
             <Review
               client={client}
@@ -274,7 +308,15 @@ export function MemoryView(props: {
               who={who}
             />
           )}
-          {view.k === 'search' && <Search client={client} scopeLabel={scopeLabel} open={(project, name) => setView({ k: 'scope', project, open: name })} fail={fail} />}
+          {view.k === 'search' && (
+            <Search
+              client={client}
+              scopeLabel={scopeLabel}
+              open={(project, name) => setView({ k: 'scope', project, open: name })}
+              openSessions={(project) => setView({ k: 'scope', project, tab: 'sessions' })}
+              fail={fail}
+            />
+          )}
           {view.k === 'trash' && <Trash key={tick} client={client} busy={busy} act={act} scopeLabel={scopeLabel} who={who} fail={fail} />}
           {view.k === 'scope' && (
             <ScopeView
@@ -284,6 +326,8 @@ export function MemoryView(props: {
               projects={projects}
               sessions={sessionsOf[view.project] ?? []}
               open={view.open}
+              tab={view.tab}
+              auto={auto}
               busy={busy}
               act={act}
               who={who}
@@ -304,8 +348,12 @@ function EntryList(props: {
   client: AgentClient;
   entries: MemEntry[];
   scopeLabel: (s: MemScope) => string;
-  who: (o: { session?: string; author: string }) => string;
+  who: Who;
   showScope?: boolean;
+  /** Desfazer o que a memória automática gravou (no «Hoje»). */
+  onUndo?: (e: MemEntry) => void;
+  onOpen?: (e: MemEntry) => void;
+  busy?: boolean;
 }) {
   const [open, setOpen] = useState<string | null>(null);
   const [current, setCurrent] = useState<Record<string, MemNote | null>>({});
@@ -353,7 +401,18 @@ function EntryList(props: {
               <button className="link" onClick={() => toggle(e)}>
                 {open === e.id ? 'fechar' : 'diferenças'}
               </button>
+              {props.onOpen && e.version && (
+                <button className="link" onClick={() => props.onOpen!(e)}>
+                  abrir
+                </button>
+              )}
+              {props.onUndo && e.origin.author === 'extract' && e.action === 'create' && e.version && (
+                <button className="secondary" disabled={props.busy} onClick={() => props.onUndo!(e)}>
+                  Desfazer
+                </button>
+              )}
             </div>
+            {e.origin.why && <div className="task-meta mem-why">{e.origin.why}</div>}
             {open === e.id && (afterNote === undefined && !(e.id in current) ? <p className="muted">A carregar…</p> : <NoteDiff before={e.prev} after={afterNote} />)}
             {open === e.id && a === undefined && current[e.id] && current[e.id]!.version !== e.version && <p className="muted">A nota voltou a mudar depois disto: as diferenças são até à versão atual.</p>}
           </div>
@@ -365,10 +424,15 @@ function EntryList(props: {
 
 function Today(props: {
   client: AgentClient;
+  extract: ExtractInfo | null;
   pendingCount: number;
   openReview: () => void;
+  openNote: (project: string, name: string) => void;
+  busy: boolean;
+  act: Act;
+  reload: () => void;
   scopeLabel: (s: MemScope) => string;
-  who: (o: { session?: string; author: string }) => string;
+  who: Who;
   fail: (e: unknown) => void;
 }) {
   const [entries, setEntries] = useState<MemEntry[] | null>(null);
@@ -378,14 +442,30 @@ function Today(props: {
       .then((es) => setEntries(es ?? []))
       .catch(props.fail);
   }, []);
+  const x = props.extract;
+  const auto = !!x?.allowed && x.config.enabled;
+  const saved = entries?.filter((e) => e.origin.author === 'extract').length ?? 0;
   return (
     <>
       <div className="plan-head">
         <div>
           <h2>Hoje</h2>
-          <p className="muted">O que as conversas e tu mudaram na memória desde a meia-noite.</p>
+          <p className="muted">O que as conversas, a memória automática e tu mudaram na memória desde a meia-noite.</p>
         </div>
       </div>
+      {x && (
+        <div className="mem-auto-status">
+          <span>
+            {auto
+              ? `Memória automática ligada: ${x.today.runs} de ${x.config.daily} leituras hoje` + (saved > 0 ? ` · ${saved} nota${saved === 1 ? '' : 's'} gravada${saved === 1 ? '' : 's'} sozinha${saved === 1 ? '' : 's'}` : '') + '.'
+              : x.allowed
+                ? 'Memória automática desligada (liga-a nas Definições).'
+                : 'Este hub não tem a memória automática (--memory-extract).'}
+          </span>
+          <AccountsBar accounts={x.accounts} codex={x.codex} />
+        </div>
+      )}
+      {auto && <BackfillPanel client={props.client} onChange={props.reload} />}
       {props.pendingCount > 0 && (
         <div className="plan-bar">
           <span>
@@ -396,7 +476,22 @@ function Today(props: {
           </button>
         </div>
       )}
-      {entries === null ? <p className="muted">A carregar…</p> : <EntryList client={props.client} entries={entries} scopeLabel={props.scopeLabel} who={props.who} />}
+      {entries === null ? (
+        <p className="muted">A carregar…</p>
+      ) : (
+        <EntryList
+          client={props.client}
+          entries={entries}
+          scopeLabel={props.scopeLabel}
+          who={props.who}
+          busy={props.busy}
+          onOpen={(e) => props.openNote(e.scope.project ?? '', e.name)}
+          onUndo={(e) => {
+            if (!window.confirm(`Desfazer a nota «${e.name}», gravada pela memória automática? Fica no lixo.`)) return;
+            void props.act(() => props.client.call('memory.delete', { project: e.scope.project ?? '', name: e.name, version: e.version }));
+          }}
+        />
+      )}
     </>
   );
 }
@@ -408,7 +503,7 @@ function Review(props: {
   busy: boolean;
   act: Act;
   scopeLabel: (s: MemScope) => string;
-  who: (o: { session?: string; author: string }) => string;
+  who: Who;
 }) {
   const [editing, setEditing] = useState<string | null>(null);
   const [showDiff, setShowDiff] = useState<string | null>(null);
@@ -432,7 +527,7 @@ function Review(props: {
       <div className="plan-head">
         <div>
           <h2>Por rever</h2>
-          <p className="muted">O que os modelos propuseram para a memória da empresa e o que foi importado. Nada disto entra sem a tua aprovação.</p>
+          <p className="muted">O que os modelos propuseram para a memória da empresa, o que a memória automática não gravou sozinha e o que foi importado. Nada disto entra sem a tua aprovação.</p>
         </div>
         {props.pending.length > 1 && (
           <button
@@ -464,6 +559,13 @@ function Review(props: {
               </span>
             </div>
             {p.flags?.includes('secret') && <div className="task-note warn-note">Parece ter um segredo (password, chave ou token). Guarda só onde ele está.</div>}
+            {p.flags
+              ?.filter((f) => FLAGS[f])
+              .map((f) => (
+                <div key={f} className={'task-note' + (f === 'no-quote' ? ' warn-note' : '')}>
+                  {FLAGS[f]}
+                </div>
+              ))}
             {editing === p.id ? (
               <NoteForm
                 initial={p.note}
@@ -482,7 +584,13 @@ function Review(props: {
             ) : (
               <>
                 <div className="task-desc">{p.note.description}</div>
-                {p.reason && <div className="task-meta muted">Motivo: {p.reason}</div>}
+                {p.reason && (
+                  <div className="task-meta muted">
+                    Motivo: {p.reason}
+                    {p.confidence && <span className={'mem-conf ' + p.confidence}>{CONFIDENCE[p.confidence]}</span>}
+                  </div>
+                )}
+                {p.quote && <blockquote className="mem-quote">{p.quote}</blockquote>}
                 {showDiff === p.id ? (
                   p.action === 'create' ? (
                     <div className="mem-body">
@@ -528,13 +636,15 @@ function Review(props: {
   );
 }
 
-function Search(props: { client: AgentClient; scopeLabel: (s: MemScope) => string; open: (project: string, name: string) => void; fail: (e: unknown) => void }) {
+type Hit = { project: string; note: MemNote; session?: MemSessionState };
+
+function Search(props: { client: AgentClient; scopeLabel: (s: MemScope) => string; open: (project: string, name: string) => void; openSessions: (project: string) => void; fail: (e: unknown) => void }) {
   const [q, setQ] = useState('');
-  const [hits, setHits] = useState<{ project: string; note: MemNote }[] | null>(null);
+  const [hits, setHits] = useState<Hit[] | null>(null);
   function run() {
     if (!q.trim()) return;
     props.client
-      .call<{ project: string; note: MemNote }[]>('memory.search', { query: q })
+      .call<Hit[]>('memory.search', { query: q, sessions: true })
       .then((h) => setHits(h ?? []))
       .catch(props.fail);
   }
@@ -543,7 +653,7 @@ function Search(props: { client: AgentClient; scopeLabel: (s: MemScope) => strin
       <div className="plan-head">
         <div>
           <h2>Procurar</h2>
-          <p className="muted">Em todas as notas desta instância: empresa e projetos. Todas as palavras têm de aparecer.</p>
+          <p className="muted">Em todas as notas desta instância (empresa e projetos) e nos títulos e resumos das conversas. Todas as palavras têm de aparecer.</p>
         </div>
       </div>
       <div className="plan-bar">
@@ -554,17 +664,29 @@ function Search(props: { client: AgentClient; scopeLabel: (s: MemScope) => strin
       </div>
       {hits && hits.length === 0 && <p className="muted">Nada encontrado.</p>}
       <div className="tasks">
-        {hits?.map((h) => (
-          <button key={h.project + '/' + h.note.name} className="task mem-hit" onClick={() => props.open(h.project, h.note.name)}>
-            <div className="task-head">
-              <span className="task-id">{h.note.name}</span>
-              <span className="muted">{props.scopeLabel({ project: h.project || undefined })}</span>
-              <span className="spacer" />
-              <span className="state">{TYPES[h.note.type] ?? h.note.type}</span>
-            </div>
-            <div className="task-desc">{h.note.description}</div>
-          </button>
-        ))}
+        {hits?.map((h) =>
+          h.session ? (
+            <button key={'s/' + h.session.session} className="task mem-hit" onClick={() => props.openSessions(h.project)}>
+              <div className="task-head">
+                <span className="task-id">{h.session.title || 'Conversa'}</span>
+                <span className="muted">{props.scopeLabel({ project: h.project || undefined })}</span>
+                <span className="spacer" />
+                <span className="state">Conversa</span>
+              </div>
+              {h.session.summary && <div className="task-desc">{h.session.summary}</div>}
+            </button>
+          ) : (
+            <button key={h.project + '/' + h.note.name} className="task mem-hit" onClick={() => props.open(h.project, h.note.name)}>
+              <div className="task-head">
+                <span className="task-id">{h.note.name}</span>
+                <span className="muted">{props.scopeLabel({ project: h.project || undefined })}</span>
+                <span className="spacer" />
+                <span className="state">{TYPES[h.note.type] ?? h.note.type}</span>
+              </div>
+              <div className="task-desc">{h.note.description}</div>
+            </button>
+          ),
+        )}
       </div>
     </>
   );
@@ -575,7 +697,7 @@ function Trash(props: {
   busy: boolean;
   act: Act;
   scopeLabel: (s: MemScope) => string;
-  who: (o: { session?: string; author: string }) => string;
+  who: Who;
   fail: (e: unknown) => void;
 }) {
   const [entries, setEntries] = useState<MemEntry[] | null>(null);
@@ -649,6 +771,8 @@ interface Correction {
   note: MemNote;
   reason: string;
   base: string;
+  /** Quem corrigiu: claude ou codex (o das Definições da memória automática). */
+  engine?: string;
 }
 
 /**
@@ -688,7 +812,7 @@ function CorrectPanel(props: { client: AgentClient; project: string; note: MemNo
             <textarea rows={3} autoFocus value={text} disabled={asking} placeholder="ex.: a pasta passou para D:\docs; a parte do VPN já não vale" onChange={(e) => setText(e.target.value)} />
           </label>
           <div className="actions">
-            <span className="hint">{asking ? 'O Claude está a corrigir a nota (pode levar um minuto)…' : 'O Claude propõe a correção e pode consultar as outras notas e as conversas. Nada é gravado sem «Aplicar».'}</span>
+            <span className="hint">{asking ? 'O modelo está a corrigir a nota (pode levar um minuto)…' : 'O modelo das Definições (Claude ou Codex) propõe a correção e pode consultar as outras notas e as conversas. Nada é gravado sem «Aplicar».'}</span>
             <button className="secondary" onClick={props.onClose} disabled={asking}>
               Cancelar
             </button>
@@ -701,7 +825,10 @@ function CorrectPanel(props: { client: AgentClient; project: string; note: MemNo
       {error && <div className="plan-error">{error}</div>}
       {c && !editing && (
         <>
-          <div className="task-note">{c.reason || (c.action === 'none' ? 'O Claude acha que a nota não precisa de mudar.' : '')}</div>
+          <div className="task-note">
+            {c.engine && <b>{engineName(c.engine)}: </b>}
+            {c.reason || (c.action === 'none' ? 'O modelo acha que a nota não precisa de mudar.' : '')}
+          </div>
           {c.action !== 'none' && <NoteDiff before={props.note} after={c.action === 'delete' ? null : c.note} />}
           <div className="actions">
             <span className="hint">{c.action === 'delete' ? 'Proposta: apagar a nota (fica no lixo).' : c.action === 'none' ? '' : 'Proposta de correção.'}</span>
@@ -729,6 +856,16 @@ function CorrectPanel(props: { client: AgentClient; project: string; note: MemNo
   );
 }
 
+/** Até onde a memória automática leu uma conversa, numa linha. */
+function readState(st: MemSessionState): string {
+  const parts: string[] = [];
+  if (st.read > 0 && st.last_run) parts.push(`lida até à mensagem ${st.read}${st.read_by ? ` pelo ${engineName(st.read_by)}` : ''}, ${fmtTime(st.last_run)}`);
+  else if (st.baseline) parts.push(`${st.baseline} mensage${st.baseline === 1 ? 'm' : 'ns'} anteriores à memória automática (só «Processar conversas anteriores» as lê)`);
+  else if (!st.last_run) parts.push('ainda não lida');
+  if (st.next_try && st.failures) parts.push(`tenta de novo às ${fmtTime(st.next_try)}`);
+  return parts.join(' · ');
+}
+
 /** As notas de um scope (empresa ou projeto), as ligações e as conversas do projeto. */
 function ScopeView(props: {
   client: AgentClient;
@@ -736,14 +873,40 @@ function ScopeView(props: {
   projects: Project[];
   sessions: Session[];
   open?: string;
+  tab?: 'notes' | 'sessions';
+  /** A memória automática está ligada (mostra «Ler agora»). */
+  auto: boolean;
   busy: boolean;
   act: Act;
-  who: (o: { session?: string; author: string }) => string;
+  who: Who;
   onProject: (p: Project) => void;
   fail: (e: unknown) => void;
 }) {
   const pid = props.project?.id ?? '';
-  const [tab, setTab] = useState<'notes' | 'sessions'>('notes');
+  const [tab, setTab] = useState<'notes' | 'sessions'>(props.tab ?? 'notes');
+  // O que a memória automática sabe de cada conversa (resumo, até onde leu).
+  const [states, setStates] = useState<Record<string, MemSessionState>>({});
+  const [reading, setReading] = useState<string | null>(null);
+  const [readError, setReadError] = useState<Record<string, string>>({});
+  useEffect(() => {
+    if (!pid || tab !== 'sessions') return;
+    props.client
+      .call<MemSessionState[]>('memory.sessions', { project: pid })
+      .then((ss) => setStates(Object.fromEntries((ss ?? []).map((x) => [x.session, x]))))
+      .catch(() => {}); // hub anterior à memória automática
+  }, [pid, tab]);
+  async function readNow(id: string) {
+    setReading(id);
+    setReadError(({ [id]: _, ...rest }) => rest);
+    try {
+      const st = await props.client.call<MemSessionState>('memory.extract.run', { session: id });
+      setStates((m) => ({ ...m, [id]: st }));
+    } catch (e) {
+      setReadError((m) => ({ ...m, [id]: errText(e) }));
+    } finally {
+      setReading(null);
+    }
+  }
   const [notes, setNotes] = useState<MemNote[] | null>(null);
   const [open, setOpen] = useState<Record<string, MemNote>>({});
   const [editing, setEditing] = useState<string | null>(null); // nome, ou '' para uma nova
@@ -937,19 +1100,30 @@ function ScopeView(props: {
       {tab === 'sessions' && (
         <div className="tasks">
           {props.sessions.length === 0 && <p className="muted">Este projeto ainda não tem conversas.</p>}
-          {props.sessions.map((s) => (
-            <div key={s.id} className="task">
-              <div className="task-head">
-                <span>{s.title || 'Conversa'}</span>
-                <span className="spacer" />
-                <span className="muted">{fmtTime(s.updated)}</span>
-                <button className="link" onClick={() => showSession(s.id)}>
-                  {session?.id === s.id ? 'fechar' : 'o que mudou'}
-                </button>
+          {props.sessions.map((s) => {
+            const st = states[s.id];
+            return (
+              <div key={s.id} className="task">
+                <div className="task-head">
+                  <span>{s.title || 'Conversa'}</span>
+                  <span className="spacer" />
+                  <span className="muted">{fmtTime(s.updated)}</span>
+                  <button className="link" onClick={() => showSession(s.id)}>
+                    {session?.id === s.id ? 'fechar' : 'o que mudou'}
+                  </button>
+                  {props.auto && (
+                    <button className="secondary" disabled={reading !== null} onClick={() => void readNow(s.id)}>
+                      {reading === s.id ? 'A ler…' : 'Ler agora'}
+                    </button>
+                  )}
+                </div>
+                {st && <div className="task-meta muted">{readState(st)}</div>}
+                {st?.summary && <div className="task-desc mem-summary">{st.summary}</div>}
+                {(readError[s.id] || (st?.failures && st.last_error)) && <div className="task-note warn-note">{readError[s.id] || `A última leitura falhou: ${st!.last_error}`}</div>}
+                {session?.id === s.id && <EntryList client={props.client} entries={session.entries} scopeLabel={(sc) => (sc.project ? (props.projects.find((p) => p.id === sc.project)?.name ?? '') : 'Empresa')} who={props.who} />}
               </div>
-              {session?.id === s.id && <EntryList client={props.client} entries={session.entries} scopeLabel={(sc) => (sc.project ? (props.projects.find((p) => p.id === sc.project)?.name ?? '') : 'Empresa')} who={props.who} />}
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
     </>

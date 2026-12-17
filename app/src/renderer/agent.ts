@@ -140,7 +140,7 @@ export interface MemEntry {
   scope: MemScope;
   name: string;
   action: string;
-  origin: { session?: string; author: string };
+  origin: MemOrigin;
   version?: string;
   prev_version?: string;
   /** O conteúdo antes desta ação. */
@@ -155,10 +155,102 @@ export interface MemProposal {
   action: string;
   note: MemNote;
   base?: string;
-  origin: { session?: string; author: string };
+  origin: MemOrigin;
   reason?: string;
+  /** secret, no-quote (citação não encontrada), reread (conversa relida), past (conversa anterior). */
   flags?: string[];
+  /** Da memória automática: a frase da conversa que justifica a nota, e a confiança. */
+  quote?: string;
+  confidence?: 'high' | 'medium' | 'low';
   status: string;
+}
+
+/** Quem mudou: a conversa e o autor (user, claude, codex, import, extract, external). */
+export interface MemOrigin {
+  session?: string;
+  author: string;
+  /** Na memória automática: o porquê e a citação. */
+  why?: string;
+}
+
+/** Definições da memória automática de uma instância (no hub). */
+export interface ExtractConfig {
+  enabled: boolean;
+  /** Quem lê as conversas: claude, split (cada motor as suas), codex, auto (Claude, e o Codex acima de threshold %). */
+  engine: 'claude' | 'split' | 'codex' | 'auto';
+  threshold: number;
+  claude_model?: string;
+  claude_effort?: string;
+  codex_model?: string;
+  codex_effort?: string;
+  past_claude_model?: string;
+  past_claude_effort?: string;
+  past_codex_model?: string;
+  past_codex_effort?: string;
+  daily: number;
+  enabled_at?: string;
+}
+
+/** O último uso visto de uma conta (Claude ou Codex). */
+export interface AccountUsage {
+  engine: string;
+  plan?: string;
+  status?: string;
+  windows: { name: string; used: number; resets_at?: string }[];
+  seen: string;
+}
+
+/** Resposta de memory.config.get e memory.config.set. */
+export interface ExtractInfo {
+  /** O hub arrancou com --memory-extract. */
+  allowed: boolean;
+  config: ExtractConfig;
+  today: { day: string; runs: number; kb: number };
+  accounts: AccountUsage[];
+  /** O hub tem o Codex. */
+  codex: boolean;
+}
+
+/** Uma conversa vista pela memória automática (memory.sessions). */
+export interface MemSessionState {
+  session: string;
+  project: string;
+  title: string;
+  engine: string;
+  updated: string;
+  summary?: string;
+  /** Mensagens lidas (cursor). */
+  read: number;
+  /** Mensagens que já lá estavam quando a memória automática foi ligada. */
+  baseline?: number;
+  read_by?: string;
+  last_run?: string;
+  failures?: number;
+  next_try?: string;
+  last_error?: string;
+}
+
+export interface BackfillEstimate {
+  conversations: number;
+  kb: number;
+  chunks: number;
+  engines: string[];
+  models: string[];
+}
+
+export interface BackfillStatus {
+  instance?: string;
+  running: boolean;
+  waiting?: boolean;
+  conversations: number;
+  done: number;
+  chunks: number;
+  chunks_done: number;
+  current?: string;
+  started?: string;
+  finished?: string;
+  stopped?: boolean;
+  error?: string;
 }
 
 /** Resposta de chat.attach: o fim de um pedido retomado. */

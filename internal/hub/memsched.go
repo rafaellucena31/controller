@@ -2,6 +2,7 @@ package hub
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"sort"
@@ -163,7 +164,7 @@ func (h *Hub) pickJob(now time.Time) (extractJob, bool) {
 				if now.Sub(at) < extractIdle || (found && !at.Before(bestAt)) || h.sessionBusy(s.ID) {
 					continue
 				}
-				job, ok := h.jobFor(inst, p, s, now)
+				job, ok := h.jobFor(inst, p, s, now, false)
 				if ok {
 					best, bestAt, found = job, at, true
 				}
@@ -173,13 +174,15 @@ func (h *Hub) pickJob(now time.Time) (extractJob, bool) {
 	return best, found
 }
 
-// jobFor vê se a conversa tem mensagens por ler e de onde começar.
-func (h *Hub) jobFor(inst string, p Project, s Session, now time.Time) (extractJob, bool) {
+// jobFor vê se a conversa tem mensagens por ler e de onde começar. now
+// (pedido do utilizador, «Ler agora»): sem esperar pela tentativa seguinte
+// depois de uma falha, e basta uma mensagem nova.
+func (h *Hub) jobFor(inst string, p Project, s Session, now time.Time, force bool) (extractJob, bool) {
 	st, ok, err := h.cfg.Memory.SessionState(inst, s.ID)
 	if err != nil {
 		return extractJob{}, false
 	}
-	if ok && now.Before(st.NextTry) {
+	if ok && !force && now.Before(st.NextTry) {
 		return extractJob{}, false
 	}
 	msgs, err := h.conversationText(s, p)
@@ -204,7 +207,7 @@ func (h *Hub) jobFor(inst string, p Project, s Session, now time.Time) (extractJ
 	default:
 		job.From = st.Cursor.Messages
 	}
-	if len(msgs)-job.From < extractMinNew {
+	if minNew := map[bool]int{false: extractMinNew, true: 1}[force]; len(msgs)-job.From < minNew {
 		return extractJob{}, false
 	}
 	return job, true
@@ -327,6 +330,55 @@ func (h *Hub) extractFailed(job extractJob, now time.Time, err error) {
 		h.cfg.Log.Printf("memória automática: gravar a falha: %v", perr)
 	}
 	h.cfg.Log.Printf("memória automática: a leitura da conversa %s falhou (%d.ª vez, volta às %s): %v", job.Session.ID, st.Failures, st.NextTry.Local().Format("15:04"), err)
+}
+
+// memExtractRun é memory.extract.run {session}: «Ler agora». Lê a conversa
+// já (sem esperar que pare 20 minutos), dentro do limite diário, e devolve o
+// estado dela depois da leitura (com o erro, se falhou).
+func (h *Hub) memExtractRun(inst string, data []byte) ([]byte, error) {
+	var req struct {
+		Session string `json:"session"`
+	}
+	if err := decode(data, &req); err != nil {
+		return nil, err
+	}
+	if _, err := h.backfillCheck(inst); err != nil {
+		return nil, err
+	}
+	s, p, ok := h.cfg.Store.SessionIn(req.Session, inst)
+	if !ok {
+		return nil, errors.New("a conversa não existe")
+	}
+	if h.sessionBusy(s.ID) {
+		return nil, errors.New("a conversa tem um pedido em curso: lê-a quando acabar")
+	}
+	if !h.underDailyLimit(inst) {
+		return nil, errors.New("chegou ao limite diário de leituras (muda-o nas Definições)")
+	}
+	x := h.extract
+	x.mu.Lock()
+	if x.run == nil {
+		x.run = h.readChunk
+	}
+	x.mu.Unlock()
+	if !x.tryLock() {
+		return nil, errors.New("há outra leitura em curso: tenta daqui a pouco")
+	}
+	now := x.now()
+	if job, ok := h.jobFor(inst, p, s, now, true); ok {
+		h.runJob(context.Background(), job, now)
+	}
+	x.unlock()
+	states, err := h.memSessionStates(inst, p.ID)
+	if err != nil {
+		return nil, err
+	}
+	for _, st := range states {
+		if st.Session == s.ID {
+			return reply(st)
+		}
+	}
+	return nil, errors.New("a conversa não existe")
 }
 
 // StartExtractor arranca o ciclo da memória automática (só com --memory e

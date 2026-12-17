@@ -2012,3 +2012,114 @@ label.mem-row:hover {
   padding-top: 8px;
   border-top: 1px solid var(--line);
 }
+
+/* Memória automática: estado, contas, citações, conversas anteriores. */
+.mem-auto-status {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 4px 0 10px;
+  font-size: 13px;
+}
+.mem-accounts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  font-size: 12px;
+}
+.mem-account {
+  padding: 2px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--panel-2);
+}
+.mem-account.hot {
+  border-color: var(--warn);
+  color: var(--warn);
+}
+.mem-why {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.mem-quote {
+  margin: 6px 0 0;
+  padding: 4px 10px;
+  border-left: 3px solid var(--accent);
+  color: var(--text);
+  font-size: 13px;
+  font-style: italic;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.mem-conf {
+  margin-left: 8px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  border: 1px solid var(--line);
+}
+.mem-conf.high {
+  color: var(--ok);
+  border-color: var(--ok);
+}
+.mem-conf.medium {
+  color: var(--warn);
+  border-color: var(--warn);
+}
+.mem-summary {
+  font-size: 13px;
+  white-space: pre-wrap;
+}
+.mem-backfill-box {
+  margin-bottom: 10px;
+}
+.mem-backfill {
+  font-size: 13px;
+  margin-bottom: 10px;
+}
+.mem-progress {
+  flex: 0 0 120px;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--panel-2);
+  overflow: hidden;
+}
+.mem-progress > div {
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.4s;
+}
+.mem-models {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 4px 0;
+  font-size: 13px;
+}
+.mem-models th {
+  text-align: left;
+  font-weight: normal;
+  color: var(--muted);
+  padding: 2px 4px;
+}
+.mem-models td {
+  padding: 2px 4px;
+}
+.mem-models td:first-child {
+  width: 60px;
+}
+.mem-models select {
+  display: block;
+  width: 100%;
+  font: inherit;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 5px 8px;
+  outline: none;
+}
+.mem-models select:focus {
+  border-color: var(--accent);
+}

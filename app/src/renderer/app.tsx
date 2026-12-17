@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { LOCK_BACKGROUNDS, LOCK_REVEAL_CLICKS, NOTIFY_SOUNDS, type AgentState, type AppearanceInfo, type CompilotApi, type CopilotInfo, type Executor, type PublicSettings, type SettingsPatch } from '../shared';
-import { AgentClient, type AdminStatus, type AttachResult, type CodexInfo, type HistoryMessage, type LinkStatus, type Plan, type Project, type Session, type TurnResult } from './agent';
+import { AgentClient, type AdminStatus, type AttachResult, type CodexInfo, type ExtractConfig, type ExtractInfo, type HistoryMessage, type LinkStatus, type Plan, type Project, type Session, type TurnResult } from './agent';
 import { settleAgents, toolDetail, toolName, type AgentRun } from './agents';
 import { AgentsBadge, AgentsCtx } from './agents-ui';
 import { EFFORTS, EngineCtx, MAX_ATTACHMENTS, MAX_ATTACH_BYTES, MODELS, MessageView, appendText, applyClaudeEvent, closeReply, fmtSize, fromPhone, replayText, splitForInject, textMsg, tidyPrompt, toBase64, upsertTool, type Att, type Engine, type Msg } from './chat';
 import { CoworkDialog, IconPeople, type Share, type ShareList } from './coworking';
 import { IconLock, LockScreen, lockBackgroundStyle, lockImageUrl } from './lock';
+import { MemoryAutoSettings } from './memauto';
 import { MemoryLinks, MemoryView } from './memory';
 import { PlansView } from './plans';
 import { playNotifySound } from './sound';
@@ -611,10 +612,27 @@ function Composer(p: {
 function SettingsModal(props: {
   settings: PublicSettings;
   copilot: CopilotInfo;
+  /** O hub, para as definições da memória automática (que vivem lá). */
+  client: AgentClient | null;
+  connected: boolean;
+  codex: CodexInfo | null;
   onSave: (p: SettingsPatch) => Promise<void>;
   onClose: () => void;
 }) {
   const s = props.settings;
+  // Memória automática: lida do hub ao abrir; guardada lá ao carregar em Guardar.
+  const [memInfo, setMemInfo] = useState<ExtractInfo | null>(null);
+  const [memCfg, setMemCfg] = useState<ExtractConfig | null>(null);
+  useEffect(() => {
+    if (!props.client || !props.connected) return;
+    props.client
+      .call<ExtractInfo>('memory.config.get')
+      .then((i) => {
+        setMemInfo(i);
+        setMemCfg(i.config);
+      })
+      .catch(() => {}); // hub sem memória, ou anterior à memória automática
+  }, [props.client, props.connected]);
   const [relayUrl, setRelayUrl] = useState(s.relayUrl);
   const [relayRoom, setRelayRoom] = useState(s.relayRoom);
   const [relayToken, setRelayToken] = useState('');
@@ -741,6 +759,13 @@ function SettingsModal(props: {
     setSaving(true);
     setError('');
     try {
+      if (memInfo && memCfg && props.client && JSON.stringify(memCfg) !== JSON.stringify(memInfo.config)) {
+        try {
+          await props.client.call('memory.config.set', memCfg);
+        } catch (err) {
+          throw new Error('Memória automática: ' + cleanErr(err));
+        }
+      }
       if (lockChange) await api.setLockPassword(lockCurrent, lockRemove ? '' : lockNext);
       await props.onSave({
         autoLockMinutes: Number(autoLock) || 0,
@@ -862,6 +887,8 @@ function SettingsModal(props: {
             </select>
           </label>
         </div>
+
+        {memInfo && memCfg && <MemoryAutoSettings info={memInfo} value={memCfg} codex={props.codex} onChange={setMemCfg} />}
 
         <h3>Bloqueio</h3>
         <p className="hint">
@@ -2978,7 +3005,7 @@ function App() {
       {showCowork && client && session && cowork && (
         <CoworkDialog client={client} session={session.id} title={session.title} list={cowork} owner={shareOwner(session)} onClose={() => setShowCowork(false)} note={note} fail={fail} />
       )}
-      {showSettings && settings && <SettingsModal settings={settings} copilot={copilot} onSave={saveSettings} onClose={() => setShowSettings(false)} />}
+      {showSettings && settings && <SettingsModal settings={settings} copilot={copilot} client={client} connected={connected} codex={codex} onSave={saveSettings} onClose={() => setShowSettings(false)} />}
       {settings?.locked && <LockScreen api={api} settings={settings} onUnlocked={setSettings} />}
     </div>
   );

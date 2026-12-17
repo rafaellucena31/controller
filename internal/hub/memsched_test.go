@@ -182,7 +182,7 @@ func TestExtractForkStart(t *testing.T) {
 	f.st.SetSessionFork("s-fork", memInstA, "s-gel", 4)
 	writeTranscript(t, f.home, f.gel.Dir, "s-fork", "a", "b", "c", "d", "e", "f")
 	s, p, _ := f.st.SessionIn("s-fork", memInstA)
-	job, ok := f.h.jobFor(memInstA, p, s, f.clock)
+	job, ok := f.h.jobFor(memInstA, p, s, f.clock, false)
 	if !ok || job.From != 4 {
 		t.Fatalf("fork: %+v %v", job, ok)
 	}
@@ -191,7 +191,7 @@ func TestExtractForkStart(t *testing.T) {
 	f.st.TouchSession("s-velho", f.gel.ID, "fork antigo")
 	writeTranscript(t, f.home, f.gel.Dir, "s-velho", "a", "b", "c", "X", "Y")
 	s, p, _ = f.st.SessionIn("s-velho", memInstA)
-	if job, ok := f.h.jobFor(memInstA, p, s, f.clock); !ok || job.From != 3 {
+	if job, ok := f.h.jobFor(memInstA, p, s, f.clock, false); !ok || job.From != 3 {
 		t.Fatalf("fork antigo: %+v %v", job, ok)
 	}
 	// Uma conversa que só partilha a primeira mensagem não é um fork.
@@ -199,7 +199,7 @@ func TestExtractForkStart(t *testing.T) {
 	f.st.TouchSession("s-outra", f.gel.ID, "outra")
 	writeTranscript(t, f.home, f.gel.Dir, "s-outra", "a", "Z", "W")
 	s, p, _ = f.st.SessionIn("s-outra", memInstA)
-	if job, ok := f.h.jobFor(memInstA, p, s, f.clock); !ok || job.From != 0 {
+	if job, ok := f.h.jobFor(memInstA, p, s, f.clock, false); !ok || job.From != 0 {
 		t.Fatalf("não é fork: %+v %v", job, ok)
 	}
 }
@@ -343,5 +343,37 @@ func TestExtractRereadFromBaseline(t *testing.T) {
 	job, ok := f.tick()
 	if !ok || !job.Reread || job.From != 2 || job.State.Summary != "" {
 		t.Fatalf("%+v %v", job, ok)
+	}
+}
+
+// «Ler agora»: lê já, mesmo com uma só mensagem nova e depois de uma falha.
+func TestExtractRunNow(t *testing.T) {
+	f := newSchedFixture(t)
+	writeTranscript(t, f.home, f.gel.Dir, "s-gel", "a", "b", "c")
+	msgs, _ := History(f.gel.Dir, "s-gel")
+	f.mem.PutSessionState(memInstA, memory.SessionState{Session: "s-gel", Project: f.gel.ID, Cursor: cursorAt(msgs, 2), NextTry: f.clock.Add(time.Hour), Failures: 2})
+	lc := dialHub(t, f.h, memInstA)
+	var st memSessionState
+	if err := call(t, lc, "memory.extract.run", map[string]any{"session": "s-gel"}, &st, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.jobs) != 1 || f.jobs[0].From != 2 || st.Read != 3 || st.Summary != "resumo até 3" {
+		t.Fatalf("%+v %+v", f.jobs, st)
+	}
+	// Conta no limite diário.
+	if u, _ := f.mem.UsageToday(memInstA); u.Runs != 1 {
+		t.Fatalf("uso: %+v", u)
+	}
+	// Ocupada: recusado.
+	f.h.mu.Lock()
+	f.h.running["s-gel"] = runningTurn{}
+	f.h.mu.Unlock()
+	if err := call(t, lc, "memory.extract.run", map[string]any{"session": "s-gel"}, nil, nil); err == nil || !strings.Contains(err.Error(), "pedido em curso") {
+		t.Fatalf("ocupada: %v", err)
+	}
+	// Outra instância: não existe.
+	ws := dialHub(t, f.h, memInstB)
+	if err := call(t, ws, "memory.extract.run", map[string]any{"session": "s-gel"}, nil, nil); err == nil {
+		t.Fatal("outra instância")
 	}
 }

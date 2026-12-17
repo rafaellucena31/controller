@@ -69,10 +69,35 @@ func main() {
 	callParams := flag.String("params", "", "com --call: parâmetros em JSON")
 	proxy := flag.String("proxy", "", "abre um proxy HTTP local neste endereço (ex.: 127.0.0.1:8899) que navega através do hub (precisa do hub com --tunnel)")
 	version := flag.Bool("version", false, "mostra a versão e sai")
+	guestLink := flag.String("guest", "", "entra por este link de coworking como convidado e, com --chat, faz o pedido (ex.: https://relay/s/<id>#<segredo>)")
+	guestPwFile := flag.String("guest-password-file", "", "com --guest: ficheiro com a password do link de coworking")
+	guestDevice := flag.String("device", "controller-agent", "com --guest: o nome com que o convidado aparece ao dono")
+	guestMode := flag.String("mode", "", "com --guest: modo do pedido, readonly ou plan (omissão: o do link)")
+	guestTimeout := flag.Duration("timeout", 10*time.Minute, "com --guest: quanto esperar pelo fim do pedido")
 	flag.Parse()
 
 	if *version {
 		fmt.Println("controller-agent", protocol.Version)
+		return
+	}
+	if *guestLink != "" {
+		// O convidado não usa a password do hub nem o relay do dono: só o link.
+		if *chat == "" {
+			fail("--guest precisa de --chat")
+		}
+		pw, err := config.LoadPassword(*guestPwFile, nil)
+		if err != nil {
+			fail("%v", err)
+		}
+		prompt := *chat
+		if prompt == "-" {
+			if prompt, err = readAll(os.Stdin); err != nil {
+				fail("ler stdin: %v", err)
+			}
+		}
+		if err := runGuest(*guestLink, pw, *guestDevice, prompt, *guestMode, *raw, *guestTimeout); err != nil {
+			fail("%v", err)
+		}
 		return
 	}
 	password, err := config.LoadPassword(*pwFile, nil)

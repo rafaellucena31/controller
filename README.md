@@ -218,6 +218,8 @@ controller-agent @a --delete-project "Reporting"   # remove o projeto e as suas 
 
 Na rede local dispensa-se o relay: `controller-hub --listen 0.0.0.0:5600` e `controller-agent --hub <ip>:5600`.
 
+**Convidado.** `controller-agent --guest <link de coworking> --guest-password-file <ficheiro> [--device <nome>] [--mode readonly|plan] [--timeout 10m] --chat "…"` entra num link de coworking como convidado (o mesmo caminho do browser: relay e canal cifrado com a password do link), envia a mensagem, espera pela resposta desse turno e escreve-a no stdout. Serve para testar o coworking de ponta a ponta sem browser; a password pode vir do stdin com `-`.
+
 **Instâncias.** Os projetos e as conversas pertencem a um código de instância (`--instance`, ou `CONTROLLER_INSTANCE`): um agent só vê e só alcança os que foram criados com o mesmo código. Duas máquinas com o mesmo código partilham tudo; com códigos diferentes não veem nada uma da outra, e podem ter projetos com o mesmo nome. A aplicação gera um código (GUID) na primeira execução e mostra-o nas Definições, onde pode ser trocado pelo de outra máquina.
 
 - Sem `--instance`, o agent fica no grupo «sem instância», que é onde estão os projetos criados antes de haver instâncias.

@@ -56,7 +56,7 @@ func main() {
 	flag.Parse()
 
 	if *mcpBridge != "" {
-		if err := hub.RunMCPBridge(*mcpBridge); err != nil {
+		if err := hub.RunMCPBridge(*mcpBridge, flag.Arg(0)); err != nil {
 			fmt.Fprintln(os.Stderr, "mcp-bridge:", err)
 			os.Exit(1)
 		}

@@ -604,3 +604,14 @@ func (m *memSession) snapshot() string {
 	b.WriteString("</compilot-memory>\n")
 	return b.String()
 }
+
+// agentMem é a memória dos agentes do Codex lançados num turno: a mesma
+// conversa e projeto, só de leitura.
+func agentMem(s *mcpSession) *memSession {
+	if s == nil || s.mem == nil {
+		return nil
+	}
+	m := s.mem
+	session, _, _ := m.state()
+	return &memSession{h: m.h, inst: m.inst, project: m.project, engine: "codex", session: session, initial: m.initial, role: roleAgent}
+}

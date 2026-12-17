@@ -284,6 +284,15 @@ func (h *Hub) codexChat(ctx context.Context, lc *link.Conn, inst string, p Proje
 		run.tools, run.write = sess, hasName(n, "write_file")
 	}
 	x.Instructions = codexInstructions(x.Open, x.Remote)
+	var initial *[]string
+	if s == nil {
+		initial = req.MemoryFrom
+	}
+	if x.Memory = h.newMemSession(p, id, "codex", memRole(req, mode), initial); x.Memory != nil {
+		// O Codex não tem a fotografia num ficheiro: vai nas instruções, com
+		// as regras (que o Claude recebe no initialize do servidor).
+		x.Instructions += "\n\n" + memoryInstructions + "\n\n" + x.Memory.snapshot()
+	}
 	if mode == "plan" {
 		x.Instructions += " Plan mode: do not change any file or run commands that change anything. Investigate as needed and answer with the plan only."
 	}
@@ -301,6 +310,12 @@ func (h *Hub) codexChat(ctx context.Context, lc *link.Conn, inst string, p Proje
 		out, err := h.codexTurn(tctx, cli, run, p, s, req, x, model, mode, len(names))
 		if x.Remote != nil {
 			x.Remote.endCopies()
+		}
+		if x.Memory != nil {
+			x.Memory.close()
+			if s == nil && initial != nil {
+				h.settleMemory(inst, id, id, initial)
+			}
 		}
 		h.endRun(run, out, err)
 	}()

@@ -276,6 +276,8 @@ type codexRunner struct {
 	dir  string
 	emit func([]byte)
 	log  func(string, ...any)
+	// mem é a memória que os agentes leem (papel agente: só leitura).
+	mem *memSession
 }
 
 var codexSeq atomic.Uint64
@@ -365,7 +367,7 @@ func (r *codexRunner) check(in codexCall) string {
 }
 
 func (r *codexRunner) exec(ctx context.Context, in codexCall, st *codexState) (string, error) {
-	x := codexExec{Dir: r.dir, Open: r.open, Ephemeral: true, Model: in.Model, Effort: in.Effort, Remote: r.remote}
+	x := codexExec{Dir: r.dir, Open: r.open, Ephemeral: true, Model: in.Model, Effort: in.Effort, Remote: r.remote, Memory: r.mem}
 	if !x.Open || x.Dir == "" {
 		// Uma pasta vazia só para este agente: o Codex não vê nada do hub.
 		tmp, err := os.MkdirTemp("", "compilot-codex-*")
@@ -376,7 +378,11 @@ func (r *codexRunner) exec(ctx context.Context, in codexCall, st *codexState) (s
 		x.Dir, x.Open = tmp, false
 	}
 	// Um agente não tem conversa: as instruções vão à frente do pedido.
-	x.Prompt = codexInstructions(x.Open, x.Remote) + "\n\n" + in.Prompt
+	x.Prompt = codexInstructions(x.Open, x.Remote)
+	if x.Memory != nil {
+		x.Prompt += " You can read the user's notes and earlier conversations with the tools of the MCP server `" + MemoryServerName + "` (read-only for you: never try to write memory; report what is worth saving in your answer)."
+	}
+	x.Prompt += "\n\n" + in.Prompt
 
 	ctx, cancel := context.WithTimeout(ctx, codexTimeout)
 	defer cancel()
@@ -415,6 +421,7 @@ type codexExec struct {
 	Images       []string // ficheiros de imagem que acompanham o pedido
 	Prompt       string
 	Remote       *mcpSession // as ferramentas do agent; nil = sem projeto
+	Memory       *memSession // a memória deste pedido; nil = sem memória
 }
 
 func (x codexExec) hasRemote() bool { return x.Remote != nil && len(toolNames(x.Remote.tools)) > 0 }
@@ -496,6 +503,22 @@ func (c CodexCLI) exec(ctx context.Context, m *mcpServer, x codexExec, onLine fu
 			"-c", srv+".env_vars=["+tomlString(EnvMCPToken)+"]",
 			"-c", srv+`.default_tools_approval_mode="approve"`,
 			"-c", srv+".tool_timeout_sec=900",
+		)
+	}
+	if x.Memory != nil {
+		exe, err := os.Executable()
+		if err != nil {
+			return "", err
+		}
+		token, release := m.add(&mcpSession{tools: memorySpecs(), mem: x.Memory})
+		defer release()
+		env = append(env, EnvMCPMemoryToken+"="+token)
+		srv := "mcp_servers." + MemoryServerName
+		args = append(args,
+			"-c", srv+".command="+tomlString(exe),
+			"-c", srv+".args=["+tomlString("--mcp-bridge")+","+tomlString(m.ln.Addr().String())+","+tomlString(EnvMCPMemoryToken)+"]",
+			"-c", srv+".env_vars=["+tomlString(EnvMCPMemoryToken)+"]",
+			"-c", srv+`.default_tools_approval_mode="approve"`,
 		)
 	}
 	if x.Thread != "" {

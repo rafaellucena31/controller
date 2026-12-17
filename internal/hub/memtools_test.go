@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -333,5 +334,101 @@ func TestMemorySnapshot(t *testing.T) {
 	cleanup()
 	if _, err := os.Stat(args[i+1]); !os.IsNotExist(err) {
 		t.Fatal("o ficheiro ficou depois do turno")
+	}
+}
+
+// Um agente do Codex lançado pelo Claude tem o servidor da memória (mesmo
+// sem máquina remota), com o seu próprio segredo, e só lê.
+func TestCodexAgentMemory(t *testing.T) {
+	rec := filepath.Join(t.TempDir(), "codex.json")
+	t.Setenv(envFakeCodex, rec)
+	f := newMemFixture(t)
+	m, err := newMCPServer(t.Logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.ln.Close()
+	parent := &mcpSession{mem: f.session(t, roleMain)}
+	agent := agentMem(parent)
+	if agent == nil || agent.role != roleAgent || agent.engine != "codex" || agent.session != "s-gel" {
+		t.Fatalf("%+v", agent)
+	}
+	cli := CodexCLI{Bin: os.Args[0], Model: "gpt-teste"}
+	run := &codexRunner{cli: cli, models: cli.Models(context.Background()), mcp: m, log: t.Logf, emit: func([]byte) {}, mem: agent}
+	if text, isErr := run.run(context.Background(), "toolu_1", json.RawMessage(`{"prompt":"lê a memória"}`)); isErr {
+		t.Fatal(text)
+	}
+	var got struct {
+		Args        []string `json:"args"`
+		Prompt      string   `json:"prompt"`
+		MemToken    string   `json:"memToken"`
+		RemoteToken string   `json:"remoteToken"`
+	}
+	b, _ := os.ReadFile(rec)
+	json.Unmarshal(b, &got)
+	line := strings.Join(got.Args, " ")
+	for _, want := range []string{"mcp_servers.memory.command=", "'--mcp-bridge','" + m.ln.Addr().String() + "','" + EnvMCPMemoryToken + "'", "mcp_servers.memory.env_vars=['" + EnvMCPMemoryToken + "']"} {
+		if !strings.Contains(line, want) {
+			t.Errorf("falta %q: %s", want, line)
+		}
+	}
+	if strings.Contains(line, "mcp_servers.remote") || got.RemoteToken != "" {
+		t.Error("sem máquina remota não devia haver o servidor remote")
+	}
+	if got.MemToken == "" || strings.Contains(line, got.MemToken) {
+		t.Error("o segredo da memória tem de ir no ambiente e não na linha de comandos")
+	}
+	if !strings.Contains(got.Prompt, "read-only for you") {
+		t.Errorf("prompt: %s", got.Prompt)
+	}
+	// A ponte só aceita as duas variáveis conhecidas.
+	if err := RunMCPBridge("127.0.0.1:1", "PATH"); err == nil || !strings.Contains(err.Error(), "desconhecida") {
+		t.Fatalf("%v", err)
+	}
+}
+
+// Uma conversa do Codex recebe a memória: as regras e a fotografia nas
+// instruções, e o servidor com o papel do pedido.
+func TestCodexConversationMemory(t *testing.T) {
+	rec := filepath.Join(t.TempDir(), "codex.json")
+	t.Setenv(envFakeCodex, rec)
+	st, _ := OpenStore(t.TempDir())
+	mem, _ := memory.Open(t.TempDir())
+	h := New(Config{PSK: testPSK, Store: st, Backend: &fakeBackend{}, Codex: &CodexCLI{Bin: os.Args[0]}, Memory: mem})
+	lc := dialHub(t, h, memInstA)
+	var p Project
+	call(t, lc, "project.create", map[string]string{"name": "Codex"}, &p, nil)
+	mem.Create(memInstA, memory.Company(), memory.Note{Name: "commits", Description: "commits sem #nº", Type: "feedback", Body: "x"}, memory.Origin{Author: "user"})
+	var r TurnResult
+	if err := call(t, lc, "chat.send", ChatRequest{Project: p.ID, Prompt: "ola", Engine: "codex", MemoryFrom: &[]string{}}, &r, nil); err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Args     []string `json:"args"`
+		MemToken string   `json:"memToken"`
+	}
+	b, _ := os.ReadFile(rec)
+	json.Unmarshal(b, &got)
+	line := strings.Join(got.Args, " ")
+	for _, want := range []string{"mcp_servers.memory.command=", "compilot-memory", "- commits — commits sem #nº", "Never store passwords"} {
+		if !strings.Contains(line, want) {
+			t.Errorf("falta %q", want)
+		}
+	}
+	if got.MemToken == "" {
+		t.Error("sem segredo da memória")
+	}
+	if s, _, ok := st.SessionIn(r.SessionID, memInstA); !ok || s.MemoryFrom == nil || len(*s.MemoryFrom) != 0 {
+		t.Fatalf("memory_from: %+v", s.MemoryFrom)
+	}
+	// Sem --memory não há nada disto.
+	rec2 := filepath.Join(t.TempDir(), "codex.json")
+	t.Setenv(envFakeCodex, rec2)
+	h2 := New(Config{PSK: testPSK, Store: st, Backend: &fakeBackend{}, Codex: &CodexCLI{Bin: os.Args[0]}})
+	lc2 := dialHub(t, h2, memInstA)
+	call(t, lc2, "chat.send", ChatRequest{Project: p.ID, Prompt: "ola", Engine: "codex"}, nil, nil)
+	b, _ = os.ReadFile(rec2)
+	if strings.Contains(string(b), "mcp_servers.memory") || strings.Contains(string(b), "compilot-memory") {
+		t.Fatal("memória sem --memory")
 	}
 }

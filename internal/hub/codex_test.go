@@ -36,7 +36,7 @@ func fakeCodex(out string) {
 	}
 	prompt, _ := io.ReadAll(os.Stdin)
 	cwd, _ := os.Getwd()
-	rec, _ := json.Marshal(map[string]any{"args": os.Args[1:], "prompt": string(prompt), "token": os.Getenv(EnvMCPToken) != "", "cwd": cwd})
+	rec, _ := json.Marshal(map[string]any{"args": os.Args[1:], "prompt": string(prompt), "token": os.Getenv(EnvMCPToken) != "", "memToken": os.Getenv(EnvMCPMemoryToken), "remoteToken": os.Getenv(EnvMCPToken), "cwd": cwd})
 	os.WriteFile(out, rec, 0o600)
 	if strings.Contains(string(prompt), "ESPERA") {
 		time.Sleep(time.Minute) // até ser cancelado

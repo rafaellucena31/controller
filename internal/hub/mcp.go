@@ -66,6 +66,10 @@ var hubFileTools = map[string]bool{"list_dir": true, "read_file": true, "write_f
 // EnvMCPToken transporta o segredo do turno até ao processo-ponte.
 const EnvMCPToken = "COMPILOT_MCP_TOKEN"
 
+// EnvMCPMemoryToken é o segredo do servidor da memória no Codex, que tem de
+// ser outra variável: as duas pontes correm no mesmo ambiente.
+const EnvMCPMemoryToken = "COMPILOT_MCP_MEMORY_TOKEN"
+
 type mcpServer struct {
 	ln  net.Listener
 	log func(format string, a ...any)
@@ -611,7 +615,7 @@ func (m *mcpServer) mcpArgs(tt turnTools) (args []string, cleanup func(), err er
 
 	if tt.codex != nil {
 		bridge(AgentsServerName, &mcpSession{tools: codexSpec(tt.codexModels, tt.codex.Model),
-			codex: &codexRunner{cli: *tt.codex, models: tt.codexModels, mcp: m, remote: remote, emit: tt.emit, log: m.log, open: tt.codexOpen, dir: tt.codexDir}})
+			codex: &codexRunner{cli: *tt.codex, models: tt.codexModels, mcp: m, remote: remote, emit: tt.emit, log: m.log, open: tt.codexOpen, dir: tt.codexDir, mem: agentMem(tt.session)}})
 		allowed = append(allowed, "mcp__"+AgentsServerName+"__"+CodexToolName)
 		prompt += codexGuidance()
 	}
@@ -661,10 +665,18 @@ func (m *mcpServer) mcpArgs(tt turnTools) (args []string, cleanup func(), err er
 }
 
 // RunMCPBridge é o modo --mcp-bridge: liga stdin/stdout ao servidor MCP do hub.
-func RunMCPBridge(addr string) error {
-	token := os.Getenv(EnvMCPToken)
+// env é a variável que traz o segredo (vazio = EnvMCPToken): o Codex liga
+// dois servidores do hub no mesmo processo, cada um com o seu segredo.
+func RunMCPBridge(addr, env string) error {
+	if env == "" {
+		env = EnvMCPToken
+	}
+	if env != EnvMCPToken && env != EnvMCPMemoryToken {
+		return fmt.Errorf("variável desconhecida: %s", env)
+	}
+	token := os.Getenv(env)
 	if token == "" {
-		return fmt.Errorf("%s não definido", EnvMCPToken)
+		return fmt.Errorf("%s não definido", env)
 	}
 	c, err := net.DialTimeout("tcp", addr, 10*time.Second)
 	if err != nil {

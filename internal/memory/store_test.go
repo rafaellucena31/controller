@@ -13,6 +13,8 @@ import (
 
 const instA = "3fc2b86a-ef42-4cac-803a-a0bea30f9ec4"
 
+var me = Origin{Session: "s1", Author: "user"}
+
 func open(t *testing.T) *Store {
 	t.Helper()
 	s, err := Open(t.TempDir())
@@ -85,14 +87,14 @@ func TestDecodeClaudeCode(t *testing.T) {
 func TestCreateReadUpdateDelete(t *testing.T) {
 	s := open(t)
 	p := ProjectScope("f8af3da85107")
-	n, err := s.Create(instA, p, note("build"))
+	n, err := s.Create(instA, p, note("build"), me)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if n.Version == "" || n.Body != "corpo de build" {
 		t.Fatalf("%+v", n)
 	}
-	if _, err := s.Create(instA, p, note("build")); !errors.Is(err, ErrExists) {
+	if _, err := s.Create(instA, p, note("build"), me); !errors.Is(err, ErrExists) {
 		t.Fatalf("criar de novo: %v", err)
 	}
 	got, err := s.Read(instA, p, "build")
@@ -101,26 +103,26 @@ func TestCreateReadUpdateDelete(t *testing.T) {
 	}
 	upd := note("build")
 	upd.Body = "novo"
-	if _, err := s.Update(instA, p, upd, ""); !errors.Is(err, ErrInvalid) {
+	if _, err := s.Update(instA, p, upd, "", me); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("sem versão: %v", err)
 	}
-	if _, err := s.Update(instA, p, upd, "velha"); !errors.Is(err, ErrConflict) {
+	if _, err := s.Update(instA, p, upd, "velha", me); !errors.Is(err, ErrConflict) {
 		t.Fatalf("versão errada: %v", err)
 	}
 	if got, _ := s.Read(instA, p, "build"); got.Body != "corpo de build" {
 		t.Fatal("o conflito mudou a nota")
 	}
-	n2, err := s.Update(instA, p, upd, n.Version)
+	n2, err := s.Update(instA, p, upd, n.Version, me)
 	if err != nil || n2.Version == n.Version {
 		t.Fatalf("%+v %v", n2, err)
 	}
-	if _, err := s.Update(instA, p, note("outra"), n2.Version); !errors.Is(err, ErrNotFound) {
+	if _, err := s.Update(instA, p, note("outra"), n2.Version, me); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("alterar inexistente: %v", err)
 	}
-	if _, err := s.Delete(instA, p, "build", n.Version); !errors.Is(err, ErrConflict) {
+	if _, err := s.Delete(instA, p, "build", n.Version, me); !errors.Is(err, ErrConflict) {
 		t.Fatalf("apagar com versão velha: %v", err)
 	}
-	old, err := s.Delete(instA, p, "build", n2.Version)
+	old, err := s.Delete(instA, p, "build", n2.Version, me)
 	if err != nil || old.Body != "novo" {
 		t.Fatalf("%+v %v", old, err)
 	}
@@ -132,7 +134,7 @@ func TestCreateReadUpdateDelete(t *testing.T) {
 func TestListAndIndex(t *testing.T) {
 	s := open(t)
 	for _, name := range []string{"zeta", "alfa"} {
-		if _, err := s.Create(instA, Company(), note(name)); err != nil {
+		if _, err := s.Create(instA, Company(), note(name), me); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -156,25 +158,25 @@ func TestListAndIndex(t *testing.T) {
 
 func TestInstances(t *testing.T) {
 	s := open(t)
-	if _, err := s.Create("", Company(), note("a")); !errors.Is(err, ErrNoInstance) {
+	if _, err := s.Create("", Company(), note("a"), me); !errors.Is(err, ErrNoInstance) {
 		t.Fatalf("instância vazia: %v", err)
 	}
 	if _, err := s.List("", Company()); !errors.Is(err, ErrNoInstance) {
 		t.Fatalf("instância vazia: %v", err)
 	}
 	// Códigos que só diferem em maiúsculas ficam separados.
-	if _, err := s.Create("ABCDEFGH", Company(), note("a")); err != nil {
+	if _, err := s.Create("ABCDEFGH", Company(), note("a"), me); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Read("abcdefgh", Company(), "a"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("maiúsculas partilharam a memória: %v", err)
 	}
 	// Projeto com id inválido não chega a um caminho.
-	if _, err := s.Create(instA, ProjectScope(`..\x`), note("a")); !errors.Is(err, ErrInvalid) {
+	if _, err := s.Create(instA, ProjectScope(`..\x`), note("a"), me); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("projeto inválido: %v", err)
 	}
 	// Empresa e projeto são memórias diferentes.
-	if _, err := s.Create(instA, Company(), note("a")); err != nil {
+	if _, err := s.Create(instA, Company(), note("a"), me); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Read(instA, ProjectScope("p1"), "a"); !errors.Is(err, ErrNotFound) {
@@ -191,7 +193,7 @@ func TestParallelCreates(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			_, err := s.Create(instA, p, note(fmt.Sprintf("n%02d", i)))
+			_, err := s.Create(instA, p, note(fmt.Sprintf("n%02d", i)), me)
 			errs <- err
 		}(i)
 	}
@@ -211,7 +213,7 @@ func TestParallelCreates(t *testing.T) {
 func TestSameVersionRace(t *testing.T) {
 	s := open(t)
 	p := ProjectScope("p1")
-	n, _ := s.Create(instA, p, note("x"))
+	n, _ := s.Create(instA, p, note("x"), me)
 	var wg sync.WaitGroup
 	res := make(chan error, 2)
 	for i := 0; i < 2; i++ {
@@ -220,7 +222,7 @@ func TestSameVersionRace(t *testing.T) {
 			defer wg.Done()
 			u := note("x")
 			u.Body = fmt.Sprint("versão ", i)
-			_, err := s.Update(instA, p, u, n.Version)
+			_, err := s.Update(instA, p, u, n.Version, me)
 			res <- err
 		}(i)
 	}
@@ -246,7 +248,7 @@ func TestSameVersionRace(t *testing.T) {
 func TestReadersDuringWrites(t *testing.T) {
 	s := open(t)
 	p := ProjectScope("p1")
-	n, _ := s.Create(instA, p, note("x"))
+	n, _ := s.Create(instA, p, note("x"), me)
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	for r := 0; r < 4; r++ {
@@ -271,7 +273,7 @@ func TestReadersDuringWrites(t *testing.T) {
 		u := note("x")
 		u.Body = fmt.Sprint("corpo ", i)
 		var err error
-		if n, err = s.Update(instA, p, u, n.Version); err != nil {
+		if n, err = s.Update(instA, p, u, n.Version, me); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -283,7 +285,7 @@ func TestReadersDuringWrites(t *testing.T) {
 func TestRenameWhileOpenOutside(t *testing.T) {
 	s := open(t)
 	p := ProjectScope("p1")
-	n, _ := s.Create(instA, p, note("x"))
+	n, _ := s.Create(instA, p, note("x"), me)
 	key, _ := InstanceKey(instA)
 	path, _ := s.notePath(key, p, "x")
 	f, err := os.Open(path)
@@ -296,7 +298,7 @@ func TestRenameWhileOpenOutside(t *testing.T) {
 	}()
 	u := note("x")
 	u.Body = "depois"
-	if _, err := s.Update(instA, p, u, n.Version); err != nil {
+	if _, err := s.Update(instA, p, u, n.Version, me); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := s.Read(instA, p, "x"); got.Body != "depois" {

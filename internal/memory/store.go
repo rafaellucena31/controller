@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Scope diz de quem é uma nota: da empresa (Project vazio) ou de um projeto.
@@ -48,8 +49,12 @@ var projectRE = regexp.MustCompile(`^[a-z0-9]{1,64}$`)
 // substitui faz falhar a substituição.
 type Store struct {
 	root  string
+	now   func() time.Time
 	mu    sync.Mutex
 	locks map[string]*sync.Mutex
+	// checked marca as instâncias cujo diário já foi conferido com as notas
+	// desde que o hub arrancou.
+	checked map[string]bool
 }
 
 // Open abre (e cria, se preciso) a memória em root.
@@ -57,7 +62,7 @@ func Open(root string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Join(root, "tmp"), 0o700); err != nil {
 		return nil, err
 	}
-	return &Store{root: root, locks: map[string]*sync.Mutex{}}, nil
+	return &Store{root: root, now: time.Now, locks: map[string]*sync.Mutex{}, checked: map[string]bool{}}, nil
 }
 
 // InstanceKey é o nome da pasta de uma instância: um hash do código, para que
@@ -71,7 +76,8 @@ func InstanceKey(code string) (string, error) {
 	return hex.EncodeToString(h[:8]), nil
 }
 
-// lock fica com a vez de mexer na memória da instância.
+// lock fica com a vez de mexer na memória da instância. Na primeira vez que
+// uma instância é usada, confere o diário com as notas no disco.
 func (s *Store) lock(inst string) (key string, unlock func(), err error) {
 	key, err = InstanceKey(inst)
 	if err != nil {
@@ -85,6 +91,18 @@ func (s *Store) lock(inst string) (key string, unlock func(), err error) {
 	}
 	s.mu.Unlock()
 	l.Lock()
+	s.mu.Lock()
+	done := s.checked[key]
+	s.mu.Unlock()
+	if !done {
+		if err := s.reconcileLocked(key); err != nil {
+			l.Unlock()
+			return "", nil, err
+		}
+		s.mu.Lock()
+		s.checked[key] = true
+		s.mu.Unlock()
+	}
 	return key, l.Unlock, nil
 }
 
@@ -182,18 +200,22 @@ func (s *Store) readLocked(key string, sc Scope, name string) (Note, error) {
 }
 
 // Create grava uma nota nova. Falha com ErrExists se o nome já for usado.
-func (s *Store) Create(inst string, sc Scope, n Note) (Note, error) {
+func (s *Store) Create(inst string, sc Scope, n Note, o Origin) (Note, error) {
 	key, unlock, err := s.lock(inst)
 	if err != nil {
 		return Note{}, err
 	}
 	defer unlock()
-	return s.putLocked(key, sc, n, "")
+	out, err := s.putLocked(key, sc, n, "")
+	if err != nil {
+		return Note{}, err
+	}
+	return out, s.appendLocked(key, Entry{Scope: sc, Name: out.Name, Action: ActCreate, Origin: o, Version: out.Version})
 }
 
 // Update substitui uma nota que já existe. base é a versão que quem altera
 // leu: se a nota entretanto mudou, falha com ErrConflict e nada muda.
-func (s *Store) Update(inst string, sc Scope, n Note, base string) (Note, error) {
+func (s *Store) Update(inst string, sc Scope, n Note, base string, o Origin) (Note, error) {
 	if base == "" {
 		return Note{}, fmt.Errorf("%w: para alterar uma nota é preciso a versão lida", ErrInvalid)
 	}
@@ -202,7 +224,19 @@ func (s *Store) Update(inst string, sc Scope, n Note, base string) (Note, error)
 		return Note{}, err
 	}
 	defer unlock()
-	return s.putLocked(key, sc, n, base)
+	return s.updateLocked(key, sc, n, base, o)
+}
+
+func (s *Store) updateLocked(key string, sc Scope, n Note, base string, o Origin) (Note, error) {
+	prev, err := s.readLocked(key, sc, n.Name)
+	if err != nil {
+		return Note{}, err
+	}
+	out, err := s.putLocked(key, sc, n, base)
+	if err != nil {
+		return Note{}, err
+	}
+	return out, s.appendLocked(key, Entry{Scope: sc, Name: out.Name, Action: ActUpdate, Origin: o, Version: out.Version, PrevVersion: prev.Version, Prev: &prev})
 }
 
 // putLocked cria (base vazio) ou substitui (base = versão atual) uma nota.
@@ -239,7 +273,7 @@ func (s *Store) putLocked(key string, sc Scope, n Note, base string) (Note, erro
 
 // Delete apaga uma nota, se ainda estiver na versão base, e devolve-a como
 // estava (é o que fica no histórico para a poder recuperar).
-func (s *Store) Delete(inst string, sc Scope, name, base string) (Note, error) {
+func (s *Store) Delete(inst string, sc Scope, name, base string, o Origin) (Note, error) {
 	if base == "" {
 		return Note{}, fmt.Errorf("%w: para apagar uma nota é preciso a versão lida", ErrInvalid)
 	}
@@ -248,6 +282,10 @@ func (s *Store) Delete(inst string, sc Scope, name, base string) (Note, error) {
 		return Note{}, err
 	}
 	defer unlock()
+	return s.deleteLocked(key, sc, name, base, o)
+}
+
+func (s *Store) deleteLocked(key string, sc Scope, name, base string, o Origin) (Note, error) {
 	cur, err := s.readLocked(key, sc, name)
 	if err != nil {
 		return Note{}, err
@@ -259,7 +297,27 @@ func (s *Store) Delete(inst string, sc Scope, name, base string) (Note, error) {
 	if err := removeFile(path); err != nil {
 		return Note{}, err
 	}
-	return cur, nil
+	return cur, s.appendLocked(key, Entry{Scope: sc, Name: name, Action: ActDelete, Origin: o, PrevVersion: cur.Version, Prev: &cur})
+}
+
+// DeleteScope apaga todas as notas de um scope (ao apagar um projeto). Cada
+// uma fica no diário e pode ser recuperada.
+func (s *Store) DeleteScope(inst string, sc Scope, o Origin) (int, error) {
+	key, unlock, err := s.lock(inst)
+	if err != nil {
+		return 0, err
+	}
+	defer unlock()
+	notes, err := s.listLocked(key, sc)
+	if err != nil {
+		return 0, err
+	}
+	for i, n := range notes {
+		if _, err := s.deleteLocked(key, sc, n.Name, n.Version, o); err != nil {
+			return i, err
+		}
+	}
+	return len(notes), nil
 }
 
 // Index é o índice de um conjunto de notas: uma linha por nota com o nome e a

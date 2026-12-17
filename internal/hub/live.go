@@ -465,6 +465,7 @@ func (lv *liveSession) event(line []byte) {
 	o := lv.owner
 	if ev.Type == "user" && ev.IsReplay {
 		lv.busy = true
+		lv.tools.mem.seen(ev.UUID)
 		if o != nil && !o.seen && ev.UUID == o.uuid {
 			o.seen = true
 		}
@@ -481,6 +482,7 @@ func (lv *liveSession) event(line []byte) {
 		if toOwner {
 			lv.owner = nil
 		}
+		lv.tools.mem.endTurn() // ainda com lv.mu: um turno novo não começa antes
 	}
 	lv.mu.Unlock()
 
@@ -691,13 +693,18 @@ func (h *Hub) liveChat(ctx context.Context, lc *link.Conn, inst string, lv *live
 	}
 	conf := lv.conf
 	lv.mu.Unlock()
-	lv.tools.mem.setRole(memRole(req, modes[conf.Mode]))
-	defer lv.tools.mem.setRole(liveMemRole(conf))
+	// O papel base é o do dono; um pedido de convidado restringe-o até o
+	// processo acabar esse trabalho (endTurn no resultado), e não até este
+	// RPC voltar: um turno cancelado ou largado continua a correr.
+	lv.tools.mem.setRole(liveMemRole(conf))
 
 	uuid := NewSessionID()
 	o, err := lv.own(lc, uuid, stream)
 	if err != nil {
 		return nil, err
+	}
+	if req.by != "" {
+		lv.tools.mem.taint(guestMark{by: req.by}, uuid)
 	}
 	first, _ := json.Marshal(map[string]any{"type": "compilot_session", "session_id": lv.id, "remote_tools": lv.toolCount(), "live": true})
 	stream(first)
@@ -705,6 +712,7 @@ func (h *Hub) liveChat(ctx context.Context, lc *link.Conn, inst string, lv *live
 	lv.announce(req.Prompt, req.by)
 	if err := lv.send(req.Prompt, req.Attachments, uuid); err != nil {
 		lv.disown(o)
+		lv.tools.mem.unsent(uuid)
 		return nil, err
 	}
 	select {

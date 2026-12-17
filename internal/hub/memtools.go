@@ -63,6 +63,62 @@ type memSession struct {
 	initial *[]string // memórias ligadas pedidas numa conversa nova, até ela entrar no índice
 	role    string
 	closed  bool
+	// guest é o convidado de coworking que conta no trabalho em curso: com ele,
+	// o papel efetivo fica restringido até esse trabalho acabar (ver taint).
+	guest   *guestMark
+	pending map[string]bool // mensagens de convidados que o processo ainda não leu
+}
+
+// guestMark é quem, entre os convidados, escreveu para o trabalho em curso.
+type guestMark struct {
+	by string // o dispositivo do convidado
+}
+
+// taint restringe a memória porque um convidado escreveu para o trabalho em
+// curso. uuid, se não for vazio, é a mensagem dele: a restrição dura pelo
+// menos até o processo a ler. No processo vivo dura até ao resultado do turno
+// (endTurn); num turno normal, até ao fim do turno.
+func (m *memSession) taint(g guestMark, uuid string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.guest == nil {
+		m.guest = &g
+	}
+	if uuid != "" {
+		if m.pending == nil {
+			m.pending = map[string]bool{}
+		}
+		m.pending[uuid] = true
+	}
+}
+
+// seen regista que o processo leu a mensagem uuid (o eco dela).
+func (m *memSession) seen(uuid string) {
+	if m == nil || uuid == "" {
+		return
+	}
+	m.mu.Lock()
+	delete(m.pending, uuid)
+	m.mu.Unlock()
+}
+
+// unsent esquece uma mensagem que não chegou a ser entregue.
+func (m *memSession) unsent(uuid string) { m.seen(uuid) }
+
+// endTurn tira a restrição no fim de um turno do processo vivo, se nenhuma
+// mensagem de convidado ficar por ler (essa entra no turno seguinte).
+func (m *memSession) endTurn() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	if len(m.pending) == 0 {
+		m.guest = nil
+	}
+	m.mu.Unlock()
 }
 
 // newMemSession prepara a memória de um turno, ou devolve nil se não houver:
@@ -77,7 +133,16 @@ func (h *Hub) newMemSession(p Project, session, engine, role string, initial *[]
 func (m *memSession) state() (session, role string, closed bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.session, m.role, m.closed
+	return m.session, m.effectiveLocked(), m.closed
+}
+
+// effectiveLocked é o papel que vale agora: o da conversa, restringido se um
+// convidado escreveu para o trabalho em curso. Um convidado não tem memória.
+func (m *memSession) effectiveLocked() string {
+	if m.guest != nil {
+		return ""
+	}
+	return m.role
 }
 
 func (m *memSession) setRole(role string) {

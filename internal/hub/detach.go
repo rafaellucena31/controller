@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rafaellucena31/controller/internal/link"
@@ -51,7 +52,8 @@ type RunInfo struct {
 
 // turnRun é um pedido a correr (ou acabado há pouco) e os seus eventos.
 type turnRun struct {
-	id       string // distingue este pedido do seguinte na mesma conversa
+	mem      atomic.Pointer[memSession] // a memória do turno, para as mensagens a meio
+	id       string                     // distingue este pedido do seguinte na mesma conversa
 	session  string
 	instance string
 	project  string

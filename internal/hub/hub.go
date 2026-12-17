@@ -919,6 +919,7 @@ func (h *Hub) chat(ctx context.Context, lc *link.Conn, inst string, req ChatRequ
 		}
 	}
 	sess.mem = h.newMemSession(p, memID, "claude", memRole(req, t.PermissionMode), initial)
+	run.mem.Store(sess.mem)
 	args, cleanup, names, err := h.turnArgs(tctx, lc, req.Scope, p.Dir, sess, run.emit, t.PermissionMode)
 	if err != nil {
 		cancel()
@@ -1077,7 +1078,12 @@ func (h *Hub) injectTurn(inst string, req InjectRequest) ([]byte, error) {
 	// Em controlo remoto o stdin está sempre aberto: a mensagem segue sempre.
 	if lv := h.liveOf(req.Session, inst); lv != nil {
 		lv.announce(req.Prompt, req.by)
-		if err := lv.send(req.Prompt, req.Attachments, NewSessionID()); err != nil {
+		uuid := NewSessionID()
+		if req.by != "" {
+			lv.tools.mem.taint(guestMark{by: req.by}, uuid)
+		}
+		if err := lv.send(req.Prompt, req.Attachments, uuid); err != nil {
+			lv.tools.mem.unsent(uuid)
 			return nil, err
 		}
 		h.cfg.Log.Printf("mensagem a meio do turno (controlo remoto): sessão=%s anexos=%d", req.Session, len(req.Attachments))
@@ -1088,6 +1094,11 @@ func (h *Hub) injectTurn(inst string, req InjectRequest) ([]byte, error) {
 	h.mu.Unlock()
 	if !ok || rt.instance != inst || rt.inbox == nil {
 		return reply(map[string]bool{"accepted": false})
+	}
+	if req.by != "" && rt.run != nil {
+		// A mensagem do convidado entra no turno do dono: a memória fica
+		// restringida até esse turno acabar.
+		rt.run.mem.Load().taint(guestMark{by: req.by}, "")
 	}
 	if err := rt.inbox.Send(req.Prompt, req.Attachments); err != nil {
 		if errors.Is(err, ErrInboxClosed) {

@@ -232,6 +232,8 @@ func (h *Hub) ServeConn(c net.Conn) {
 	lc.Handle("session.move", with(h.sessionMove))
 	lc.Handle("project.rename", with(h.projectRename))
 	lc.Handle("project.delete", with(h.projectDelete))
+	lc.Handle("project.setMemory", with(h.projectSetMemory))
+	lc.Handle("session.setMemory", with(h.sessionSetMemory))
 	lc.Handle("chat.send", func(ctx context.Context, data []byte, stream func([]byte) error) ([]byte, error) {
 		return h.chatSend(ctx, lc, pr.Instance(), data, stream)
 	})
@@ -329,7 +331,8 @@ func (h *Hub) projectList(inst string, _ []byte) ([]byte, error) {
 
 func (h *Hub) projectCreate(inst string, data []byte) ([]byte, error) {
 	var req struct {
-		Name string `json:"name"`
+		Name       string   `json:"name"`
+		MemoryFrom []string `json:"memory_from"`
 	}
 	if err := decode(data, &req); err != nil {
 		return nil, err
@@ -339,6 +342,14 @@ func (h *Hub) projectCreate(inst string, data []byte) ([]byte, error) {
 	p, err := h.cfg.Store.CreateProject(req.Name, "", inst)
 	if err != nil {
 		return nil, err
+	}
+	if len(req.MemoryFrom) > 0 {
+		if p.MemoryFrom, err = h.cfg.Store.SetProjectMemory(p.ID, inst, req.MemoryFrom); err != nil {
+			if _, _, managed, derr := h.cfg.Store.DeleteProject(p.ID, inst); derr == nil && managed {
+				os.RemoveAll(p.Dir)
+			}
+			return nil, err
+		}
 	}
 	h.cfg.Log.Printf("projeto criado: %s (%s)", p.Name, p.ID)
 	return reply(p)
@@ -665,6 +676,12 @@ type ChatRequest struct {
 	// no hub e pode ser retomado com chat.attach (ver detach.go). Não se aplica
 	// às conversas em controlo remoto, que já têm um processo vivo.
 	Detach bool `json:"detach,omitempty"`
+	// Memory "read": o pedido só pode ler a memória (modo Só leitura da app,
+	// e os pedidos do orquestrador). Vazio = pode escrever.
+	Memory string `json:"memory,omitempty"`
+	// MemoryFrom, numa conversa nova, são os projetos cuja memória ela lê
+	// (substitui a lista do projeto). nil = segue o projeto.
+	MemoryFrom *[]string `json:"memory_from,omitempty"`
 
 	// Só o hub os preenche, nos pedidos feitos por um link de coworking: o
 	// dispositivo que o fez e quanto as ferramentas esperam pela máquina.

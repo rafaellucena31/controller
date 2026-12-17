@@ -24,6 +24,9 @@ type Project struct {
 	// ligações que se apresentam com o mesmo código o veem. Vazio = projeto
 	// anterior às instâncias, visível só a agents que não indicam nenhuma.
 	Instance string `json:"instance,omitempty"`
+	// MemoryFrom são os projetos da mesma instância cuja memória as conversas
+	// novas deste projeto leem (além da da empresa e da do próprio projeto).
+	MemoryFrom []string `json:"memory_from,omitempty"`
 }
 
 // Session é uma conversa. O conteúdo de uma conversa do Claude Code vive no
@@ -43,6 +46,9 @@ type Session struct {
 	// voltar a ligar quando arranca; em session.list só aparece se estiver mesmo
 	// a correr, com o link.
 	Remote *RemoteConf `json:"remote,omitempty"`
+	// MemoryFrom, se não for nil, substitui a lista de memórias ligadas do
+	// projeto nesta conversa ([] = nenhuma). nil = segue o projeto.
+	MemoryFrom *[]string `json:"memory_from,omitempty"`
 	// Running só existe em session.list (nunca no índice): a conversa tem um
 	// pedido a correr no hub que pode ser retomado com chat.attach.
 	Running *RunInfo `json:"running,omitempty"`
@@ -55,6 +61,10 @@ type RemoteConf struct {
 	Model  string `json:"model,omitempty"`
 	Effort string `json:"effort,omitempty"`
 	Mode   string `json:"mode,omitempty"`
+	// Memory é "read" quando a conversa só pode ler a memória (modo Só
+	// leitura da app); vazio = pode escrever. Fica aqui para que, ao voltar a
+	// ligar o controlo remoto, o processo nasça com o mesmo papel.
+	Memory string `json:"memory,omitempty"`
 }
 
 type storeData struct {

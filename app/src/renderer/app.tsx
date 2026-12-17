@@ -609,7 +609,30 @@ function Composer(p: {
 
 // ---------------------------------------------------------------- definições
 
-function SettingsModal(props: {
+/** As secções das Definições: as de formulário partilham o «Guardar»; as outras são módulos. */
+export type SettingsSection = 'ligacao' | 'conversas' | 'memoria' | 'memauto' | 'planos' | 'seguranca' | 'aparencia' | 'atividade';
+const SECTIONS: { key: SettingsSection; label: string; form: boolean }[] = [
+  { key: 'ligacao', label: 'Ligação', form: true },
+  { key: 'conversas', label: 'Conversas', form: true },
+  { key: 'memoria', label: 'Memória', form: false },
+  { key: 'memauto', label: 'Memória automática', form: true },
+  { key: 'planos', label: 'Planos', form: false },
+  { key: 'seguranca', label: 'Segurança', form: true },
+  { key: 'aparencia', label: 'Aparência', form: true },
+  { key: 'atividade', label: 'Atividade', form: false },
+];
+
+function SettingsPage(props: {
+  section: SettingsSection;
+  onSection: (s: SettingsSection) => void;
+  /** O conteúdo das secções que são módulos (Memória, Planos, Atividade). */
+  live: Partial<Record<SettingsSection, ReactNode>>;
+  /** Secções escondidas (por exemplo a Memória, num hub sem --memory). */
+  hidden: SettingsSection[];
+  /** Propostas da memória por rever. */
+  pending: number;
+  /** O botão que liga o modo administração (vive na aplicação). */
+  adminControl: ReactNode;
   settings: PublicSettings;
   copilot: CopilotInfo;
   /** O hub, para as definições da memória automática (que vivem lá). */
@@ -620,6 +643,9 @@ function SettingsModal(props: {
   onClose: () => void;
 }) {
   const s = props.settings;
+  const sec = props.section;
+  const isForm = SECTIONS.find((x) => x.key === sec)?.form ?? true;
+  const [saved, setSaved] = useState(false);
   // Memória automática: lida do hub ao abrir; guardada lá ao carregar em Guardar.
   const [memInfo, setMemInfo] = useState<ExtractInfo | null>(null);
   const [memCfg, setMemCfg] = useState<ExtractConfig | null>(null);
@@ -794,18 +820,38 @@ function SettingsModal(props: {
         relayToken: relayToken || undefined,
         linkPassword: linkPassword || undefined,
       });
-      props.onClose();
+      setSaving(false);
+      setSaved(true);
     } catch (err) {
       setError(cleanErr(err));
       setSaving(false);
     }
   }
 
+  const show = (k: SettingsSection) => sec === k;
   return (
-    <div className="overlay" onMouseDown={(e) => e.target === e.currentTarget && props.onClose()}>
-      <form className="modal" onSubmit={submit}>
-        <h2>Definições</h2>
+    <div className="settings-page">
+      <nav className="settings-nav">
+        <div className="settings-nav-head">Definições</div>
+        {SECTIONS.filter((x) => !props.hidden.includes(x.key)).map((x) => (
+          <button key={x.key} type="button" className={'settings-nav-item' + (x.key === sec ? ' active' : '')} onClick={() => props.onSection(x.key)}>
+            {x.label}
+            {x.key === 'memoria' && props.pending > 0 && <span className="nav-count">{props.pending}</span>}
+          </button>
+        ))}
+        <div className="spacer" />
+        <button type="button" className="settings-nav-item close" onClick={props.onClose}>
+          ← Voltar às conversas
+        </button>
+      </nav>
+      <div className={'settings-content' + (isForm ? '' : ' live')}>
+        {!isForm && props.live[sec]}
+        {/* O formulário fica montado nas outras secções, para não se perder o que ainda não foi guardado. */}
+        <form className="modal settings-form" onSubmit={submit} onChange={() => setSaved(false)} hidden={!isForm}>
+        <h2>{SECTIONS.find((x) => x.key === sec)?.label}</h2>
 
+        {show('ligacao') && (
+        <>
         <h3>Relay</h3>
         <label>
           Endereço
@@ -844,6 +890,11 @@ function SettingsModal(props: {
           <input value={instanceId} onChange={(e) => setInstanceId(e.target.value)} spellCheck={false} />
         </label>
 
+        </>
+        )}
+
+        {show('conversas') && (
+        <>
         <h3>Conversas</h3>
         <p className="hint">O prefixo vai à frente do título de cada conversa nova criada nesta máquina, para as distinguires na lista e, com o controlo remoto, na app do Claude e no claude.ai. As conversas que já existem não mudam; renomeia-as no cabeçalho.</p>
         <label>
@@ -888,7 +939,18 @@ function SettingsModal(props: {
           </label>
         </div>
 
-        {memInfo && memCfg && <MemoryAutoSettings info={memInfo} value={memCfg} codex={props.codex} onChange={setMemCfg} />}
+        </>
+        )}
+
+        {show('memauto') &&
+          (memInfo && memCfg ? (
+            <MemoryAutoSettings info={memInfo} value={memCfg} codex={props.codex} onChange={(c) => (setSaved(false), setMemCfg(c))} />
+          ) : (
+            <p className="hint">{props.connected ? 'O hub não tem a memória automática: tem de correr com --memory e --memory-extract.' : 'Liga-te ao hub para ver a memória automática.'}</p>
+          ))}
+
+        {show('seguranca') && (
+        <>
 
         <h3>Bloqueio</h3>
         <p className="hint">
@@ -933,6 +995,11 @@ function SettingsModal(props: {
           )}
         </div>
 
+        </>
+        )}
+
+        {show('aparencia') && (
+        <>
         <h3>Aparência</h3>
         <p className="hint">O título e o ícone valem para as janelas do COMPILOT e para o ícone ao pé do relógio. O fundo é o do ecrã de bloqueio.</p>
         <label>
@@ -1015,6 +1082,11 @@ function SettingsModal(props: {
           Só com o COMPILOT em segundo plano
         </label>
 
+        </>
+        )}
+
+        {show('conversas') && (
+        <>
         <h3>Pastas de projeto nesta máquina</h3>
         <p className="hint">São pontos de partida, não limites: a primeira é a pasta por omissão de um projeto, e escolhes a de cada projeto no cabeçalho da conversa. A partir dela o COMPILOT pode ir a qualquer pasta desta máquina. Em «Bypass permissions» pode alterar ficheiros e correr comandos; em «Só leitura» e «Plan mode» só lê.</p>
         <ul className="roots">
@@ -1043,7 +1115,13 @@ function SettingsModal(props: {
           Copilot {props.copilot.installed ? <span className="muted">({props.copilot.version})</span> : <span className="muted">(não instalado nesta máquina)</span>}
         </label>
 
+        </>
+        )}
+
+        {show('ligacao') && (
+        <>
         <h3>Modo administração</h3>
+        {props.adminControl}
         <p className="hint">Deixa o controller desta máquina alcançável pelo relay. Só liga quando carregares no botão, e desliga sozinho ao fim do prazo.</p>
         <div className="row three">
           <label>
@@ -1078,17 +1156,18 @@ function SettingsModal(props: {
           </label>
         </div>
 
+        </>
+        )}
+
         {error && <p className="warn">{error}</p>}
         <div className="actions">
-          <span className="hint">Mudar o relay, a instância, os segredos ou o modo administração reinicia o agent e desliga do relay.</span>
-          <button type="button" className="secondary" onClick={props.onClose}>
-            Cancelar
-          </button>
+          <span className="hint">{saved ? 'Guardado.' : 'O «Guardar» vale para todas as secções. Mudar o relay, a instância, os segredos ou o modo administração reinicia o agent e desliga do relay.'}</span>
           <button type="submit" disabled={saving}>
             {saving ? 'A guardar…' : 'Guardar'}
           </button>
         </div>
       </form>
+      </div>
     </div>
   );
 }
@@ -1301,24 +1380,22 @@ function App() {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [setSide]);
-  const [showSettings, setShowSettings] = useState(false);
+  // As Definições ocupam a área das conversas; null = conversas à vista.
+  const [settingsAt, setSettingsAt] = useState<SettingsSection | null>(null);
   /** Bloqueia a janela; sem password definida, leva às Definições para a criar. */
   function lockNow() {
     if (!settings || settings.locked) return;
     if (!settings.hasLock) {
       note('Define primeiro a password de bloqueio, nas Definições.');
-      setShowSettings(true);
+      setSettingsAt('seguranca');
       return;
     }
     api.lock().then(setSettings).catch(fail);
   }
   const lockRef = useRef(lockNow);
   lockRef.current = lockNow;
-  const [showActivity, setShowActivity] = useState(false);
   const [log, setLog] = useState<string[]>([]);
   const [now, setNow] = useState(Date.now());
-  const [showPlans, setShowPlans] = useState(false);
-  const [showMemory, setShowMemory] = useState(false);
   const [memPending, setMemPending] = useState(0); // propostas da memória à espera em «Por rever»
   const [newProjectLinks, setNewProjectLinks] = useState<string[]>([]);
   const [memEnabled, setMemEnabled] = useState(false); // o hub tem a memória ligada (--memory)
@@ -1663,8 +1740,7 @@ function App() {
       setSessions([]);
       setProjectId(pid);
     }
-    setShowPlans(false);
-    setShowMemory(false);
+    setSettingsAt(null);
     setForkOf(null);
     setLoadingHistory(false);
     if (!key || isTemp(key)) {
@@ -1932,7 +2008,7 @@ function App() {
         }
         setFocusPlan({ root, id: plan.id });
         answered();
-        if (inView()) setShowPlans(true);
+        if (inView()) setSettingsAt('planos');
         else note(`Plano «${plan.titulo}» pronto em Planos, à espera de aprovação.`);
       } catch (e) {
         update((m) => ({ ...m, streaming: false, error: errText(e) }));
@@ -2531,6 +2607,30 @@ function App() {
   const reconnecting = !!client && !connected && !!link.reconnecting;
   const statusTitle = reconnecting ? `A ligação caiu e o COMPILOT está a tentar de novo sozinho.${link.last_error ? `\nÚltimo erro: ${link.last_error}` : ''}` : link.target || agent.error || '';
 
+  const activityView = (
+    <div className="settings-module">
+      <h2>Atividade</h2>
+      <p className="hint">Cada ferramenta que o COMPILOT usa nesta máquina e o estado da ligação.</p>
+      <div className="log activity-log">
+        {log.length === 0 && <div className="muted pad">Sem registos.</div>}
+        {log.map((l, i) => (
+          <div key={i}>{l}</div>
+        ))}
+      </div>
+    </div>
+  );
+  const adminControl = admin.available ? (
+    <button
+      type="button"
+      className={admin.active ? 'danger' : 'secondary'}
+      onClick={toggleAdmin}
+      disabled={adminBusy}
+      title={admin.active ? 'Carrega para desligar já' : `Deixa o controller desta máquina (${admin.target}) alcançável pelo relay durante ${settings?.adminMinutes ?? 30} min`}
+    >
+      {admin.active ? `Desligar o modo administração · ${adminLeft} min` : 'Ligar o modo administração agora'}
+    </button>
+  ) : null;
+
   return (
     <div className="app">
       <header className="top">
@@ -2549,7 +2649,7 @@ function App() {
             </button>
           ))}
         <div className="spacer" />
-        {admin.available && (
+        {admin.available && admin.active && (
           <button
             className={admin.active ? 'danger' : 'secondary'}
             onClick={toggleAdmin}
@@ -2564,21 +2664,13 @@ function App() {
             Browser
           </button>
         )}
-        <button className={'secondary' + (showPlans ? ' active' : '')} onClick={() => (setShowMemory(false), setShowPlans(!showPlans))} title="Planos: o COMPILOT planeia e audita, o executor escolhido implementa">
-          Planos
-        </button>
         <button
-          className={'secondary' + (showMemory ? ' active' : '')}
-          onClick={() => (setShowPlans(false), setShowMemory(!showMemory))}
-          title={memPending ? `Memória: ${memPending} proposta(s) por rever` : 'Memória: o que as conversas guardam no hub, da empresa e de cada projeto'}
+          className={'secondary' + (settingsAt ? ' active' : '')}
+          onClick={() => setSettingsAt(settingsAt ? null : memPending ? 'memoria' : 'ligacao')}
+          disabled={!settings}
+          title={memPending ? `Memória: ${memPending} proposta(s) por rever` : undefined}
         >
-          {memPending ? `Memória · ${memPending}` : 'Memória'}
-        </button>
-        <button className={'secondary' + (showActivity ? ' active' : '')} onClick={() => setShowActivity(!showActivity)}>
-          Atividade
-        </button>
-        <button className="secondary" onClick={() => setShowSettings(true)} disabled={!settings}>
-          Definições
+          {memPending ? `Definições · ${memPending}` : 'Definições'}
         </button>
         <button className="secondary lock-btn" onClick={lockNow} disabled={!settings} title="Bloquear o COMPILOT (Ctrl+L): tapa a janela até escreveres a password. O trabalho em curso continua." aria-label="Bloquear">
           <IconLock />
@@ -2733,7 +2825,7 @@ function App() {
               {!agent.running ? (
                 <>
                   <span>{agent.error ?? 'O agent local não está a correr.'}</span>
-                  <button className="secondary" onClick={() => setShowSettings(true)}>
+                  <button className="secondary" onClick={() => setSettingsAt('ligacao')}>
                     Abrir definições
                   </button>
                 </>
@@ -2747,7 +2839,23 @@ function App() {
             </div>
           )}
 
-          {showMemory ? (
+          {settingsAt && settings ? (
+            <SettingsPage
+              section={settingsAt}
+              onSection={setSettingsAt}
+              hidden={memEnabled ? [] : ['memoria']}
+              pending={memPending}
+              adminControl={adminControl}
+              settings={settings}
+              copilot={copilot}
+              client={client}
+              connected={connected}
+              codex={codex}
+              onSave={saveSettings}
+              onClose={() => setSettingsAt(null)}
+              live={{
+                atividade: activityView,
+                memoria: (
             <MemoryView
               client={client}
               connected={connected}
@@ -2757,7 +2865,8 @@ function App() {
               onPending={setMemPending}
               fail={fail}
             />
-          ) : showPlans ? (
+                ),
+                planos: (
             <PlansView
               client={client}
               connected={connected}
@@ -2773,6 +2882,9 @@ function App() {
               focus={focusPlan}
               subscribe={subscribePlans}
               fail={fail}
+            />
+                ),
+              }}
             />
           ) : (
             <>
@@ -2976,22 +3088,6 @@ function App() {
           )}
         </main>
 
-        {showActivity && (
-          <aside className="activity">
-            <div className="side-head">
-              <span>Atividade do agent</span>
-              <button className="link" onClick={() => setShowActivity(false)}>
-                fechar
-              </button>
-            </div>
-            <div className="log">
-              {log.length === 0 && <div className="muted pad">Sem registos. Aqui aparece cada ferramenta que o COMPILOT usa nesta máquina.</div>}
-              {log.map((l, i) => (
-                <div key={i}>{l}</div>
-              ))}
-            </div>
-          </aside>
-        )}
       </div>
 
       {toast && (
@@ -3003,7 +3099,6 @@ function App() {
       {showCowork && client && session && cowork && (
         <CoworkDialog client={client} session={session.id} title={session.title} list={cowork} owner={shareOwner(session)} onClose={() => setShowCowork(false)} note={note} fail={fail} />
       )}
-      {showSettings && settings && <SettingsModal settings={settings} copilot={copilot} client={client} connected={connected} codex={codex} onSave={saveSettings} onClose={() => setShowSettings(false)} />}
       {settings?.locked && <LockScreen api={api} settings={settings} onUnlocked={setSettings} />}
     </div>
   );

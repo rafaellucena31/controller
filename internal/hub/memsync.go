@@ -75,6 +75,7 @@ type connVisitState struct {
 	last  time.Time // o fim da última visita
 	fails int       // falhas seguidas
 	again bool      // a última visita pediu para repetir já
+	kick  bool      // «Sincronizar agora», uma autorização, um projeto apagado: visitar já
 	stop  bool      // parado, mesmo que não se tenha conseguido gravar
 	// sealed guarda os pacotes cifrados de uma publicação que não chegou ao
 	// fim (projeto + hash em claro): a seguinte reenvia os mesmos blobs, e o
@@ -88,12 +89,59 @@ type connSyncer struct {
 	running    bool
 	now        func() time.Time
 	visits     map[string]*connVisitState
-	busy       map[string]bool // conectores com uma operação em curso
-	tokenRefus bool            // errRelayToken
+	busy       map[string]bool               // conectores com uma operação em curso
+	cancels    map[string]context.CancelFunc // a visita em curso de cada conector
+	tokenRefus bool                          // errRelayToken
+	wake       chan struct{}                 // acorda o ciclo antes do minuto
 }
 
 func newConnSyncer() *connSyncer {
-	return &connSyncer{now: time.Now, visits: map[string]*connVisitState{}, busy: map[string]bool{}}
+	return &connSyncer{now: time.Now, visits: map[string]*connVisitState{}, busy: map[string]bool{},
+		cancels: map[string]context.CancelFunc{}, wake: make(chan struct{}, 1)}
+}
+
+// connKey é a chave de um conector no ciclo: a instância e o id (o id só é
+// único dentro da instância).
+func connKey(inst, id string) string { return inst + "\x00" + id }
+
+// kick marca um conector para a volta seguinte, que acorda já.
+func (x *connSyncer) kick(inst, id string) {
+	v := x.visit(inst, id)
+	x.mu.Lock()
+	v.kick = true
+	x.mu.Unlock()
+	select {
+	case x.wake <- struct{}{}:
+	default:
+	}
+}
+
+// resume é um pedido explícito do utilizador («Sincronizar agora», revogar):
+// esquece as falhas e uma paragem em memória, e visita já.
+func (x *connSyncer) resume(inst, id string) {
+	v := x.visit(inst, id)
+	x.mu.Lock()
+	v.fails, v.again, v.stop = 0, false, false
+	x.mu.Unlock()
+	x.kick(inst, id)
+}
+
+// interrupt cancela a visita em curso de um conector (revogar, ou mudar o
+// que se pode enviar): os pedidos ainda não feitos já não se fazem.
+func (x *connSyncer) interrupt(inst, id string) {
+	x.mu.Lock()
+	cancel := x.cancels[connKey(inst, id)]
+	x.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// forget tira o que o ciclo sabe de um conector apagado.
+func (x *connSyncer) forget(inst, id string) {
+	x.mu.Lock()
+	delete(x.visits, connKey(inst, id))
+	x.mu.Unlock()
 }
 
 func (x *connSyncer) tryLock() bool {
@@ -114,16 +162,17 @@ func (x *connSyncer) unlock() {
 
 // hold reserva um conector para uma operação (criação, visita, revogação).
 // false se outra já o tem.
-func (x *connSyncer) hold(id string) (func(), bool) {
+func (x *connSyncer) hold(inst, id string) (func(), bool) {
+	k := connKey(inst, id)
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	if x.busy[id] {
+	if x.busy[k] {
 		return func() {}, false
 	}
-	x.busy[id] = true
+	x.busy[k] = true
 	return func() {
 		x.mu.Lock()
-		delete(x.busy, id)
+		delete(x.busy, k)
 		x.mu.Unlock()
 	}, true
 }
@@ -140,13 +189,23 @@ func (x *connSyncer) setRelayTokenRefused() {
 	x.mu.Unlock()
 }
 
-func (x *connSyncer) visit(id string) *connVisitState {
+// due é connDue com o lock (o kick vem de um pedido da app). kicked é um
+// pedido de visita já consumido.
+func (x *connSyncer) due(c memory.Connector, v *connVisitState, kicked bool) bool {
+	now := x.now()
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	v := x.visits[id]
+	return connDue(c, v, kicked || v.kick, now)
+}
+
+func (x *connSyncer) visit(inst, id string) *connVisitState {
+	k := connKey(inst, id)
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	v := x.visits[k]
 	if v == nil {
 		v = &connVisitState{}
-		x.visits[id] = v
+		x.visits[k] = v
 	}
 	return v
 }
@@ -162,14 +221,15 @@ func connBackoff(n int) time.Duration {
 	return min(time.Minute<<(n-1), connMaxWait)
 }
 
-// connDue diz se o conector é visitado agora.
-func connDue(c memory.Connector, v *connVisitState, now time.Time) bool {
+// connDue diz se o conector é visitado agora. Um «a revogar» também: o
+// ciclo insiste na revogação.
+func connDue(c memory.Connector, v *connVisitState, kicked bool, now time.Time) bool {
 	switch {
-	case c.State == memory.ConnRevoking || c.State == memory.ConnRevoked:
-		return false // a revogação é tratada à parte (passo 9)
+	case c.State == memory.ConnRevoked:
+		return false
 	case c.Halt != "" || v.stop:
 		return false
-	case v.last.IsZero() || v.again:
+	case kicked || v.last.IsZero() || v.again:
 		return true
 	case v.fails > 0:
 		return now.Sub(v.last) >= connBackoff(v.fails)
@@ -192,6 +252,7 @@ func (h *Hub) StartConnectors(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-t.C:
+			case <-h.conns.wake:
 			}
 		}
 	}()
@@ -214,11 +275,11 @@ func (h *Hub) connTick(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		v := h.conns.visit(snap.ID)
-		if !connDue(snap, v, h.conns.now()) {
+		v := h.conns.visit(snap.Instance, snap.ID)
+		if !h.conns.due(snap, v, false) {
 			continue
 		}
-		release, ok := h.conns.hold(snap.ID)
+		release, ok := h.conns.hold(snap.Instance, snap.ID)
 		if !ok {
 			continue // a ser criado ou revogado agora
 		}
@@ -228,20 +289,50 @@ func (h *Hub) connTick(ctx context.Context) {
 }
 
 // connVisitHeld relê o conector (com a reserva já feita: a fotografia da
-// volta pode estar velha) e visita-o.
+// volta pode estar velha) e visita-o. O pedido de visita (kick) é consumido
+// antes de reler: um pedido que chegue depois fica para a volta seguinte. Uma
+// visita pedida não reaproveita os pacotes da volta (podem ser de antes).
 func (h *Hub) connVisitHeld(ctx context.Context, snap memory.Connector, v *connVisitState, cache connPkgs) {
+	h.conns.mu.Lock()
+	kicked := v.kick
+	v.kick = false
+	h.conns.mu.Unlock()
 	cs, err := h.cfg.Memory.Connectors(snap.Instance)
 	i := slices.IndexFunc(cs, func(c memory.Connector) bool { return c.ID == snap.ID })
-	if err != nil || i < 0 || !connDue(cs[i], v, h.conns.now()) {
+	if err != nil || i < 0 || !h.conns.due(cs[i], v, kicked) {
+		if kicked {
+			h.conns.mu.Lock()
+			v.kick = true
+			h.conns.mu.Unlock()
+		}
 		return
 	}
+	if kicked {
+		cache = connPkgs{}
+	}
+	key := connKey(snap.Instance, snap.ID)
 	cctx, cancel := context.WithTimeout(ctx, connTimeout)
-	err = h.connVisit(cctx, cs[i], v, cache)
+	h.conns.mu.Lock()
+	h.conns.cancels[key] = cancel
+	h.conns.mu.Unlock()
+	defer func() {
+		h.conns.mu.Lock()
+		delete(h.conns.cancels, key)
+		h.conns.mu.Unlock()
+	}()
+	if cs[i].State == memory.ConnRevoking {
+		err = h.connRevoke(cctx, cs[i], v)
+	} else {
+		err = h.connVisit(cctx, cs[i], v, cache)
+	}
 	cancel()
-	v.last = h.conns.now()
+	now := h.conns.now()
+	h.conns.mu.Lock()
+	defer h.conns.mu.Unlock()
+	v.last = now
 	switch {
 	case err == nil:
-		v.fails, v.again, v.sealed = 0, false, nil
+		v.fails, v.again, v.stop, v.sealed = 0, false, false, nil
 	case errors.Is(err, errConnAgain) && !v.again && v.fails == 0:
 		v.again = true
 	default:
@@ -258,8 +349,9 @@ func (h *Hub) connVisitHeld(ctx context.Context, snap memory.Connector, v *connV
 type connPkgs map[string]connPkgResult
 
 type connPkgResult struct {
-	pkg connPkg
-	err error
+	pkg     connPkg
+	allowed []string // as retidas que foram por estarem autorizadas
+	err     error
 }
 
 // connPkg é o pacote de um projeto, em claro, como seria enviado.
@@ -270,11 +362,22 @@ type connPkg struct {
 	plain    []byte
 }
 
-func (e connPkgs) get(h *Hub, inst, id string, sc memory.Scope) (connPkg, error) {
+// get devolve o pacote de um projeto. allow são as notas retidas que vão
+// mesmo assim (nome → versão): fazem parte da chave da cache.
+func (e connPkgs) get(h *Hub, inst, id string, sc memory.Scope, allow map[string]string) (connPkg, []string, error) {
 	k := inst + "\x00" + id
-	if r, ok := e[k]; ok {
-		return r.pkg, r.err
+	if len(allow) > 0 {
+		names := make([]string, 0, len(allow))
+		for n, ver := range allow {
+			names = append(names, n+"@"+ver)
+		}
+		slices.Sort(names)
+		k += "\x00" + strings.Join(names, ",")
 	}
+	if r, ok := e[k]; ok {
+		return r.pkg, r.allowed, r.err
+	}
+	var allowed []string
 	pkg, err := func() (connPkg, error) {
 		notes, err := h.cfg.Memory.Export(inst, sc)
 		if err != nil {
@@ -282,15 +385,19 @@ func (e connPkgs) get(h *Hub, inst, id string, sc memory.Scope) (connPkg, error)
 		}
 		kept := make([]memory.Note, 0, len(notes))
 		for _, n := range notes {
-			if heldReason(n) == "" {
+			switch {
+			case heldReason(n) == "":
 				kept = append(kept, n)
+			case allow[n.Name] != "" && allow[n.Name] == n.Version:
+				kept = append(kept, n)
+				allowed = append(allowed, n.Name)
 			}
 		}
 		plain, sum, err := memshare.EncodePackage(id, kept)
 		return connPkg{ID: id, Notes: len(kept), Sum: sum, plain: plain}, err
 	}()
-	e[k] = connPkgResult{pkg, err}
-	return pkg, err
+	e[k] = connPkgResult{pkg, allowed, err}
+	return pkg, allowed, err
 }
 
 // connProjectName limpa um nome de projeto para o manifesto (uma linha, sem
@@ -313,17 +420,18 @@ func connProjectName(name, id string) string {
 	return id
 }
 
-// connBuild monta o que o conector enviaria agora: a empresa (se pedida) e
-// os projetos do âmbito que existem, cada um sem as notas retidas. Recusa
-// passar do que quem consome aceita (connMaxPlain em claro).
-func (h *Hub) connBuild(c memory.Connector, cache connPkgs) ([]connPkg, error) {
-	type part struct {
-		id, name string
-		scope    memory.Scope
-	}
-	var parts []part
+// connPart é uma parte do que um conector publica: a empresa ou um projeto.
+type connPart struct {
+	id, name string
+	scope    memory.Scope
+}
+
+// connParts são as partes de um conector agora: a empresa (se pedida) e os
+// projetos do âmbito que existem, por id.
+func (h *Hub) connParts(c memory.Connector) []connPart {
+	var parts []connPart
 	if c.Company {
-		parts = append(parts, part{memshare.CompanyProject, "Empresa", memory.Company()})
+		parts = append(parts, connPart{memshare.CompanyProject, "Empresa", memory.Company()})
 	}
 	var projects []Project
 	if c.All {
@@ -337,22 +445,80 @@ func (h *Hub) connBuild(c memory.Connector, cache connPkgs) ([]connPkg, error) {
 	}
 	slices.SortFunc(projects, func(a, b Project) int { return strings.Compare(a.ID, b.ID) })
 	for _, p := range projects {
-		parts = append(parts, part{p.ID, p.Name, memory.ProjectScope(p.ID)})
+		parts = append(parts, connPart{p.ID, p.Name, memory.ProjectScope(p.ID)})
+	}
+	return parts
+}
+
+// connBuild monta o que o conector enviaria agora: a empresa (se pedida) e
+// os projetos do âmbito que existem, cada um sem as notas retidas (menos as
+// autorizadas na versão atual). Devolve também as autorizações que serviram
+// (projeto, nome, versão). Recusa passar do que quem consome aceita
+// (connMaxPlain em claro).
+func (h *Hub) connBuild(c memory.Connector, cache connPkgs) ([]connPkg, map[memory.ConnAllow]bool, error) {
+	parts := h.connParts(c)
+	allow := map[string]map[string]string{}
+	for _, a := range c.Allow {
+		if allow[a.Project] == nil {
+			allow[a.Project] = map[string]string{}
+		}
+		allow[a.Project][a.Name] = a.Version
 	}
 	out := make([]connPkg, 0, len(parts))
+	used := map[memory.ConnAllow]bool{}
 	var total int64
 	for _, p := range parts {
-		pkg, err := cache.get(h, c.Instance, p.id, p.scope)
+		pkg, allowed, err := cache.get(h, c.Instance, p.id, p.scope, allow[p.id])
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if total += int64(len(pkg.plain)); total > connMaxPlain {
-			return nil, errTooMuch
+			return nil, nil, errTooMuch
+		}
+		for _, n := range allowed {
+			used[memory.ConnAllow{Project: p.id, Name: n, Version: allow[p.id][n]}] = true
 		}
 		pkg.Name = connProjectName(p.name, p.id)
 		out = append(out, pkg)
 	}
-	return out, nil
+	return out, used, nil
+}
+
+// connAllowSig resume as autorizações de um conector: a publicação confere
+// que não mudaram desde que montou os pacotes.
+func connAllowSig(as []memory.ConnAllow) string {
+	keys := make([]string, len(as))
+	for i, a := range as {
+		keys[i] = a.Project + "\x00" + a.Name + "\x00" + a.Version
+	}
+	slices.Sort(keys)
+	return strings.Join(keys, "\x01")
+}
+
+// connGuard relê o conector antes de um pedido que publica: se entretanto
+// passou a «a revogar», parou, ou mudaram as autorizações, a visita não
+// continua (um pedido já entregue ao relay não se desfaz; os seguintes não
+// se fazem).
+func (h *Hub) connGuard(c memory.Connector, sig string) error {
+	cur, err := h.connFind(c.Instance, c.ID)
+	if err != nil {
+		return err
+	}
+	if cur.Halt != "" || (cur.State != memory.ConnRegistered && cur.State != memory.ConnPublished) || connAllowSig(cur.Allow) != sig {
+		return errConnAgain
+	}
+	return nil
+}
+
+// connHalt para a publicação de um conector (o relay recusou o token de
+// escrita, ou a sequência esgotou-se), menos se já estiver a ser revogado:
+// a revogação tem prioridade e não pode ficar presa atrás de uma paragem.
+func connHalt(reason, msg string) func(*memory.Connector) {
+	return func(x *memory.Connector) {
+		if x.State != memory.ConnRevoking && x.State != memory.ConnRevoked {
+			x.Halt, x.Error = reason, msg
+		}
+	}
 }
 
 // connHash é o hash do que seria enviado: o nome do conector e, de cada
@@ -421,11 +587,12 @@ func (h *Hub) connFail(c memory.Connector, msg string, err error) error {
 // connStop para o conector: grava o motivo; se não conseguir, fica parado
 // em memória até o hub reiniciar.
 func (h *Hub) connStop(c memory.Connector, v *connVisitState, fn func(*memory.Connector)) error {
-	v.stop = true
 	if _, err := h.connUpdate(c, fn); err != nil {
+		h.conns.mu.Lock()
+		v.stop = true
+		h.conns.mu.Unlock()
 		return fmt.Errorf("parado, mas não gravado: %w", err)
 	}
-	v.stop = false // gravado: o estado no disco basta
 	return errConnStop
 }
 
@@ -449,9 +616,15 @@ func (h *Hub) connVisit(ctx context.Context, c memory.Connector, v *connVisitSta
 				return err
 			}
 		} else if c, err = h.connUpdate(c, func(x *memory.Connector) {
-			x.State, x.Seq, x.Error = memory.ConnRegistered, max(x.Seq, st.Seq), ""
+			if x.State == memory.ConnRegistering { // nunca por cima de «a revogar»
+				x.State, x.Error = memory.ConnRegistered, ""
+			}
+			x.Seq = max(x.Seq, st.Seq)
 		}); err != nil {
 			return err
+		}
+		if c.State != memory.ConnRegistered {
+			return errConnAgain
 		}
 	}
 	if c.Pending != nil {
@@ -459,13 +632,27 @@ func (h *Hub) connVisit(ctx context.Context, c memory.Connector, v *connVisitSta
 			return err
 		}
 	}
-	pkgs, err := h.connBuild(c, cache)
+	pkgs, used, err := h.connBuild(c, cache)
 	if errors.Is(err, errTooMuch) {
 		return h.connFail(c, fmt.Sprintf("as notas a partilhar passam do limite (%d MiB em claro)", memshare.MaxConnectorPlain>>20), err)
 	}
 	if err != nil {
 		return h.connFail(c, "não consegui ler as notas a partilhar", err)
 	}
+	if slices.ContainsFunc(c.Allow, func(a memory.ConnAllow) bool { return !used[a] }) {
+		// Autorizações de notas que mudaram, saíram ou deixaram de estar
+		// retidas: saem (uma nota que volte à mesma versão é avaliada outra vez).
+		if c, err = h.cfg.Memory.UpdateConnector(c.Instance, c.ID, func(x *memory.Connector) error {
+			if connAllowSig(x.Allow) != connAllowSig(c.Allow) {
+				return errConnAgain // o utilizador mudou-as entretanto
+			}
+			x.Allow = slices.DeleteFunc(x.Allow, func(a memory.ConnAllow) bool { return !used[a] })
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	sig := connAllowSig(c.Allow)
 	hash := connHash(c.Name, pkgs)
 	if c.State == memory.ConnPublished && hash == c.Hash {
 		now := h.conns.now()
@@ -495,7 +682,7 @@ func (h *Hub) connVisit(ctx context.Context, c memory.Connector, v *connVisitSta
 			}
 		}
 	}
-	return h.connSend(ctx, client, write, c, v, pkgs, hash)
+	return h.connSend(ctx, client, write, c, v, pkgs, hash, sig)
 }
 
 // connRegisterAgain regista de novo um conector que o relay não conhece
@@ -503,8 +690,18 @@ func (h *Hub) connVisit(ctx context.Context, c memory.Connector, v *connVisitSta
 // deste hub, e nunca a um conector a revogar. Depois, a publicação seguinte
 // vai inteira.
 func (h *Hub) connRegisterAgain(ctx context.Context, client *relay.MemClient, c memory.Connector, v *connVisitState) (memory.Connector, error) {
+	// O estado gravado, não a cópia da visita: a revogação pode ter chegado
+	// entretanto. A revogar, o relay de origem a dizer que não conhece o
+	// conector conclui-a.
+	if cur, err := h.connFind(c.Instance, c.ID); err == nil {
+		c = cur
+	}
 	switch {
-	case c.State == memory.ConnRevoking || c.State == memory.ConnRevoked:
+	case c.State == memory.ConnRevoking:
+		return c, h.connStop(c, v, func(x *memory.Connector) {
+			x.State, x.Pending, x.Error = memory.ConnRevoked, nil, ""
+		})
+	case c.State == memory.ConnRevoked:
 		return c, errConnStop
 	case !h.sameRelay(c):
 		return c, h.connFail(c, "precisa do token do relay de origem ("+c.Relay+"): este hub está noutro relay", errNoOrigin)
@@ -525,9 +722,7 @@ func (h *Hub) connRegisterAgain(ctx context.Context, client *relay.MemClient, c 
 		h.conns.setRelayTokenRefused()
 		return c, h.connFail(c, "o relay recusou o token do relay deste hub", errRelayToken)
 	case regForeignID:
-		return c, h.connStop(c, v, func(x *memory.Connector) {
-			x.Halt, x.Error = "bad_token", "o relay recusou o token de escrita deste conector"
-		})
+		return c, h.connStop(c, v, connHalt("bad_token", "o relay recusou o token de escrita deste conector"))
 	case regRevoked:
 		return c, h.connStop(c, v, func(x *memory.Connector) {
 			x.State, x.Pending, x.Error = memory.ConnRevoked, nil, ""
@@ -542,6 +737,9 @@ func (h *Hub) connRegisterAgain(ctx context.Context, client *relay.MemClient, c 
 // Devolve nil só quando o conector foi registado de novo (o relay não o
 // conhecia): a publicação segue, inteira.
 func (h *Hub) connRelayErr(ctx context.Context, client *relay.MemClient, c memory.Connector, v *connVisitState, err error) (memory.Connector, error) {
+	if errors.Is(err, context.Canceled) && ctx.Err() != nil {
+		return c, errConnAgain // interrompida (revogar, ou mudaram as autorizações)
+	}
 	var pe *memshare.Error
 	if errors.As(err, &pe) {
 		switch pe.Code {
@@ -552,9 +750,7 @@ func (h *Hub) connRelayErr(ctx context.Context, client *relay.MemClient, c memor
 			h.cfg.Log.Printf("memória: conector %s…: o relay não o conhece; a registar", c.ID[:8])
 			return h.connRegisterAgain(ctx, client, c, v)
 		case memshare.CodeBadToken:
-			return c, h.connStop(c, v, func(x *memory.Connector) {
-				x.Halt, x.Error = "bad_token", "o relay recusou o token de escrita deste conector"
-			})
+			return c, h.connStop(c, v, connHalt("bad_token", "o relay recusou o token de escrita deste conector"))
 		case memshare.CodeRevoked:
 			// Revogado no relay (talvez por este hub, com a resposta perdida).
 			return c, h.connStop(c, v, func(x *memory.Connector) {
@@ -600,11 +796,9 @@ func (h *Hub) connSettle(ctx context.Context, client *relay.MemClient, write []b
 
 // connSend publica pkgs: cifra os pacotes que mudaram, grava a publicação
 // pendente, envia-os e faz o commit.
-func (h *Hub) connSend(ctx context.Context, client *relay.MemClient, write []byte, c memory.Connector, v *connVisitState, pkgs []connPkg, hash string) error {
+func (h *Hub) connSend(ctx context.Context, client *relay.MemClient, write []byte, c memory.Connector, v *connVisitState, pkgs []connPkg, hash, sig string) error {
 	if c.Seq == math.MaxUint64 {
-		return h.connStop(c, v, func(x *memory.Connector) {
-			x.Halt, x.Error = "seq", "a sequência deste conector esgotou-se: cria um novo"
-		})
+		return h.connStop(c, v, connHalt("seq", "a sequência deste conector esgotou-se: cria um novo"))
 	}
 	var keys memshare.Keys
 	if b, err := hex.DecodeString(c.EncKey); err != nil || len(b) != len(keys.Enc) {
@@ -658,7 +852,7 @@ func (h *Hub) connSend(ctx context.Context, client *relay.MemClient, write []byt
 
 	// A publicação pendente fica gravada antes do primeiro pedido.
 	c, err = h.cfg.Memory.UpdateConnector(c.Instance, c.ID, func(x *memory.Connector) error {
-		if x.Seq != seq-1 || x.Pending != nil || x.Halt != "" ||
+		if x.Seq != seq-1 || x.Pending != nil || x.Halt != "" || connAllowSig(x.Allow) != sig ||
 			(x.State != memory.ConnRegistered && x.State != memory.ConnPublished) {
 			return errConnAgain // mudou entretanto
 		}
@@ -670,6 +864,9 @@ func (h *Hub) connSend(ctx context.Context, client *relay.MemClient, write []byt
 		return err
 	}
 	for _, b := range uploads {
+		if err := h.connGuard(c, sig); err != nil {
+			return err
+		}
 		if err := client.Upload(ctx, c.ID, write, b); err != nil {
 			if _, err := h.connRelayErr(ctx, client, c, v, err); err != nil {
 				return err
@@ -680,6 +877,9 @@ func (h *Hub) connSend(ctx context.Context, client *relay.MemClient, write []byt
 	keep := make([]string, len(blobs))
 	for i, b := range blobs {
 		keep[i] = b.Blob
+	}
+	if err := h.connGuard(c, sig); err != nil {
+		return err
 	}
 	if _, err := client.Commit(ctx, c.ID, write, seq, sealed, keep); err != nil {
 		var pe *memshare.Error
@@ -717,4 +917,56 @@ func (h *Hub) connSend(ctx context.Context, client *relay.MemClient, write []byt
 		h.cfg.Log.Printf("memória: conector %s… publicado (geração %d, %d projeto(s), %d enviado(s))", c.ID[:8], seq, len(blobs), len(uploads))
 	}
 	return err
+}
+
+// connRevoke pede ao relay a revogação de um conector «a revogar». Só
+// precisa do token de escrita (funciona noutro relay). O relay com memória a
+// dizer que não conhece o conector também a conclui: não há nada a servir.
+// Nunca regista de novo.
+func (h *Hub) connRevoke(ctx context.Context, c memory.Connector, v *connVisitState) error {
+	client, err := relay.MemClientFor(c.Relay, c.Pin)
+	if err != nil {
+		return h.connFail(c, "o endereço do relay deste conector é inválido", err)
+	}
+	write, err := hex.DecodeString(c.WriteToken)
+	if err != nil {
+		return err
+	}
+	err = client.Revoke(ctx, c.ID, write)
+	var pe *memshare.Error
+	switch {
+	case err == nil, errors.As(err, &pe) && (pe.Code == memshare.CodeUnknownConnector || pe.Code == memshare.CodeRevoked):
+		_, uerr := h.connUpdate(c, func(x *memory.Connector) {
+			x.State, x.Pending, x.Error = memory.ConnRevoked, nil, ""
+		})
+		if uerr == nil {
+			h.conns.mu.Lock()
+			v.sealed = nil
+			h.conns.mu.Unlock()
+			h.cfg.Log.Printf("memória: conector %s… revogado", c.ID[:8])
+		}
+		return uerr
+	case errors.As(err, &pe) && pe.Code == memshare.CodeBadToken:
+		return h.connStop(c, v, func(x *memory.Connector) {
+			x.Halt, x.Error = "bad_token", "o relay recusou o token de escrita deste conector: a revogação não foi feita"
+		})
+	}
+	return h.connFail(c, "revogação por confirmar: "+connErrText(err), err)
+}
+
+// connKickInstance marca os conectores de uma instância para a volta
+// seguinte (um projeto foi apagado: sai da partilha já).
+func (h *Hub) connKickInstance(inst string) {
+	if h.cfg.Memory == nil {
+		return
+	}
+	cs, err := h.cfg.Memory.Connectors(inst)
+	if err != nil {
+		return
+	}
+	for _, c := range cs {
+		if c.State != memory.ConnRevoked {
+			h.conns.kick(inst, c.ID)
+		}
+	}
 }

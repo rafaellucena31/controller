@@ -24,6 +24,9 @@ import (
 // MaxConnectors é o máximo de conectores por instância (os revogados não contam).
 const MaxConnectors = 16
 
+// MaxConnAllow é o máximo de notas «enviar mesmo assim» de um conector.
+const MaxConnAllow = 2000
+
 const connectorsFile = "connectors.json"
 
 // Estados de um conector.
@@ -82,6 +85,17 @@ type Connector struct {
 	// Halt: o ciclo não tenta sozinho (o relay recusou o token de escrita).
 	// Só «Sincronizar agora» volta a tentar.
 	Halt string `json:"halt,omitempty"`
+
+	// Allow são as notas retidas que o utilizador mandou enviar mesmo assim,
+	// cada uma numa versão: se a nota mudar, volta a ser avaliada.
+	Allow []ConnAllow `json:"allow,omitempty"`
+}
+
+// ConnAllow é uma nota retida que vai mesmo assim, só nesta versão.
+type ConnAllow struct {
+	Project string `json:"project"` // id do projeto, ou "empresa"
+	Name    string `json:"name"`
+	Version string `json:"version"`
 }
 
 // ConnBlob é o pacote de um projeto numa publicação.
@@ -110,6 +124,7 @@ func (b ConnBlob) check() bool {
 func (c Connector) clone() Connector {
 	c.Projects = slices.Clone(c.Projects)
 	c.Blobs = slices.Clone(c.Blobs)
+	c.Allow = slices.Clone(c.Allow)
 	if c.Pending != nil {
 		p := *c.Pending
 		p.Blobs = slices.Clone(p.Blobs)
@@ -151,6 +166,10 @@ func (c Connector) check() error {
 	case c.Sum != "" && !lowerHex(c.Sum, 32), c.Hash != "" && !lowerHex(c.Hash, 32),
 		slices.ContainsFunc(c.Blobs, func(b ConnBlob) bool { return !b.check() }):
 		return fmt.Errorf("%w: publicação do conector", ErrInvalid)
+	case len(c.Allow) > MaxConnAllow, slices.ContainsFunc(c.Allow, func(a ConnAllow) bool {
+		return a.Project == "" || ValidName(a.Name) != nil || !lowerHex(a.Version, 8)
+	}):
+		return fmt.Errorf("%w: notas a enviar mesmo assim", ErrInvalid)
 	case c.Pending != nil && (c.Pending.Seq == 0 || c.Pending.Seq > c.Seq || !lowerHex(c.Pending.Sum, 32) || !lowerHex(c.Pending.Hash, 32) ||
 		slices.ContainsFunc(c.Pending.Blobs, func(b ConnBlob) bool { return !b.check() })):
 		return fmt.Errorf("%w: publicação pendente do conector", ErrInvalid)

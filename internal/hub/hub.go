@@ -694,6 +694,7 @@ func (h *Hub) projectDelete(inst string, data []byte) ([]byte, error) {
 			h.cfg.Log.Printf("memória: notas do projeto %s: %v", p.ID, err)
 		}
 	}
+	h.connKickInstance(inst) // os conectores deixam de o publicar já
 	h.cfg.Log.Printf("projeto removido: %s (%s), %d conversa(s), %d nota(s) para o lixo", p.Name, p.ID, len(sessions), notes)
 	return reply(map[string]any{"deleted": true, "sessions": len(sessions)})
 }

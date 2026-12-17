@@ -195,6 +195,7 @@ type connView struct {
 	Sent      []connSentP `json:"sent"`
 	Pending   bool        `json:"pending,omitempty"` // há uma publicação por confirmar
 	Halted    bool        `json:"halted,omitempty"`  // parado até «Sincronizar agora»
+	Allowed   int         `json:"allowed,omitempty"` // notas retidas que vão mesmo assim
 }
 
 type connSentP struct {
@@ -211,7 +212,7 @@ type connProject struct {
 func (h *Hub) connView(inst string, c memory.Connector) connView {
 	v := connView{ID: c.ID, Name: c.Name, Relay: c.Relay, All: c.All, Company: c.Company,
 		Created: c.Created, State: c.State, Seq: c.Seq, Error: c.Error, Projects: []connProject{},
-		Published: c.Published, Checked: c.Checked, Sent: []connSentP{}, Pending: c.Pending != nil, Halted: c.Halt != ""}
+		Published: c.Published, Checked: c.Checked, Sent: []connSentP{}, Pending: c.Pending != nil, Halted: c.Halt != "", Allowed: len(c.Allow)}
 	for _, b := range c.Blobs {
 		v.Sent = append(v.Sent, connSentP{b.ID, b.Name, b.Notes})
 	}
@@ -417,7 +418,7 @@ func (h *Hub) memConnCreate(inst string, data []byte) ([]byte, error) {
 		All: sc.All, Projects: sc.Projects, Company: sc.Company, State: memory.ConnRegistering,
 	}
 	// O ciclo não toca no conector até o registo acabar aqui.
-	release, _ := h.conns.hold(id)
+	release, _ := h.conns.hold(inst, id)
 	defer release()
 	if err := h.cfg.Memory.AddConnector(inst, c); err != nil {
 		return nil, err
@@ -476,4 +477,241 @@ func (h *Hub) memConnCreate(inst string, data []byte) ([]byte, error) {
 		resp["warning"] = warning
 	}
 	return reply(resp)
+}
+
+// connFind devolve o conector id da instância.
+func (h *Hub) connFind(inst, id string) (memory.Connector, error) {
+	if _, err := h.memScope(inst, ""); err != nil {
+		return memory.Connector{}, err
+	}
+	cs, err := h.cfg.Memory.Connectors(inst)
+	if err != nil {
+		return memory.Connector{}, err
+	}
+	for _, c := range cs {
+		if c.ID == id {
+			return c, nil
+		}
+	}
+	return memory.Connector{}, memory.ErrNoConnector
+}
+
+type connReq struct {
+	ID string `json:"id"`
+}
+
+// memConnSync é «Sincronizar agora»: tira a paragem (um relay que recusou o
+// token de escrita) e põe o conector na volta seguinte, que acorda já. Se o
+// ciclo estiver ocupado, trata-o mal acabe. Responde logo; a app vê o
+// resultado na lista.
+func (h *Hub) memConnSync(inst string, data []byte) ([]byte, error) {
+	var req connReq
+	if err := decode(data, &req); err != nil {
+		return nil, err
+	}
+	c, err := h.connFind(inst, req.ID)
+	if err != nil {
+		return nil, err
+	}
+	if c.State == memory.ConnRevoked {
+		return nil, errors.New("o conector está revogado")
+	}
+	if c.Halt != "" {
+		if c, err = h.cfg.Memory.UpdateConnector(inst, c.ID, func(x *memory.Connector) error {
+			x.Halt = ""
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+	}
+	h.conns.resume(inst, c.ID)
+	return reply(h.connView(inst, c))
+}
+
+// memConnRevoke revoga um conector, para sempre: grava primeiro «a
+// revogar» (ganha a qualquer publicação em curso e nunca volta atrás) e pede
+// já ao relay, se o conector estiver livre; senão, ou se o relay não
+// responder, o ciclo insiste. revoked diz se o relay já confirmou.
+func (h *Hub) memConnRevoke(inst string, data []byte) ([]byte, error) {
+	var req connReq
+	if err := decode(data, &req); err != nil {
+		return nil, err
+	}
+	c, err := h.connFind(inst, req.ID)
+	if err != nil {
+		return nil, err
+	}
+	if c.State != memory.ConnRevoked {
+		// A intenção e o fim de uma paragem (de publicar, ou de uma revogação
+		// recusada) num só passo: revogar é sempre um pedido novo.
+		if c, err = h.cfg.Memory.UpdateConnector(inst, c.ID, func(x *memory.Connector) error {
+			if x.State != memory.ConnRevoked {
+				x.State, x.Halt, x.Error = memory.ConnRevoking, "", ""
+			}
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		h.cfg.Log.Printf("memória: conector %s… a revogar", c.ID[:8])
+		h.conns.interrupt(inst, c.ID) // a visita em curso não faz mais pedidos
+		h.conns.resume(inst, c.ID)
+	}
+	if c.State == memory.ConnRevoking {
+		if release, ok := h.conns.hold(inst, c.ID); ok {
+			v := h.conns.visit(inst, c.ID)
+			ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+			if c, err = h.connFind(inst, c.ID); err == nil && c.State == memory.ConnRevoking {
+				h.connRevoke(ctx, c, v)
+			}
+			cancel()
+			release()
+			if c, err = h.connFind(inst, req.ID); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return reply(map[string]any{"connector": h.connView(inst, c), "revoked": c.State == memory.ConnRevoked})
+}
+
+// memConnDelete apaga um conector revogado (só o registo local).
+func (h *Hub) memConnDelete(inst string, data []byte) ([]byte, error) {
+	var req connReq
+	if err := decode(data, &req); err != nil {
+		return nil, err
+	}
+	c, err := h.connFind(inst, req.ID)
+	if err != nil {
+		return nil, err
+	}
+	if c.State != memory.ConnRevoked {
+		return nil, errors.New("só se apaga um conector revogado: revoga-o primeiro")
+	}
+	if err := h.cfg.Memory.RemoveConnector(inst, c.ID); err != nil {
+		return nil, err
+	}
+	h.conns.forget(inst, c.ID)
+	return reply(map[string]any{"deleted": true})
+}
+
+// connHeldNote é uma nota retida de um conector, com a versão (para «enviar
+// mesmo assim») e se já vai.
+type connHeldNote struct {
+	Project     string `json:"project"`
+	ProjectName string `json:"project_name"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Reason      string `json:"reason"`
+	Version     string `json:"version"`
+	Allowed     bool   `json:"allowed"`
+}
+
+func (h *Hub) connHeld(c memory.Connector) ([]connHeldNote, error) {
+	allow := map[string]string{}
+	for _, a := range c.Allow {
+		allow[a.Project+"\x00"+a.Name] = a.Version
+	}
+	out := []connHeldNote{}
+	for _, p := range h.connParts(c) {
+		notes, err := h.cfg.Memory.Export(c.Instance, p.scope)
+		if err != nil {
+			return nil, err
+		}
+		for _, n := range notes {
+			if r := heldReason(n); r != "" {
+				out = append(out, connHeldNote{Project: p.id, ProjectName: p.name, Name: n.Name, Description: n.Description,
+					Reason: r, Version: n.Version, Allowed: allow[p.id+"\x00"+n.Name] == n.Version})
+			}
+		}
+	}
+	return out, nil
+}
+
+// memConnHeld lista as notas retidas de um conector.
+func (h *Hub) memConnHeld(inst string, data []byte) ([]byte, error) {
+	var req connReq
+	if err := decode(data, &req); err != nil {
+		return nil, err
+	}
+	c, err := h.connFind(inst, req.ID)
+	if err != nil {
+		return nil, err
+	}
+	held, err := h.connHeld(c)
+	if err != nil {
+		return nil, err
+	}
+	return reply(held)
+}
+
+// memConnAllow é «enviar mesmo assim» (ou desfazê-lo) para uma nota retida,
+// na versão que a app mostrou: se a nota mudou entretanto, recusa (a app
+// volta a mostrar). Tira também as entradas de notas que já mudaram. A
+// mudança aplica-se à lista gravada (pedidos ao mesmo tempo não se perdem),
+// e uma visita em curso é interrompida: não publica com a lista antiga.
+func (h *Hub) memConnAllow(inst string, data []byte) ([]byte, error) {
+	var req struct {
+		ID      string `json:"id"`
+		Project string `json:"project"`
+		Name    string `json:"name"`
+		Version string `json:"version"`
+		Allow   bool   `json:"allow"`
+	}
+	if err := decode(data, &req); err != nil {
+		return nil, err
+	}
+	c, err := h.connFind(inst, req.ID)
+	if err != nil {
+		return nil, err
+	}
+	errRevoked := errors.New("o conector está revogado")
+	if c.State == memory.ConnRevoking || c.State == memory.ConnRevoked {
+		return nil, errRevoked
+	}
+	held, err := h.connHeld(c)
+	if err != nil {
+		return nil, err
+	}
+	live := map[string]string{} // retidas agora: projeto+nome → versão
+	found := false
+	for _, n := range held {
+		live[n.Project+"\x00"+n.Name] = n.Version
+		if n.Project == req.Project && n.Name == req.Name {
+			found = true
+			if req.Allow && n.Version != req.Version {
+				return nil, errors.New("a nota mudou entretanto: vê-a outra vez")
+			}
+		}
+	}
+	if req.Allow && !found {
+		return nil, errors.New("essa nota não está retida neste conector")
+	}
+	h.conns.interrupt(inst, c.ID)
+	c, err = h.cfg.Memory.UpdateConnector(inst, c.ID, func(x *memory.Connector) error {
+		if x.State == memory.ConnRevoking || x.State == memory.ConnRevoked {
+			return errRevoked
+		}
+		var keep []memory.ConnAllow
+		for _, a := range x.Allow {
+			same := a.Project == req.Project && a.Name == req.Name && (req.Allow || req.Version == "" || a.Version == req.Version)
+			if v, ok := live[a.Project+"\x00"+a.Name]; (!ok || v == a.Version) && !same {
+				keep = append(keep, a) // as de notas que mudaram saem
+			}
+		}
+		if req.Allow {
+			keep = append(keep, memory.ConnAllow{Project: req.Project, Name: req.Name, Version: req.Version})
+		}
+		if len(keep) > memory.MaxConnAllow {
+			return fmt.Errorf("já há %d notas a enviar mesmo assim neste conector", memory.MaxConnAllow)
+		}
+		x.Allow = keep
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	h.conns.kick(inst, c.ID)
+	if held, err = h.connHeld(c); err != nil {
+		return nil, err
+	}
+	return reply(map[string]any{"connector": h.connView(inst, c), "held": held})
 }

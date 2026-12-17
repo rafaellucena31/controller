@@ -32,6 +32,10 @@ type syncRig struct {
 	gate, arrived chan struct{}
 	// onUpload corre dentro do handler de cada envio, antes do relay.
 	onUpload func()
+	// onReq corre dentro do handler de cada pedido (register, upload,
+	// commit, state, revoke), antes do relay: uma barreira a meio de uma
+	// visita.
+	onReq func(kind string)
 
 	registers, uploads, commits, states, total atomic.Int32
 }
@@ -45,6 +49,7 @@ const (
 	rigDropRegister // o registo perde-se antes de chegar ao relay
 	rigProxy404     // um proxy responde 404 com um JSON a imitar o relay
 	rigStale        // o relay responde sempre stale_seq aos commits
+	rigLoseRevoke   // a revogação é feita e a resposta perde-se
 )
 
 func newSyncRig(t *testing.T) *syncRig {
@@ -73,6 +78,21 @@ func newSyncRig(t *testing.T) *syncRig {
 			if req.Method == http.MethodPost && strings.Contains(p, "/o/") && r.onUpload != nil {
 				r.onUpload()
 			}
+			revoke := req.Method == http.MethodPost && strings.HasSuffix(p, "/revoke")
+			if fn := r.onReq; fn != nil {
+				switch {
+				case register:
+					fn("register")
+				case req.Method == http.MethodPost && strings.Contains(p, "/o/"):
+					fn("upload")
+				case commit:
+					fn("commit")
+				case strings.HasSuffix(p, "/state"):
+					fn("state")
+				case revoke:
+					fn("revoke")
+				}
+			}
 			m := r.mode.Load()
 			if m == rigStale && commit {
 				memshare.WriteError(w, memshare.CodeStaleSeq)
@@ -85,8 +105,8 @@ func newSyncRig(t *testing.T) *syncRig {
 				return
 			}
 			if m == rigDown || (m == rigLoseCommit && commit) || (m == rigLoseRegister && register) ||
-				(m == rigDropCommit && commit) || (m == rigDropRegister && register) {
-				if m == rigLoseCommit || m == rigLoseRegister {
+				(m == rigDropCommit && commit) || (m == rigDropRegister && register) || (m == rigLoseRevoke && revoke) {
+				if m == rigLoseCommit || m == rigLoseRegister || m == rigLoseRevoke {
 					(*r.relay.Load()).ServeHTTP(httptest.NewRecorder(), req) // o relay faz…
 				}
 				conn, _, _ := w.(http.Hijacker).Hijack() // …e a resposta perde-se

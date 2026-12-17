@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -233,46 +233,116 @@ func clipBytes(s string, n int) string {
 	return s[:n]
 }
 
-// applyExtraction guarda as candidatas. Por agora vão todas para «Por rever»,
-// com a citação e a confiança.
+// applyExtraction guarda as candidatas. Quem decide é o hub, não o modelo:
+// só uma nota nova do projeto, com confiança alta e citação confirmada na
+// conversa, é gravada logo (no máximo extractMaxAuto por bocado); tudo o
+// resto vai para «Por rever». Uma candidata igual a uma nota que já existe, ou
+// a uma proposta pendente, é ignorada: ler de novo o mesmo bocado (depois de
+// uma falha) não duplica nada.
 func (h *Hub) applyExtraction(job extractJob, ex extraction) error {
+	pending, err := h.cfg.Memory.Proposals(job.Inst, memory.Pending)
+	if err != nil {
+		return err
+	}
+	auto := 0
 	for _, c := range ex.Candidates {
-		p, err := h.proposalFor(job, c)
+		p, cur, err := h.proposalFor(job, c)
 		if err != nil {
 			return err
 		}
-		if _, err := h.cfg.Memory.Propose(job.Inst, p); err != nil {
+		if cur != nil && sameNote(*cur, p.Note) {
+			continue // a memória já diz isto
+		}
+		if slices.ContainsFunc(pending, func(q memory.Proposal) bool {
+			return q.Scope == p.Scope && q.Action == p.Action && sameNote(q.Note, p.Note)
+		}) {
+			continue // já está à espera de revisão
+		}
+		quoted := quoteIn(job, c.Quote)
+		if !quoted {
+			p.Flags = append(p.Flags, memory.FlagNoQuote)
+		}
+		if auto < extractMaxAuto && quoted && autoSave(job, c, p) {
+			n, err := h.cfg.Memory.Create(job.Inst, p.Scope, p.Note, p.Origin)
+			if err != nil {
+				return fmt.Errorf("gravar %s: %w", p.Note.Name, err)
+			}
+			auto++
+			h.cfg.Log.Printf("memória automática: nota %s gravada no projeto %s (conversa %s)", n.Name, job.Project.Name, job.Session.ID)
+			continue
+		}
+		q, err := h.cfg.Memory.Propose(job.Inst, p)
+		if err != nil {
 			return fmt.Errorf("propor %s: %w", c.Name, err)
 		}
+		pending = append(pending, q)
 	}
 	return nil
 }
 
+// extractMaxAuto é quantas notas um bocado pode gravar sem revisão.
+const extractMaxAuto = 3
+
+// autoSave diz se a candidata (com a citação já confirmada) pode ser gravada
+// sem revisão.
+func autoSave(job extractJob, c candidate, p memory.Proposal) bool {
+	return !job.Reread && !job.Past &&
+		!p.Scope.IsCompany() && p.Action == memory.ActCreate &&
+		c.Confidence == "high" && len(p.Flags) == 0 && p.Note.Validate() == nil
+}
+
+// sameNote compara o conteúdo de duas notas (sem a versão).
+func sameNote(a, b memory.Note) bool {
+	return a.Name == b.Name && a.Description == b.Description && a.Type == b.Type &&
+		strings.TrimSpace(a.Body) == strings.TrimSpace(b.Body)
+}
+
+// quoteIn diz se a citação está, tal e qual (com os espaços normalizados),
+// numa das mensagens do bocado. Uma citação curta demais não prova nada.
+func quoteIn(job extractJob, quote string) bool {
+	q := strings.Join(strings.Fields(quote), " ")
+	if utf8.RuneCountInString(q) < 12 {
+		return false
+	}
+	for _, m := range job.Msgs[job.From:job.To] {
+		if strings.Contains(strings.Join(strings.Fields(m.Text), " "), q) {
+			return true
+		}
+	}
+	return false
+}
+
 // proposalFor transforma uma candidata numa proposta coerente com a memória
 // de agora: criar um nome ocupado passa a alterar essa nota, e alterar uma
-// nota que não existe passa a criá-la.
-func (h *Hub) proposalFor(job extractJob, c candidate) (memory.Proposal, error) {
+// nota que não existe passa a criá-la. Devolve também a nota atual, se houver.
+func (h *Hub) proposalFor(job extractJob, c candidate) (memory.Proposal, *memory.Note, error) {
 	sc := memory.ProjectScope(job.Project.ID)
 	if c.Scope == "company" {
 		sc = memory.Company()
+	}
+	why := c.Reason
+	if c.Quote != "" {
+		why = strings.TrimSpace(why + " — «" + c.Quote + "»")
 	}
 	p := memory.Proposal{
 		Scope:      sc,
 		Action:     c.Action,
 		Note:       c.note(),
 		Base:       c.Base,
-		Origin:     memory.Origin{Session: job.Session.ID, Author: AuthorExtract},
+		Origin:     memory.Origin{Session: job.Session.ID, Author: AuthorExtract, Why: why},
 		Reason:     c.Reason,
 		Quote:      c.Quote,
 		Confidence: c.Confidence,
 	}
+	var curp *memory.Note
 	cur, err := h.cfg.Memory.Read(job.Inst, sc, c.Name)
 	switch {
 	case errors.Is(err, memory.ErrNotFound):
 		p.Action, p.Base = memory.ActCreate, ""
 	case err != nil:
-		return p, err
+		return p, nil, err
 	default:
+		curp = &cur
 		p.Action = memory.ActUpdate
 		if p.Base == "" {
 			p.Base = cur.Version
@@ -282,7 +352,10 @@ func (h *Hub) proposalFor(job extractJob, c candidate) (memory.Proposal, error) 
 		p.Flags = append(p.Flags, memory.FlagSecret)
 	}
 	if job.Reread {
-		p.Reason = strings.TrimSpace(p.Reason + " (conversa relida desde " + strconv.Itoa(job.From+1) + ": pode repetir o que já foi lido)")
+		p.Flags = append(p.Flags, memory.FlagReread)
 	}
-	return p, nil
+	if job.Past {
+		p.Flags = append(p.Flags, memory.FlagPast)
+	}
+	return p, curp, nil
 }

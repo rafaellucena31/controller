@@ -36,6 +36,9 @@ type extractJob struct {
 	// Reread: a conversa foi reescrita (o hash do cursor já não bate) e é lida
 	// de novo; o que daí sair vai todo para «Por rever».
 	Reread bool
+	// Past: conversa anterior à extração («Processar conversas anteriores»):
+	// também vai tudo para «Por rever».
+	Past bool
 }
 
 // extractor é o ciclo da memória automática.

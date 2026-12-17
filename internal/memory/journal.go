@@ -28,10 +28,13 @@ const (
 )
 
 // Origin diz quem fez uma alteração: a conversa (se houver) e o autor
-// (user, claude, codex, import, ...).
+// (user, claude, codex, import, extract, ...). Why é o motivo, quando o
+// autor não é quem decide: na extração automática, o porquê e a citação da
+// conversa.
 type Origin struct {
 	Session string `json:"session,omitempty"`
 	Author  string `json:"author"`
+	Why     string `json:"why,omitempty"`
 }
 
 // Entry é uma linha do diário. Guarda a nota como estava antes (Prev), por

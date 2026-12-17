@@ -19,8 +19,13 @@ const (
 	Rejected = "rejected"
 )
 
-// FlagSecret marca uma proposta que parece ter um segredo.
-const FlagSecret = "secret"
+// Marcas de uma proposta, para quem a revê.
+const (
+	FlagSecret  = "secret"   // parece ter um segredo
+	FlagNoQuote = "no-quote" // a citação não está na conversa (extração)
+	FlagReread  = "reread"   // de uma conversa relida: pode repetir o que já foi lido
+	FlagPast    = "past"     // de «Processar conversas anteriores»
+)
 
 // ErrDecided é decidir (aceitar, rejeitar, editar) uma proposta já decidida.
 var ErrDecided = errors.New("a proposta já foi decidida")

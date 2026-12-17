@@ -306,6 +306,9 @@ func (m *memSession) describeEntry(sc memory.Scope, e memory.Entry) string {
 			out += " «" + s.Title + "»"
 		}
 	}
+	if e.Origin.Why != "" {
+		out += " (why: " + clip(e.Origin.Why, 300) + ")"
+	}
 	return out
 }
 

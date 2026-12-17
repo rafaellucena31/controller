@@ -2,6 +2,8 @@ package hub
 
 import (
 	"context"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -87,9 +89,10 @@ func TestReadChunk(t *testing.T) {
 			t.Errorf("o prompt não tem %q", want)
 		}
 	}
-	// Tudo foi para «Por rever», coerente com a memória de agora.
+	// A nota nova, com confiança alta e citação confirmada, foi gravada; as
+	// outras foram para «Por rever», coerentes com a memória de agora.
 	ps, _ := f.mem.Proposals(memInstA, memory.Pending)
-	if len(ps) != 3 {
+	if len(ps) != 2 {
 		t.Fatalf("%d propostas", len(ps))
 	}
 	byName := map[string]memory.Proposal{}
@@ -99,17 +102,20 @@ func TestReadChunk(t *testing.T) {
 			t.Fatalf("origem: %+v", p.Origin)
 		}
 	}
-	if p := byName["docs-gel"]; p.Action != memory.ActCreate || p.Scope != sc || p.Quote != `Fica em C:\docs\gel.` || p.Confidence != "high" || p.Reason != "pergunta recorrente" {
-		t.Fatalf("docs-gel: %+v", p)
+	if n, err := f.mem.Read(memInstA, sc, "docs-gel"); err != nil || n.Body != `Em C:\docs\gel.` {
+		t.Fatalf("docs-gel: %+v %v", n, err)
 	}
-	if p := byName["build"]; p.Action != memory.ActUpdate || p.Base != old.Version {
+	es, _ := f.mem.Journal(memInstA, memory.Filter{})
+	if e := es[0]; e.Name != "docs-gel" || e.Origin.Author != AuthorExtract || e.Origin.Session != "s-gel" || e.Origin.Why != `pergunta recorrente — «Fica em C:\docs\gel.»` {
+		t.Fatalf("diário: %+v", e)
+	}
+	if p := byName["build"]; p.Action != memory.ActUpdate || p.Base != old.Version || p.Confidence != "medium" || p.Quote == "" || len(p.Flags) != 0 {
 		t.Fatalf("build (nome ocupado vira alteração): %+v", p)
 	}
-	if p := byName["vpn"]; !p.Scope.IsCompany() || len(p.Flags) != 1 || p.Flags[0] != memory.FlagSecret {
+	if p := byName["vpn"]; !p.Scope.IsCompany() || !slices.Equal(p.Flags, []string{memory.FlagSecret, memory.FlagNoQuote}) {
 		t.Fatalf("vpn: %+v", p)
 	}
-	// Nenhuma nota gravada sozinha (por agora).
-	if notes, _ := f.mem.List(memInstA, sc); len(notes) != 1 {
+	if notes, _ := f.mem.List(memInstA, sc); len(notes) != 2 {
 		t.Fatalf("%d notas", len(notes))
 	}
 	// Estado: resumo, cursor no fim, sem falhas; o uso da conta foi visto.
@@ -130,7 +136,7 @@ func TestReadChunk(t *testing.T) {
 	}
 	// Resposta ilegível: nada gravado, cursor onde estava, falha registada.
 	st, _, _ = f.mem.SessionState(memInstA, "s-gel")
-	if ps, _ := f.mem.Proposals(memInstA, memory.Pending); len(ps) != 3 || st.Cursor.Messages != 4 || st.Failures != 1 || !strings.Contains(st.LastError, "JSON") {
+	if ps, _ := f.mem.Proposals(memInstA, memory.Pending); len(ps) != 2 || st.Cursor.Messages != 4 || st.Failures != 1 || !strings.Contains(st.LastError, "JSON") {
 		t.Fatalf("falha: %d propostas, %+v", len(ps), st)
 	}
 }
@@ -148,5 +154,107 @@ func TestReadChunkIndex(t *testing.T) {
 	}
 	if !strings.Contains(prompt, "do-quote") || strings.Contains(prompt, "do-outro") {
 		t.Fatalf("índice: %s", prompt)
+	}
+}
+
+// As regras de gravação: quem decide é o hub.
+func TestApplyExtractionRules(t *testing.T) {
+	f := newSchedFixture(t)
+	sc := memory.ProjectScope(f.gel.ID)
+	msgs := []Message{
+		{"user", "a base de dados de testes fica no servidor   SQL02, na instância GELTEST"},
+		{"assistant", "Combinado: passo a usar sempre o SQL02\\GELTEST nos testes."},
+	}
+	job := extractJob{Inst: memInstA, Project: f.gel, Session: Session{ID: "s-gel"}, Msgs: msgs, To: 2}
+	quote := "a base de dados de testes fica no servidor SQL02, na instância GELTEST" // espaços normalizados
+	cand := func(name, conf, q string) candidate {
+		return candidate{Scope: "project", Action: "create", Name: name, Description: "d " + name, Type: "project", Body: "b " + name, Quote: q, Confidence: conf, Reason: "r"}
+	}
+	pending := func() map[string]memory.Proposal {
+		ps, _ := f.mem.Proposals(memInstA, memory.Pending)
+		out := map[string]memory.Proposal{}
+		for _, p := range ps {
+			out[p.Note.Name] = p
+		}
+		return out
+	}
+	saved := func(name string) bool { _, err := f.mem.Read(memInstA, sc, name); return err == nil }
+
+	ex := extraction{Candidates: []candidate{
+		cand("inventada", "high", "uma frase que ninguém disse na conversa"),
+		cand("curta", "high", "SQL02"),
+		cand("media", "medium", quote),
+		{Scope: "company", Action: "create", Name: "empresa", Description: "d", Type: "reference", Body: "b", Quote: quote, Confidence: "high"},
+		cand("segredo", "high", quote),
+		cand("um", "high", quote),
+		cand("dois", "high", quote),
+		cand("tres", "high", "Combinado: passo a usar sempre"),
+		cand("quatro", "high", quote),
+	}}
+	ex.Candidates[4].Body = "password=hunter2hunter2"
+	if err := f.h.applyExtraction(job, ex); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []string{"um", "dois", "tres"} {
+		if !saved(n) {
+			t.Errorf("%s devia estar gravada", n)
+		}
+	}
+	ps := pending()
+	for name, flags := range map[string][]string{
+		"inventada": {memory.FlagNoQuote}, "curta": {memory.FlagNoQuote}, "media": nil, "empresa": nil,
+		"segredo": {memory.FlagSecret}, "quatro": nil,
+	} {
+		p, ok := ps[name]
+		if !ok || saved(name) {
+			t.Errorf("%s devia estar em «Por rever»", name)
+			continue
+		}
+		if !slices.Equal(p.Flags, flags) {
+			t.Errorf("%s: marcas %v", name, p.Flags)
+		}
+	}
+	if len(ps) != 6 {
+		t.Fatalf("%d propostas", len(ps))
+	}
+
+	// O memory_read diz quem gravou e porquê.
+	if out, _ := callMem(t, f.session(t, roleRead), "memory_read", map[string]any{"scope": "projeto", "name": "um"}); !strings.Contains(out, "by the automatic memory") || !strings.Contains(out, "(why: r — «"+quote+"»)") {
+		t.Fatalf("memory_read: %s", out)
+	}
+	// Ler de novo o mesmo bocado (depois de uma falha): nada se duplica.
+	if err := f.h.applyExtraction(job, ex); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(pending()); n != 6 {
+		t.Fatalf("repetição: %d propostas", n)
+	}
+	// Um nome ocupado vira alteração em «Por rever», mesmo com tudo certo.
+	c := cand("um", "high", quote)
+	c.Body = "corpo novo"
+	if err := f.h.applyExtraction(job, extraction{Candidates: []candidate{c}}); err != nil {
+		t.Fatal(err)
+	}
+	if p := pending()["um"]; p.Action != memory.ActUpdate || p.Base == "" {
+		t.Fatalf("um: %+v", p)
+	}
+	// Conversa relida ou anterior: tudo para «Por rever», marcado.
+	for i, j := range []extractJob{{Reread: true}, {Past: true}} {
+		j.Inst, j.Project, j.Session, j.Msgs, j.To = memInstA, f.gel, Session{ID: "s-gel"}, msgs, 2
+		name := fmt.Sprintf("relida-%d", i)
+		if err := f.h.applyExtraction(j, extraction{Candidates: []candidate{cand(name, "high", quote)}}); err != nil {
+			t.Fatal(err)
+		}
+		want := []string{memory.FlagReread}
+		if j.Past {
+			want = []string{memory.FlagPast}
+		}
+		if p, ok := pending()[name]; !ok || saved(name) || !slices.Equal(p.Flags, want) {
+			t.Fatalf("%s: %+v", name, p)
+		}
+	}
+	// A citação só conta dentro do bocado lido.
+	if quoteIn(extractJob{Msgs: msgs, From: 1, To: 2}, quote) {
+		t.Fatal("citação fora do bocado")
 	}
 }

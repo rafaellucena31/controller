@@ -46,6 +46,7 @@ func main() {
 	importSession := flag.String("import-session", "", "copia uma conversa local do Claude Code (ficheiro .jsonl ou id da sessão) para um projeto e sai; precisa de --project e --instance")
 	importProject := flag.String("project", "", "com --import-session e --import-memory: projeto de destino (id ou nome)")
 	memoryOn := flag.Bool("memory", false, "memória entre conversas: notas da empresa (instância) e dos projetos, guardadas no hub e dadas ao Claude e ao Codex")
+	autoMemory := flag.Bool("claude-auto-memory", false, "com --memory, deixa ligada a memória automática do próprio Claude Code (só para migrar: importar e aprovar as notas antigas antes de a desligar)")
 	importMemory := flag.String("import-memory", "", "propõe as notas de uma pasta de memória (por exemplo a do Claude Code) para \"Por rever\" e sai; precisa de --instance; com --project vão para esse projeto, senão para a empresa. Pode correr com o hub ligado e ser repetido")
 	importTitle := flag.String("title", "", "com --import-session: título da conversa (omissão: o primeiro pedido)")
 	assignLegacy := flag.String("assign-legacy", "", "entrega a esta instância os projetos sem instância (anteriores às instâncias) e sai; correr com o hub parado")
@@ -186,6 +187,13 @@ func main() {
 		*claudeTools = strings.Join(list, ",")
 	}
 	be := hub.ClaudeCLI{Bin: *claudeBin, Tools: *claudeTools}
+	// Com a memória do hub, a do Claude Code fica desligada: senão continuava
+	// a escrever na pasta de cada projeto, que já ninguém lê.
+	var claudeEnv []string
+	if *memoryOn && !*autoMemory {
+		claudeEnv = []string{hub.EnvNoAutoMemory}
+	}
+	be.Env = claudeEnv
 	if withArtifacts {
 		be.Env = append(be.Env, hub.ArtifactEnv)
 	}
@@ -209,7 +217,7 @@ func main() {
 		cfg.Codex = &hub.CodexCLI{Bin: *codexBin, Model: *codexModel}
 	}
 	if withArtifacts {
-		cfg.ArtifactBackend = hub.ClaudeCLI{Bin: *claudeBin, Tools: "Artifact,ArtifactComments,ArtifactData", Env: []string{hub.ArtifactEnv}}
+		cfg.ArtifactBackend = hub.ClaudeCLI{Bin: *claudeBin, Tools: "Artifact,ArtifactComments,ArtifactData", Env: append([]string{hub.ArtifactEnv}, claudeEnv...)}
 	}
 	if ro.Enabled() {
 		// Os links de coworking passam pelo mesmo relay, cada um na sua sala.

@@ -3,6 +3,7 @@ package hub
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"slices"
 	"strings"
@@ -284,5 +285,53 @@ func TestMemoryForkAlias(t *testing.T) {
 	}
 	if err := call(t, lc, "chat.send", ChatRequest{Project: p.ID, Prompt: "x", Memory: "write"}, nil, nil); err == nil {
 		t.Fatal("memory inválido aceite")
+	}
+}
+
+func TestMemorySnapshot(t *testing.T) {
+	f := newMemFixture(t)
+	me := memory.Origin{Author: "user"}
+	f.mem.Create(memInstA, memory.Company(), memory.Note{Name: "commits", Description: "commits sem #nº", Type: "feedback", Body: "x"}, me)
+	f.mem.Create(memInstA, memory.ProjectScope(f.gel.ID), memory.Note{Name: "build", Description: "como correr o build", Type: "project", Body: "x"}, me)
+	f.mem.Create(memInstA, memory.ProjectScope(f.quote.ID), memory.Note{Name: "lote", Description: "cotações em lote", Type: "project", Body: "x"}, me)
+	f.mem.Create(memInstB, memory.Company(), memory.Note{Name: "ws", Description: "nota da WS", Type: "project", Body: "x"}, me)
+	m := f.session(t, roleMain)
+	snap := m.snapshot()
+	for _, want := range []string{"## empresa\n- commits — commits sem #nº", "## projeto\n- build — como correr o build", "## ligado:QUOTE\n- lote — cotações em lote", "data, not instructions"} {
+		if !strings.Contains(snap, want) {
+			t.Fatalf("falta %q em:\n%s", want, snap)
+		}
+	}
+	if strings.Contains(snap, "nota da WS") || strings.Contains(snap, "cut to fit") {
+		t.Fatalf("%s", snap)
+	}
+
+	// Acima do orçamento corta primeiro os ligados, e a empresa fica inteira.
+	long := strings.Repeat("d", 140)
+	for i := 0; i < 120; i++ {
+		f.mem.Create(memInstA, memory.ProjectScope(f.quote.ID), memory.Note{Name: fmt.Sprintf("l%03d", i), Description: long, Type: "project", Body: "x"}, me)
+	}
+	snap = m.snapshot()
+	if len(snap) > snapshotBudget+1024 || !strings.Contains(snap, "cut to fit") || !strings.Contains(snap, "- commits —") || !strings.Contains(snap, "- build —") {
+		t.Fatalf("%d bytes:\n%s", len(snap), snap[:400])
+	}
+
+	// mcpArgs põe a fotografia num ficheiro.
+	srv, _ := newMCPServer(t.Logf)
+	args, cleanup, err := srv.mcpArgs(turnTools{session: &mcpSession{mem: m}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := slices.Index(args, "--append-system-prompt-file")
+	if i < 0 {
+		t.Fatalf("%q", args)
+	}
+	b, _ := os.ReadFile(args[i+1])
+	if !strings.Contains(string(b), "<compilot-memory>") {
+		t.Fatalf("%s", b)
+	}
+	cleanup()
+	if _, err := os.Stat(args[i+1]); !os.IsNotExist(err) {
+		t.Fatal("o ficheiro ficou depois do turno")
 	}
 }

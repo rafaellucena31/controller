@@ -636,13 +636,28 @@ func (m *mcpServer) mcpArgs(tt turnTools) (args []string, cleanup func(), err er
 	f.Close()
 
 	args = []string{"--mcp-config", f.Name(), "--append-system-prompt", prompt}
+	cleanup = func() { release(); os.Remove(f.Name()) }
+	if tt.session != nil && tt.session.mem != nil {
+		// A fotografia da memória vai num ficheiro: pode ter até 12 KB e a
+		// linha de comandos do Windows não passa de 32 767 caracteres.
+		mf, err := os.CreateTemp("", "compilot-memory-*.md")
+		if err != nil {
+			cleanup()
+			return nil, nil, err
+		}
+		mf.WriteString(tt.session.mem.snapshot())
+		mf.Close()
+		args = append(args, "--append-system-prompt-file", mf.Name())
+		prev := cleanup
+		cleanup = func() { prev(); os.Remove(mf.Name()) }
+	}
 	if !tt.connectors {
 		args = append(args, "--strict-mcp-config")
 	}
 	if len(allowed) > 0 {
 		args = append(args, "--allowedTools", strings.Join(allowed, ","))
 	}
-	return args, func() { release(); os.Remove(f.Name()) }, nil
+	return args, cleanup, nil
 }
 
 // RunMCPBridge é o modo --mcp-bridge: liga stdin/stdout ao servidor MCP do hub.

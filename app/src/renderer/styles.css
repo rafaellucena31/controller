@@ -1196,6 +1196,17 @@ button.agents-pill .ag-spin {
   margin: 12px 0;
 }
 
+.cw-memory {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0 0 12px;
+  font-size: 13px;
+}
+.cw-memory input {
+  margin-top: 3px;
+}
+
 .overlay {
   position: fixed;
   inset: 0;

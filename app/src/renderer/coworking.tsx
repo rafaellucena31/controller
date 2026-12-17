@@ -12,6 +12,8 @@ export interface Share {
   title: string;
   engine?: string;
   level: 'full' | 'view';
+  /** «Pode corrigir a memória»: o convidado grava na memória como o dono. */
+  memory_write?: boolean;
   created: string;
   /** Tem as ferramentas de um COMPILOT ligado (esta máquina). */
   online: boolean;
@@ -71,6 +73,7 @@ export function CoworkDialog({
   const others = list.shares.filter((s) => s.session !== session);
   const [password, setPassword] = useState(suggest);
   const [level, setLevel] = useState<Share['level']>('full');
+  const [memWrite, setMemWrite] = useState(false);
   const [busy, setBusy] = useState(false);
   const [another, setAnother] = useState(false);
   // A password dos links criados agora: o hub não a guarda, por isso só se vê aqui.
@@ -83,7 +86,7 @@ export function CoworkDialog({
     if (busy) return;
     setBusy(true);
     try {
-      const s = await client.call<Share>('cowork.create', { session, password, level, ...owner });
+      const s = await client.call<Share>('cowork.create', { session, password, level, memory_write: level === 'full' && memWrite, ...owner });
       setFresh((f) => ({ ...f, [s.id]: password }));
       setPassword(suggest());
       setAnother(false);
@@ -91,6 +94,15 @@ export function CoworkDialog({
       fail(err);
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function setMemory(s: Share, on: boolean) {
+    if (on && !window.confirm('Dar a este link «pode corrigir a memória»?\n\nO que o convidado pedir passa a gravar, alterar e apagar notas da memória deste projeto como tu, sem passar por «Por rever». Fica no histórico com o nome dele. Para alguém de confiança.')) return;
+    try {
+      await client.call('cowork.setMemory', { id: s.id, memory_write: on });
+    } catch (err) {
+      fail(err);
     }
   }
 
@@ -110,7 +122,8 @@ export function CoworkDialog({
           {s.guests.length ? `Ligado agora: ${s.guests.join(', ')}` : 'Ninguém ligado'}
         </span>
         <span className="muted">
-          {s.level === 'view' ? 'só ver' : 'acesso completo'} · criado a {when(s.created)}
+          {s.level === 'view' ? 'só ver' : 'acesso completo'}
+          {s.level === 'full' && s.memory_write ? ' · pode corrigir a memória' : ''} · criado a {when(s.created)}
         </span>
       </div>
       {!own && <div className="cw-share-title">{s.title || 'Conversa'}</div>}
@@ -131,6 +144,11 @@ export function CoworkDialog({
           </button>
         )}
         <div className="spacer" />
+        {own && s.level === 'full' && (
+          <button type="button" className="link" onClick={() => void setMemory(s, !s.memory_write)} title="Com isto, o que o convidado pedir grava na memória como tu; sem isto, fica em «Por rever».">
+            {s.memory_write ? 'tirar «pode corrigir a memória»' : 'dar «pode corrigir a memória»'}
+          </button>
+        )}
         <button type="button" className="danger" onClick={() => void revoke(s)}>
           Revogar
         </button>
@@ -171,6 +189,14 @@ export function CoworkDialog({
                 Só ver a conversa
               </label>
             </div>
+            {level === 'full' && (
+              <label className="check cw-memory">
+                <input type="checkbox" checked={memWrite} onChange={(e) => setMemWrite(e.target.checked)} />
+                <span>
+                  Pode corrigir a memória: o que o convidado pedir grava na memória como tu (para alguém de confiança, como um chefe). Sem isto, lê a memória toda e o que pedir para guardar fica em «Por rever».
+                </span>
+              </label>
+            )}
             <button type="submit" disabled={busy || [...password].length < MIN_PASSWORD}>
               {busy ? 'A criar…' : 'Criar link'}
             </button>

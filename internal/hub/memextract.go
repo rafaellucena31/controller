@@ -61,9 +61,10 @@ func (h *Hub) baseline(inst string) (int, error) {
 }
 
 // guestWrote regista que um convidado escreveu na conversa: a memória
-// automática não grava sozinha nada que tire dela.
-func (h *Hub) guestWrote(inst, session string) {
-	if h.cfg.Memory == nil || inst == "" || session == "" {
+// automática não grava sozinha nada que tire dela. Um convidado com «pode
+// corrigir a memória» conta como o dono.
+func (h *Hub) guestWrote(inst, session string, trusted bool) {
+	if trusted || h.cfg.Memory == nil || inst == "" || session == "" {
 		return
 	}
 	if err := h.cfg.Memory.MarkGuest(inst, session); err != nil {

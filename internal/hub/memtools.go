@@ -74,14 +74,20 @@ type memSession struct {
 type guestMark struct {
 	by       string // o dispositivo do convidado
 	readonly bool   // pediu em «Só leitura» ou «Plan mode»: lê e não propõe
+	trusted  bool   // o link tem «pode corrigir a memória»: grava como o dono
 }
 
-func guestOf(req ChatRequest) guestMark { return guestMark{by: req.by, readonly: req.guestRO} }
+func guestOf(req ChatRequest) guestMark {
+	return guestMark{by: req.by, readonly: req.guestRO, trusted: req.guestTrusted}
+}
 
 // rank: quanto mais alto, mais restringe.
 func (g guestMark) rank() int {
-	if g.readonly {
+	switch {
+	case g.readonly:
 		return 2
+	case g.trusted:
+		return 0
 	}
 	return 1
 }
@@ -165,6 +171,9 @@ func (m *memSession) effectiveLocked() string {
 	}
 	if m.guest.readonly || r == roleRead {
 		return roleRead
+	}
+	if m.guest.trusted {
+		return r // como o dono; o nome dele fica na origem
 	}
 	return roleGuest
 }

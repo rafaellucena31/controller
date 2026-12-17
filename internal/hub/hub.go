@@ -289,6 +289,7 @@ func (h *Hub) ServeConn(c net.Conn) {
 	lc.Handle("cowork.create", with(func(inst string, data []byte) ([]byte, error) { return h.coworkCreate(lc, inst, data) }))
 	lc.Handle("cowork.attach", with(func(inst string, data []byte) ([]byte, error) { return h.coworkAttach(lc, inst, data) }))
 	lc.Handle("cowork.revoke", with(h.coworkRevoke))
+	lc.Handle("cowork.setMemory", with(h.coworkSetMemory))
 	lc.Handle("cowork.watch", func(ctx context.Context, _ []byte, stream func([]byte) error) ([]byte, error) {
 		return h.coworkWatch(ctx, pr.Instance(), stream)
 	})
@@ -737,6 +738,8 @@ type ChatRequest struct {
 	wait time.Duration
 	// guestRO: o convidado pediu em «Só leitura» ou «Plan mode».
 	guestRO bool
+	// guestTrusted: o link do convidado tem «pode corrigir a memória».
+	guestTrusted bool
 }
 
 // maxPrefix é o tamanho máximo do prefixo dos títulos, em caracteres.
@@ -925,7 +928,7 @@ func (h *Hub) chat(ctx context.Context, lc *link.Conn, inst string, req ChatRequ
 	sess.mem = h.newMemSession(p, memID, "claude", memRole(req, t.PermissionMode), initial)
 	if req.by != "" {
 		sess.mem.taint(guestOf(req), "")
-		h.guestWrote(p.Instance, req.Session)
+		h.guestWrote(p.Instance, req.Session, req.guestTrusted)
 	}
 	run.mem.Store(sess.mem)
 	args, cleanup, names, err := h.turnArgs(tctx, lc, req.Scope, p.Dir, sess, run.emit, t.PermissionMode)
@@ -1065,7 +1068,8 @@ type InjectRequest struct {
 	Prompt      string       `json:"prompt"`
 	Attachments []Attachment `json:"attachments,omitempty"`
 
-	by string // o dispositivo, se veio por um link de coworking
+	by      string // o dispositivo, se veio por um link de coworking
+	trusted bool   // e o link tem «pode corrigir a memória»
 }
 
 // chatInject entrega uma mensagem ao turno em curso, como na CLI interativa:
@@ -1088,8 +1092,8 @@ func (h *Hub) injectTurn(inst string, req InjectRequest) ([]byte, error) {
 		lv.announce(req.Prompt, req.by)
 		uuid := NewSessionID()
 		if req.by != "" {
-			lv.tools.mem.taint(guestMark{by: req.by}, uuid)
-			h.guestWrote(inst, req.Session)
+			lv.tools.mem.taint(guestMark{by: req.by, trusted: req.trusted}, uuid)
+			h.guestWrote(inst, req.Session, req.trusted)
 		}
 		if err := lv.send(req.Prompt, req.Attachments, uuid); err != nil {
 			lv.tools.mem.unsent(uuid)
@@ -1107,8 +1111,8 @@ func (h *Hub) injectTurn(inst string, req InjectRequest) ([]byte, error) {
 	if req.by != "" && rt.run != nil {
 		// A mensagem do convidado entra no turno do dono: a memória fica
 		// restringida até esse turno acabar.
-		rt.run.mem.Load().taint(guestMark{by: req.by}, "")
-		h.guestWrote(inst, req.Session)
+		rt.run.mem.Load().taint(guestMark{by: req.by, trusted: req.trusted}, "")
+		h.guestWrote(inst, req.Session, req.trusted)
 	}
 	if err := rt.inbox.Send(req.Prompt, req.Attachments); err != nil {
 		if errors.Is(err, ErrInboxClosed) {

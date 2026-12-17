@@ -182,7 +182,7 @@ func TestGuestBlocksAutoSave(t *testing.T) {
 	cand := candidate{Scope: "project", Action: "create", Name: "sql", Description: "d", Type: "project", Body: "b", Quote: "a base de dados de testes fica no servidor SQL02", Confidence: "high"}
 	f.st.TouchSession("s-fork", f.gel.ID, "fork")
 	f.st.SetSessionFork("s-fork", memInstA, "s-gel", 1)
-	f.h.guestWrote(memInstA, "s-gel")
+	f.h.guestWrote(memInstA, "s-gel", false)
 	for _, id := range []string{"s-gel", "s-fork"} {
 		s, _ := f.st.Session(id)
 		job := extractJob{Inst: memInstA, Project: f.gel, Session: s, Msgs: msgs, To: 1}
@@ -203,5 +203,66 @@ func TestGuestBlocksAutoSave(t *testing.T) {
 	f.h.forgetGuest(memInstA, "s-gel")
 	if f.mem.HasGuest(memInstA, "s-gel") {
 		t.Fatal("a marca ficou")
+	}
+}
+
+// «Pode corrigir a memória»: o convidado grava como o dono, com o nome dele
+// na origem, e a conversa não fica marcada. Um convidado sem a opção na
+// mesma conversa volta a restringir.
+func TestTrustedGuest(t *testing.T) {
+	f := newMemFixture(t)
+	m := f.session(t, roleMain)
+	m.taint(guestMark{by: "chefe", trusted: true}, "")
+	if r := roleOf(m); r != roleMain {
+		t.Fatalf("papel do chefe: %q", r)
+	}
+	if text, isErr := callMem(t, m, "memory_write", map[string]any{"scope": "projeto", "name": "deploy", "description": "d", "type": "project", "body": "b"}); isErr || !strings.Contains(text, "saved") {
+		t.Fatalf("gravar: %s", text)
+	}
+	hist, _ := f.mem.Journal(memInstA, memory.Filter{Name: "deploy"})
+	if len(hist) != 1 || hist[0].Origin.By != "chefe" {
+		t.Fatalf("origem: %+v", hist)
+	}
+	if text := m.describeEntry(memory.ProjectScope(f.gel.ID), hist[0]); !strings.Contains(text, "coworking guest chefe") {
+		t.Fatalf("histórico: %s", text)
+	}
+	f.h.guestWrote(memInstA, "s-gel", true)
+	if f.mem.HasGuest(memInstA, "s-gel") {
+		t.Fatal("o chefe marcou a conversa")
+	}
+	m.taint(guestMark{by: "estagiário"}, "")
+	if r := roleOf(m); r != roleGuest {
+		t.Fatalf("com outro convidado: %q", r)
+	}
+	ro := f.session(t, roleMain)
+	ro.taint(guestMark{by: "chefe", trusted: true, readonly: true}, "")
+	if r := roleOf(ro); r != roleRead {
+		t.Fatalf("chefe em só leitura: %q", r)
+	}
+}
+
+// A opção liga-se ao criar o link, muda-se depois e sobrevive a um reinício.
+func TestCoworkMemoryWrite(t *testing.T) {
+	r := newCoworkRig(t, &fakeBackend{})
+	own := r.owner(t.TempDir())
+	s := r.session(own)
+	inf := r.create(own, s.ID, ShareFull)
+	if inf.MemoryWrite {
+		t.Fatal("ligada por omissão")
+	}
+	var got ShareInfo
+	if err := call(t, own, "cowork.setMemory", map[string]any{"id": inf.ID, "memory_write": true}, &got, nil); err != nil || !got.MemoryWrite {
+		t.Fatalf("ligar: %+v %v", got, err)
+	}
+	r.h = r.newHub(&fakeBackend{})
+	r.h.StartCowork()
+	sh := r.h.shareOf(inf.ID, cwInst)
+	if sh == nil || !r.h.trusted(sh) {
+		t.Fatal("não sobreviveu ao reinício")
+	}
+	own2 := r.owner(t.TempDir())
+	var fresh ShareInfo
+	if err := call(t, own2, "cowork.create", map[string]any{"session": s.ID, "password": cwPass, "level": ShareFull, "memory_write": true}, &fresh, nil); err != nil || !fresh.MemoryWrite {
+		t.Fatalf("ao criar: %+v %v", fresh, err)
 	}
 }

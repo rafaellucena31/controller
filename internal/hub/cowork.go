@@ -62,6 +62,9 @@ type Share struct {
 	Instance string    `json:"instance,omitempty"`
 	Level    string    `json:"level"`
 	Created  time.Time `json:"created"`
+	// MemoryWrite: «pode corrigir a memória». O convidado grava na memória
+	// como o dono (alguém de confiança, um chefe); sem isto, só propõe.
+	MemoryWrite bool `json:"memory_write,omitempty"`
 }
 
 // ShareOwner é o que o COMPILOT do dono dá a um link enquanto está ligado: os
@@ -93,6 +96,8 @@ type ShareInfo struct {
 	Engine  string    `json:"engine,omitempty"`
 	Level   string    `json:"level"`
 	Created time.Time `json:"created"`
+	// MemoryWrite: «pode corrigir a memória».
+	MemoryWrite bool `json:"memory_write"`
 	// Online: o link tem as ferramentas de um COMPILOT ligado.
 	Online bool `json:"online"`
 	// Guests são os dispositivos ligados agora pelo link.
@@ -260,6 +265,7 @@ func (h *Hub) shareInfo(s *share) ShareInfo {
 	}
 	_, _, inf.Online = h.cowork.gate(s)
 	h.cowork.mu.Lock()
+	inf.MemoryWrite = s.MemoryWrite
 	for g := range s.guests {
 		if g.in {
 			inf.Guests = append(inf.Guests, g.device)
@@ -329,9 +335,10 @@ func (h *Hub) shareOf(id, inst string) *share {
 // coworkCreate cria um link para uma conversa da instância.
 func (h *Hub) coworkCreate(lc *link.Conn, inst string, data []byte) ([]byte, error) {
 	var req struct {
-		Session  string `json:"session"`
-		Password string `json:"password"`
-		Level    string `json:"level"`
+		Session     string `json:"session"`
+		Password    string `json:"password"`
+		Level       string `json:"level"`
+		MemoryWrite bool   `json:"memory_write"`
 		ShareOwner
 	}
 	if err := decode(data, &req); err != nil {
@@ -369,7 +376,7 @@ func (h *Hub) coworkCreate(lc *link.Conn, inst string, data []byte) ([]byte, err
 	rand.Read(sec[:])
 	x := Share{
 		ID: hex.EncodeToString(id[:]), Secret: base64.RawURLEncoding.EncodeToString(sec[:]),
-		Session: s.ID, Instance: inst, Level: req.Level, Created: time.Now(),
+		Session: s.ID, Instance: inst, Level: req.Level, Created: time.Now(), MemoryWrite: req.MemoryWrite,
 	}
 	x.Key = secure.DeriveShareKey(req.Password, x.Secret)
 	sh, err := h.openShare(x, lc, req.ShareOwner)
@@ -436,6 +443,39 @@ func (h *Hub) coworkRevoke(inst string, data []byte) ([]byte, error) {
 	}
 	h.cfg.Log.Printf("coworking: link %s revogado: sessão=%s", shortInstance(s.ID), s.Session)
 	return reply(map[string]bool{"revoked": true})
+}
+
+// coworkSetMemory liga ou desliga «pode corrigir a memória» num link. Vale
+// para os pedidos seguintes do convidado.
+func (h *Hub) coworkSetMemory(inst string, data []byte) ([]byte, error) {
+	var req struct {
+		ID          string `json:"id"`
+		MemoryWrite bool   `json:"memory_write"`
+	}
+	if err := decode(data, &req); err != nil {
+		return nil, err
+	}
+	s := h.shareOf(req.ID, inst)
+	if s == nil {
+		return nil, errors.New("link desconhecido")
+	}
+	h.cowork.mu.Lock()
+	s.MemoryWrite = req.MemoryWrite
+	err := h.saveShares()
+	h.cowork.mu.Unlock()
+	if err != nil {
+		return nil, fmt.Errorf("gravar o link: %w", err)
+	}
+	h.cowork.bump()
+	h.cfg.Log.Printf("coworking: link %s: pode corrigir a memória = %v", shortInstance(s.ID), req.MemoryWrite)
+	return reply(h.shareInfo(s))
+}
+
+// trusted diz se o convidado deste link pode corrigir a memória.
+func (h *Hub) trusted(s *share) bool {
+	h.cowork.mu.Lock()
+	defer h.cowork.mu.Unlock()
+	return s.MemoryWrite
 }
 
 // dropShare acaba com um link: deixa de atender e corta quem estiver ligado.

@@ -401,6 +401,7 @@ func (g *guest) send(data []byte) ([]byte, error) {
 	req := ChatRequest{
 		Project: p.ID, Session: s.ID, Prompt: in.Prompt, Model: orElse(in.Model, give.Model), Effort: orElse(in.Effort, give.Effort),
 		Attachments: in.Attachments, Detach: true, by: g.device, wait: guestWait,
+		guestTrusted: g.h.trusted(g.s),
 	}
 	switch in.Mode {
 	case "", "bypassPermissions":
@@ -454,7 +455,7 @@ func (g *guest) inject(data []byte) ([]byte, error) {
 	if err := decode(data, &in); err != nil {
 		return nil, err
 	}
-	in.Session, in.by = g.s.Session, g.device
+	in.Session, in.by, in.trusted = g.s.Session, g.device, g.h.trusted(g.s)
 	return g.h.injectTurn(g.s.Instance, in)
 }
 

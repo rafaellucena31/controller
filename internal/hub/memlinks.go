@@ -52,6 +52,21 @@ func (s *Store) SetProjectMemory(id, instance string, from []string) ([]string, 
 
 // SetSessionMemory muda os projetos cuja memória uma conversa lê. nil volta
 // a seguir o projeto; uma lista vazia é "nenhum".
+// SetSessionFork regista de onde nasceu uma conversa feita por fork.
+func (s *Store) SetSessionFork(id, instance, from string, at int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.refresh()
+	for i := range s.data.Sessions {
+		x := &s.data.Sessions[i]
+		if x.ID == id && s.inInstance(x.Project, instance) {
+			x.ForkOf, x.ForkAt = from, at
+			return s.save()
+		}
+	}
+	return errors.New("sessão desconhecida")
+}
+
 func (s *Store) SetSessionMemory(id, instance string, from *[]string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

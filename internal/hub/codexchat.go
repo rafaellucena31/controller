@@ -342,6 +342,11 @@ func (h *Hub) codexTurn(tctx context.Context, cli *CodexCLI, run *turnRun, p Pro
 			msgs = append(msgs, Message{Role: "assistant", Text: said})
 		}
 		h.codexAppend(id, msgs...)
+		// O uso da conta do Codex está no registo da conversa.
+		if th == "" && s != nil {
+			th = s.Thread
+		}
+		h.accounts.seeCodexThread(th)
 	}
 
 	outcome := "ok"

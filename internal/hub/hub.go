@@ -63,6 +63,9 @@ type Config struct {
 	// Memory é a memória entre conversas (notas da empresa e dos projetos).
 	// nil = desligada (o hub sem --memory).
 	Memory *memory.Store
+	// MemoryExtract permite a memória automática (fase 2), que cada instância
+	// liga nas suas definições.
+	MemoryExtract bool
 }
 
 // Hub serve ligações de agents.
@@ -80,6 +83,7 @@ type Hub struct {
 	finished    map[string]*turnRun     // sessão -> pedido acabado há pouco, à espera de quem o retome
 	live        map[string]*liveSession // sessão -> processo vivo (controlo remoto)
 	arts        *artifactCache
+	accounts    *accounts // o último uso visto das contas do Claude e do Codex
 	cowork      *cowork // links de coworking
 }
 
@@ -119,7 +123,7 @@ func New(cfg Config) *Hub {
 	if cfg.Lockout <= 0 {
 		cfg.Lockout = 10 * time.Minute
 	}
-	return &Hub{cfg: cfg, running: map[string]runningTurn{}, finished: map[string]*turnRun{}, live: map[string]*liveSession{}, cowork: newCowork(), arts: newArtifactCache(filepath.Join(cfg.Store.dir, "artifacts"))}
+	return &Hub{cfg: cfg, running: map[string]runningTurn{}, finished: map[string]*turnRun{}, live: map[string]*liveSession{}, cowork: newCowork(), arts: newArtifactCache(filepath.Join(cfg.Store.dir, "artifacts")), accounts: newAccounts(filepath.Join(cfg.Store.dir, "usage-accounts.json"))}
 }
 
 // Serve aceita ligações de ln até ele fechar.
@@ -588,6 +592,7 @@ func (h *Hub) sessionDelete(inst string, data []byte) ([]byte, error) {
 	if s.Engine == EngineCodex {
 		h.codexForget(s)
 	}
+	h.forgetReading(inst, s.ID)
 	h.cfg.Log.Printf("conversa removida: projeto=%s sessão=%s", p.Name, s.ID)
 	return reply(map[string]bool{"deleted": true})
 }
@@ -638,6 +643,7 @@ func (h *Hub) projectDelete(inst string, data []byte) ([]byte, error) {
 		if s.Engine == EngineCodex {
 			h.codexForget(s)
 		}
+		h.forgetReading(inst, s.ID)
 	}
 	if managed {
 		os.RemoveAll(p.Dir)
@@ -867,10 +873,14 @@ func (h *Hub) chat(ctx context.Context, lc *link.Conn, inst string, req ChatRequ
 	// provisório, que depois fica ligado ao definitivo no diário.
 	newSession := existing == nil || req.Fork
 	memID, initial := t.SessionID, req.MemoryFrom
+	forkAt := 0
 	if req.Fork {
 		memID = "fork-" + run.id
 		if initial == nil {
 			initial = existing.MemoryFrom
+		}
+		if before, err := History(p.Dir, existing.ID); err == nil {
+			forkAt = len(before)
 		}
 	}
 	sess.mem = h.newMemSession(p, memID, "claude", memRole(req, t.PermissionMode), initial)
@@ -900,6 +910,7 @@ func (h *Hub) chat(ctx context.Context, lc *link.Conn, inst string, req ChatRequ
 		watch := &artifactWatcher{cache: h.arts, dir: t.Dir, log: h.cfg.Log.Printf}
 		res, err := h.cfg.Backend.Run(tctx, t, func(ev []byte) {
 			watch.see(ev)
+			h.accounts.seeClaude(ev)
 			run.emit(ev)
 		})
 		sess.endCopies()
@@ -913,6 +924,11 @@ func (h *Hub) chat(ctx context.Context, lc *link.Conn, inst string, req ChatRequ
 		}
 		if newSession {
 			h.settleMemory(inst, memID, res.SessionID, initial)
+		}
+		if req.Fork && res.SessionID != existing.ID {
+			if err := h.cfg.Store.SetSessionFork(res.SessionID, inst, existing.ID, forkAt); err != nil {
+				h.cfg.Log.Printf("gravar o fork: %v", err)
+			}
 		}
 		h.cfg.Log.Printf("turno: projeto=%s sessão=%s modelo=%s esforço=%s modo=%s anexos=%d fork=%v dur=%s erro=%v", p.Name, res.SessionID, orDefault(t.Model), orDefault(t.Effort), t.PermissionMode, len(t.Attachments), t.Fork, time.Since(start).Round(time.Millisecond), res.IsError)
 		out, err := reply(res)

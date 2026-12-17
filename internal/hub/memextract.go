@@ -1,0 +1,159 @@
+package hub
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/rafaellucena31/controller/internal/memory"
+)
+
+// Fase 2 da memória: ler as conversas paradas e tirar delas o que o modelo se
+// esqueceu de guardar. Este ficheiro tem as definições por instância, o
+// estado de leitura de cada conversa e a linha de base.
+
+var errNoExtract = errors.New("este hub não permite a memória automática (arranque-o com --memory-extract)")
+
+// conversationText lê as mensagens de texto (utilizador e assistente) de uma
+// conversa, do Claude Code ou do Codex.
+func (h *Hub) conversationText(s Session, p Project) ([]Message, error) {
+	if s.Engine == EngineCodex {
+		return h.codexHistory(s.ID)
+	}
+	return History(p.Dir, s.ID)
+}
+
+// cursorAt é o cursor depois das primeiras n mensagens.
+func cursorAt(msgs []Message, n int) memory.Cursor {
+	n = min(n, len(msgs))
+	parts := make([][2]string, n)
+	for i := range n {
+		parts[i] = [2]string{msgs[i].Role, msgs[i].Text}
+	}
+	return memory.Cursor{Messages: n, Hash: memory.HashMessages(parts)}
+}
+
+// baseline marca o fim de cada conversa da instância que ainda não tem
+// estado: o que já lá está é passado (só o botão o lê); a extração
+// automática só lê o que vier depois.
+func (h *Hub) baseline(inst string) (int, error) {
+	n := 0
+	for _, p := range h.cfg.Store.Projects(inst) {
+		for _, s := range h.cfg.Store.Sessions(p.ID) {
+			if _, ok, err := h.cfg.Memory.SessionState(inst, s.ID); err != nil || ok {
+				continue
+			}
+			msgs, err := h.conversationText(s, p)
+			if err != nil {
+				h.cfg.Log.Printf("memória: ler a conversa %s para a linha de base: %v", s.ID, err)
+				continue
+			}
+			c := cursorAt(msgs, len(msgs))
+			st := memory.SessionState{Session: s.ID, Project: p.ID, Cursor: c, Baseline: &c}
+			if err := h.cfg.Memory.PutSessionState(inst, st); err != nil {
+				return n, err
+			}
+			n++
+		}
+	}
+	return n, nil
+}
+
+// forgetReading apaga o estado de leitura de uma conversa que foi apagada.
+func (h *Hub) forgetReading(inst, session string) {
+	if h.cfg.Memory == nil || inst == "" {
+		return
+	}
+	if err := h.cfg.Memory.DeleteSessionState(inst, session); err != nil {
+		h.cfg.Log.Printf("memória: esquecer a leitura de %s: %v", session, err)
+	}
+}
+
+// extractInfo é a resposta de memory.config.get e memory.config.set.
+type extractInfo struct {
+	Allowed  bool                 `json:"allowed"` // o hub arrancou com --memory-extract
+	Config   memory.ExtractConfig `json:"config"`
+	Today    memory.DayUsage      `json:"today"`
+	Accounts []AccountUsage       `json:"accounts"`
+	Codex    bool                 `json:"codex"` // o hub tem o Codex
+}
+
+func (h *Hub) extractInfo(inst string, c memory.ExtractConfig) ([]byte, error) {
+	today, err := h.cfg.Memory.UsageToday(inst)
+	if err != nil {
+		return nil, err
+	}
+	return reply(extractInfo{Allowed: h.cfg.MemoryExtract, Config: c, Today: today, Accounts: h.accounts.list(), Codex: h.cfg.Codex != nil})
+}
+
+func (h *Hub) memConfigGet(inst string, _ []byte) ([]byte, error) {
+	if _, err := h.memScope(inst, ""); err != nil {
+		return nil, err
+	}
+	c, err := h.cfg.Memory.ExtractConfig(inst)
+	if err != nil {
+		return nil, err
+	}
+	return h.extractInfo(inst, c)
+}
+
+func (h *Hub) memConfigSet(inst string, data []byte) ([]byte, error) {
+	var c memory.ExtractConfig
+	if err := decode(data, &c); err != nil {
+		return nil, err
+	}
+	if _, err := h.memScope(inst, ""); err != nil {
+		return nil, err
+	}
+	if c.Enabled && !h.cfg.MemoryExtract {
+		return nil, errNoExtract
+	}
+	if err := h.checkExtractEngines(c); err != nil {
+		return nil, err
+	}
+	c, turnedOn, err := h.cfg.Memory.SetExtractConfig(inst, c)
+	if err != nil {
+		return nil, err
+	}
+	if turnedOn {
+		n, err := h.baseline(inst)
+		if err != nil {
+			return nil, err
+		}
+		h.cfg.Log.Printf("memória automática ligada na instância %s: linha de base em %d conversa(s)", shortInstance(inst), n)
+	}
+	return h.extractInfo(inst, c)
+}
+
+// checkExtractEngines confere os modelos e os esforços escolhidos.
+func (h *Hub) checkExtractEngines(c memory.ExtractConfig) error {
+	if c.ClaudeModel != "" && !modelRe.MatchString(c.ClaudeModel) {
+		return errors.New("modelo do Claude inválido")
+	}
+	if c.ClaudeEffort != "" && !efforts[c.ClaudeEffort] {
+		return errors.New("esforço do Claude inválido: use low, medium, high, xhigh ou max")
+	}
+	usesCodex := c.Engine != memory.ExtractClaude
+	if usesCodex && h.cfg.Codex == nil {
+		return errors.New("este hub não tem o Codex (arranque-o com --codex)")
+	}
+	if c.CodexModel != "" && !codexModelRe.MatchString(c.CodexModel) {
+		return errors.New("modelo do Codex inválido")
+	}
+	if c.CodexEffort != "" && !codexEffortRe.MatchString(c.CodexEffort) {
+		return errors.New("esforço do Codex inválido")
+	}
+	if usesCodex && (c.CodexModel != "" || c.CodexEffort != "") {
+		cli := h.cfg.Codex
+		model := c.CodexModel
+		if model == "" {
+			model = cli.Model
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		if msg := (&codexRunner{cli: *cli, models: cli.Models(ctx)}).check(codexCall{Model: model, Effort: c.CodexEffort}); msg != "" {
+			return errors.New(codexCheckPT(msg))
+		}
+	}
+	return nil
+}

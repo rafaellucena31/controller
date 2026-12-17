@@ -206,18 +206,9 @@ func clip(s string, n int) string {
 }
 
 // removeClaudeSession apaga o ficheiro da conversa que o Claude Code guardou
-// para um turno interno do hub (a pasta do projeto segue a regra do Claude
-// Code: o caminho com tudo o que não é letra ou dígito trocado por '-').
+// para um turno interno do hub.
 func removeClaudeSession(dir, sessionID string) {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return
+	if home, err := os.UserHomeDir(); err == nil {
+		os.Remove(filepath.Join(home, ".claude", "projects", encodeDir(dir), sessionID+".jsonl"))
 	}
-	san := strings.Map(func(r rune) rune {
-		if r < 128 && (r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9') {
-			return r
-		}
-		return '-'
-	}, dir)
-	os.Remove(filepath.Join(home, ".claude", "projects", san, sessionID+".jsonl"))
 }

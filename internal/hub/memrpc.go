@@ -34,6 +34,8 @@ func (h *Hub) registerMemory(lc *link.Conn, with func(fn func(string, []byte) ([
 	lc.Handle("memory.review.acceptAll", with(h.memReviewAcceptAll))
 	lc.Handle("memory.review.reject", with(h.memReviewReject))
 	lc.Handle("memory.correct", with(h.memCorrect))
+	lc.Handle("memory.config.get", with(h.memConfigGet))
+	lc.Handle("memory.config.set", with(h.memConfigSet))
 }
 
 // memScope traduz o projeto pedido ("" = empresa), só se for da instância.

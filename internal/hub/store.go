@@ -49,6 +49,11 @@ type Session struct {
 	// MemoryFrom, se não for nil, substitui a lista de memórias ligadas do
 	// projeto nesta conversa ([] = nenhuma). nil = segue o projeto.
 	MemoryFrom *[]string `json:"memory_from,omitempty"`
+	// ForkOf é a conversa de onde esta nasceu por fork, e ForkAt quantas
+	// mensagens de texto ela tinha nesse momento: a leitura da memória
+	// começa aí, porque o que está antes já foi lido na original.
+	ForkOf string `json:"fork_of,omitempty"`
+	ForkAt int    `json:"fork_at,omitempty"`
 	// Running só existe em session.list (nunca no índice): a conversa tem um
 	// pedido a correr no hub que pode ser retomado com chat.attach.
 	Running *RunInfo `json:"running,omitempty"`

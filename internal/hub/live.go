@@ -390,6 +390,7 @@ func (lv *liveSession) read() {
 	for {
 		line, err := r.ReadBytes('\n')
 		if line = bytes.TrimSpace(line); len(line) > 0 {
+			lv.h.accounts.seeClaude(line)
 			lv.event(line)
 		}
 		if err != nil {

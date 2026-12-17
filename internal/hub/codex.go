@@ -556,6 +556,9 @@ func (c CodexCLI) exec(ctx context.Context, m *mcpServer, x codexExec, onLine fu
 // EngineCodex é o motor das conversas com o Codex (Session.Engine).
 const EngineCodex = "codex"
 
+// EngineClaude é o Claude Code (o motor por omissão).
+const EngineClaude = "claude"
+
 // tomlString escreve s como string TOML (as aspas simples não têm escapes,
 // por isso servem para caminhos do Windows).
 func tomlString(s string) string {

@@ -46,6 +46,7 @@ func main() {
 	importSession := flag.String("import-session", "", "copia uma conversa local do Claude Code (ficheiro .jsonl ou id da sessão) para um projeto e sai; precisa de --project e --instance")
 	importProject := flag.String("project", "", "com --import-session e --import-memory: projeto de destino (id ou nome)")
 	memoryOn := flag.Bool("memory", false, "memória entre conversas: notas da empresa (instância) e dos projetos, guardadas no hub e dadas ao Claude e ao Codex")
+	memoryExtract := flag.Bool("memory-extract", false, "com --memory, permite a memória automática: o hub lê as conversas paradas e guarda o que o modelo se esqueceu (cada instância liga-a nas Definições do COMPILOT)")
 	autoMemory := flag.Bool("claude-auto-memory", false, "com --memory, deixa ligada a memória automática do próprio Claude Code (só para migrar: importar e aprovar as notas antigas antes de a desligar)")
 	importMemory := flag.String("import-memory", "", "propõe as notas de uma pasta de memória (por exemplo a do Claude Code) para \"Por rever\" e sai; precisa de --instance; com --project vão para esse projeto, senão para a empresa. Pode correr com o hub ligado e ser repetido")
 	importTitle := flag.String("title", "", "com --import-session: título da conversa (omissão: o primeiro pedido)")
@@ -207,7 +208,13 @@ func main() {
 			logger.Fatal(err)
 		}
 		cfg.Memory = mem
+		cfg.MemoryExtract = *memoryExtract
 		logger.Printf("memória entre conversas ligada (%s)", filepath.Join(*stateDir, "memory"))
+		if *memoryExtract {
+			logger.Printf("memória automática permitida: cada instância liga-a nas Definições do COMPILOT")
+		}
+	} else if *memoryExtract {
+		logger.Fatal("--memory-extract precisa de --memory")
 	}
 	if *tunnelOn {
 		pol := tunnel.DefaultPolicy()

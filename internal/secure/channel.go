@@ -57,13 +57,39 @@ func Client(c net.Conn, psk []byte) (*Conn, error) { return handshake(c, psk, tr
 // Server faz o handshake como respondedor.
 func Server(c net.Conn, psk []byte) (*Conn, error) { return handshake(c, psk, false) }
 
-// handshake usa Noise NNpsk0: ambos os lados provam conhecer a PSK, e as
-// chaves de sessão vêm de pares efémeros X25519 (forward secrecy).
-func handshake(c net.Conn, psk []byte, initiator bool) (*Conn, error) {
+// ServerAny faz o handshake como respondedor com a primeira de várias
+// chaves que abra a mensagem do iniciador, e diz qual foi. Experimentar uma
+// chave não custa um DH (o efémero do respondedor só nasce na resposta).
+func ServerAny(c net.Conn, psks [][]byte) (*Conn, int, error) {
+	in, err := readRecord(c)
+	if err != nil {
+		return nil, -1, err
+	}
+	for i, psk := range psks {
+		hs, err := newHandshake(psk, false)
+		if err != nil {
+			return nil, -1, err
+		}
+		if _, _, _, err := hs.ReadMessage(nil, in); err != nil {
+			continue
+		}
+		msg, cs1, cs2, err := hs.WriteMessage(nil, nil)
+		if err != nil {
+			return nil, -1, err
+		}
+		if err := writeRecord(c, msg); err != nil {
+			return nil, -1, err
+		}
+		return &Conn{raw: c, MaxMessage: DefaultMaxMessage, enc: cs2, dec: cs1}, i, nil
+	}
+	return nil, -1, ErrAuth
+}
+
+func newHandshake(psk []byte, initiator bool) (*noise.HandshakeState, error) {
 	if len(psk) != 32 {
 		return nil, fmt.Errorf("psk deve ter 32 bytes")
 	}
-	hs, err := noise.NewHandshakeState(noise.Config{
+	return noise.NewHandshakeState(noise.Config{
 		CipherSuite:           suite,
 		Random:                rand.Reader,
 		Pattern:               noise.HandshakeNN,
@@ -72,6 +98,12 @@ func handshake(c net.Conn, psk []byte, initiator bool) (*Conn, error) {
 		PresharedKey:          psk,
 		PresharedKeyPlacement: 0,
 	})
+}
+
+// handshake usa Noise NNpsk0: ambos os lados provam conhecer a PSK, e as
+// chaves de sessão vêm de pares efémeros X25519 (forward secrecy).
+func handshake(c net.Conn, psk []byte, initiator bool) (*Conn, error) {
+	hs, err := newHandshake(psk, initiator)
 	if err != nil {
 		return nil, err
 	}
@@ -124,17 +156,33 @@ func isReset(err error) bool {
 }
 
 // WriteMessage cifra p e envia-o, partido em registos de até 64 KiB.
-func (c *Conn) WriteMessage(p []byte) error {
+func (c *Conn) WriteMessage(p []byte) error { return c.WriteMessageV(p) }
+
+// WriteMessageV envia como uma só mensagem as partes juntas, sem as copiar
+// para um bloco único.
+func (c *Conn) WriteMessageV(parts ...[]byte) error {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
+	left := 0
+	for _, p := range parts {
+		left += len(p)
+	}
 	plain := make([]byte, 0, maxChunk+1)
 	out := make([]byte, 0, maxRecord)
 	for {
-		n, more := len(p), byte(0)
+		n, more := left, byte(0)
 		if n > maxChunk {
 			n, more = maxChunk, 1
 		}
-		plain = append(append(plain[:0], more), p[:n]...)
+		plain = append(plain[:0], more)
+		for len(plain)-1 < n {
+			k := min(n-(len(plain)-1), len(parts[0]))
+			plain = append(plain, parts[0][:k]...)
+			if parts[0] = parts[0][k:]; len(parts[0]) == 0 {
+				parts = parts[1:]
+			}
+		}
+		left -= n
 		ct, err := c.enc.Encrypt(out[:0], nil, plain)
 		if err != nil {
 			return err
@@ -142,7 +190,6 @@ func (c *Conn) WriteMessage(p []byte) error {
 		if err := writeRecord(c.raw, ct); err != nil {
 			return err
 		}
-		p = p[n:]
 		if more == 0 {
 			return nil
 		}
@@ -151,7 +198,14 @@ func (c *Conn) WriteMessage(p []byte) error {
 
 // ReadMessage lê e decifra uma mensagem completa. Qualquer adulteração
 // ou reordenação faz a decifra falhar.
-func (c *Conn) ReadMessage() ([]byte, error) {
+func (c *Conn) ReadMessage() ([]byte, error) { return c.ReadMessageCharged(nil) }
+
+// ReadMessageCharged é ReadMessage com charge chamado antes de cada vez que
+// a mensagem cresce, com os bytes que vai reservar a mais: no fim, a soma é
+// a capacidade da mensagem devolvida. Serve para descontar a memória de um
+// orçamento. Um erro de charge acaba a leitura (a mensagem fica a meio e a
+// ligação deixa de servir).
+func (c *Conn) ReadMessageCharged(charge func(n int) error) ([]byte, error) {
 	c.rmu.Lock()
 	defer c.rmu.Unlock()
 	if c.unread != nil {
@@ -171,6 +225,20 @@ func (c *Conn) ReadMessage() ([]byte, error) {
 		}
 		if len(pt) < 1 {
 			return nil, errors.New("registo vazio")
+		}
+		if len(msg)+len(pt)-1 > c.MaxMessage {
+			return nil, fmt.Errorf("mensagem excede %d bytes", c.MaxMessage)
+		}
+		if need := len(msg) + len(pt) - 1; need > cap(msg) {
+			grow := max(need, min(2*cap(msg), c.MaxMessage))
+			if charge != nil {
+				if err := charge(grow - cap(msg)); err != nil {
+					return nil, err
+				}
+			}
+			m := make([]byte, len(msg), grow)
+			copy(m, msg)
+			msg = m
 		}
 		msg = append(msg, pt[1:]...)
 		if len(msg) > c.MaxMessage {

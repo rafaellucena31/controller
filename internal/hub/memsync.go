@@ -71,7 +71,7 @@ var (
 	// passa pelo túnel cifrado, com a chave do token do relay, e o hub só
 	// tem o token do seu.
 	errOtherRelay = errors.New("é de outro relay: a ligação cifrada precisa do token desse relay, e este hub só tem o do seu")
-	errTooMuch       = errors.New("as notas a partilhar passam do limite")
+	errTooMuch    = errors.New("as notas a partilhar passam do limite")
 )
 
 // connVisitState é o que o ciclo sabe de cada conector, só em memória.
@@ -571,14 +571,13 @@ func (h *Hub) memClient(addr, pin string) (*relay.MemClient, error) {
 	if own == nil {
 		return nil, errNoMemRelay
 	}
-	c, err := relay.MemClientFor(addr, pin, own.Token)
-	if err != nil {
+	if err := relay.CheckMemAddr(addr, pin); err != nil {
 		return nil, err
 	}
-	if mine, err := relay.MemClientFor(own.URL, own.Pin, own.Token); err != nil || mine != c {
+	if !relay.SameRelay(addr, pin, own.URL, own.Pin) {
 		return nil, errOtherRelay
 	}
-	return c, nil
+	return relay.MemClientFor(own.URL, own.Pin, own.Token)
 }
 
 // sameRelay diz se c nasceu no relay deste hub (o único cujo token o hub tem).

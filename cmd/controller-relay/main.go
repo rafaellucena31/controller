@@ -56,7 +56,10 @@ func main() {
 	memConnMB := flag.Int("mem-max-connector-mb", 64, "memória externa: por conector, em MiB, para a geração em vigor "+
 		"(os envios à espera de commit têm outro tanto)")
 	proxies := flag.String("trusted-proxies", "", "IPs ou redes dos proxies à frente do relay, separados por vírgula: "+
-		"só de uma ligação vinda deles se lê X-Forwarded-For (limitador da memória externa)")
+		"só de uma ligação vinda deles se lê X-Forwarded-For (o limitador dos tokens errados)")
+	legacyRooms := flag.Bool("legacy-rooms", false, "aceita ainda as salas pelo caminho antigo (/v1/room, com o token à vista "+
+		"no cabeçalho), só durante a atualização dos clientes antigos; os novos usam sempre o túnel cifrado. "+
+		"Depois de atualizar todos: tirar esta opção e trocar o token")
 	version := flag.Bool("version", false, "mostra a versão e sai")
 	flag.Parse()
 
@@ -72,17 +75,28 @@ func main() {
 	if len(token) < minTokenLen {
 		logger.Fatalf("o token tem de ter pelo menos %d caracteres (use --token-file ou %s)", minTokenLen, relay.EnvToken)
 	}
+	if relay.WeakToken(token) {
+		logger.Printf("AVISO: o token parece fraco (menos de 32 caracteres, ou pouco variado); a chave do túnel sai dele: " +
+			"use um token aleatório de 32 bytes")
+	}
 
+	var trusted []string
+	for _, p := range strings.Split(*proxies, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			trusted = append(trusted, p)
+		}
+	}
+	if err := relay.CheckProxies(trusted); err != nil {
+		logger.Fatal(err)
+	}
+	if *tlsMode == "off" && len(trusted) == 0 {
+		logger.Printf("AVISO: tls=off sem --trusted-proxies: o limitador vê o IP do proxy, " +
+			"e um cliente com tokens errados bloqueia todos os que passam por ele")
+	}
 	var mem *relay.MemStore
 	if *memStore {
 		if *memTotal <= 0 || *memConnsMax <= 0 || *memConnMB <= 0 {
 			logger.Fatal("os limites da memória externa têm de ser positivos")
-		}
-		var trusted []string
-		for _, p := range strings.Split(*proxies, ",") {
-			if p = strings.TrimSpace(p); p != "" {
-				trusted = append(trusted, p)
-			}
 		}
 		dir := filepath.Join(*stateDir, "mem")
 		mem, err = relay.OpenMem(relay.MemConfig{
@@ -103,12 +117,13 @@ func main() {
 		if st.Broken > 0 {
 			logger.Printf("AVISO: memória externa: %d conectores com o estado ilegível, fora de serviço (ver acima)", st.Broken)
 		}
-		if *tlsMode == "off" && len(trusted) == 0 {
-			logger.Printf("AVISO: tls=off sem --trusted-proxies: o limitador da memória externa vê o IP do proxy, " +
-				"e um cliente com tokens errados bloqueia todos os que passam por ele")
-		}
 	}
-	hub := relay.NewHub(relay.HubConfig{Token: token, MaxConns: *maxConns, Log: logger, Mem: mem})
+	hub := relay.NewHub(relay.HubConfig{Token: token, MaxConns: *maxConns, Log: logger, Mem: mem,
+		LegacyRooms: *legacyRooms, TrustedProxies: trusted})
+	if *legacyRooms {
+		logger.Printf("AVISO: salas pelo caminho antigo aceites (--legacy-rooms): o token vai à vista nesses clientes; " +
+			"tirar a opção e trocar o token depois de atualizar todos")
+	}
 	srv := &http.Server{
 		Addr:              *listen,
 		Handler:           hub,

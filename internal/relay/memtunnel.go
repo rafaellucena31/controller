@@ -1,27 +1,21 @@
 package relay
 
-// Túnel cifrado da memória externa. Por fora só se vê o upgrade de um
-// WebSocket para um caminho fixo (TunnelPath), sem token, sem id e sem
-// cabeçalhos com segredos. Por dentro corre o canal secure (Noise NNpsk0,
-// com segredo para a frente), com a chave derivada do token do relay: só
-// quem tem o token completa o handshake. Cada pedido da memória (o método,
-// o caminho, os tokens e o corpo) vai num pacote cifrado; o relay decifra-o,
-// trata-o com o mesmo código das rotas /v1/mem e responde noutro pacote.
-//
-// Pacote: 4 bytes (big endian) com o tamanho do cabeçalho, o cabeçalho em
-// JSON (tunnelHead) e o corpo em bruto. Os pedidos levam um id, e as
-// respostas o mesmo id: vários pedidos podem estar no ar na mesma ligação.
+// Túnel cifrado do relay. Por fora só se vê o upgrade de um WebSocket para
+// um caminho fixo (TunnelPath), sem token, sem id e sem cabeçalhos com
+// segredos. Por dentro corre o canal secure (Noise NNpsk0, com segredo para
+// a frente), com a chave derivada do token do relay: só quem tem o token
+// completa o handshake. O primeiro pacote diz o que é o túnel: uma sala
+// (roomtunnel.go) ou pedidos da memória externa, cada um num pacote cifrado
+// (o método, o caminho, os tokens e o corpo), tratados com o mesmo código
+// das rotas /v1/mem e respondidos noutro pacote, com o mesmo id: vários
+// pedidos podem estar no ar na mesma ligação. O formato dos pacotes está em
+// internal/tunnelwire.
 
 import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/hkdf"
-	"crypto/sha256"
-	"encoding/binary"
-	"encoding/json"
 	"errors"
-	"io"
 	"net"
 	"net/http"
 	"strings"
@@ -31,41 +25,28 @@ import (
 	"github.com/coder/websocket"
 	"github.com/rafaellucena31/controller/internal/memshare"
 	"github.com/rafaellucena31/controller/internal/secure"
+	"github.com/rafaellucena31/controller/internal/tunnelwire"
 )
 
 // TunnelPath é o único caminho do túnel. Fixo e sem nada que identifique
 // quem liga ou o que vai fazer.
-const TunnelPath = "/v1/ws"
+const TunnelPath = tunnelwire.Path
 
 const (
-	tunnelHandshake = 15 * time.Second // prazo do handshake
-	tunnelIdle      = 3 * time.Minute  // o relay fecha um túnel parado há tanto tempo
-	tunnelParallel  = 4                // pedidos tratados ao mesmo tempo, por túnel
-	tunnelMaxHead   = 16 << 10         // cabeçalho de um pacote
-	tunnelSlack     = 1 << 20          // folga do pacote sobre o maior corpo
+	tunnelHandshake = 15 * time.Second   // prazo do handshake
+	tunnelIdle      = 3 * time.Minute    // prazo de cada pacote, e o de um túnel parado
+	tunnelParallel  = 4                  // pedidos tratados ao mesmo tempo, por túnel
+	tunnelMaxHead   = tunnelwire.MaxHead // cabeçalho de um pacote
+	tunnelSlack     = 1 << 20            // folga do pacote sobre o maior corpo
 )
 
-// tunnelInfo separa a chave do túnel de qualquer outro uso do token.
-var tunnelInfo = "controller/mem-tunnel/v1"
+type tunnelHead = tunnelwire.Head
 
-// tunnelKey é a chave do túnel: HKDF-SHA256 do token do relay.
-func tunnelKey(token string) []byte {
-	k, err := hkdf.Key(sha256.New, []byte(token), nil, tunnelInfo, 32)
-	if err != nil {
-		panic(err) // só com um tamanho impossível
-	}
-	return k
-}
+func tunnelKey(token string) []byte { return tunnelwire.Key(token) }
 
-// tunnelHead é o cabeçalho de um pacote. Um pedido tem Method e Path; uma
-// resposta tem Status. Header só leva os cabeçalhos que a memória usa.
-type tunnelHead struct {
-	ID     uint64            `json:"id"`
-	Method string            `json:"m,omitempty"`
-	Path   string            `json:"p,omitempty"`
-	Status int               `json:"s,omitempty"`
-	Header map[string]string `json:"h,omitempty"`
-}
+func encodePacket(h tunnelHead, body []byte) ([]byte, error) { return tunnelwire.Encode(h, body) }
+
+func decodePacket(p []byte) (tunnelHead, []byte, error) { return tunnelwire.Decode(p) }
 
 // Os cabeçalhos que passam no túnel, num sentido e no outro.
 var (
@@ -73,34 +54,13 @@ var (
 	tunnelRespHeaders = []string{memshare.HeaderMem, "Content-Type", "ETag", "Retry-After"}
 )
 
-func encodePacket(h tunnelHead, body []byte) ([]byte, error) {
-	head, err := json.Marshal(h)
-	if err != nil {
-		return nil, err
+// memMethod diz se o método é de um pedido da memória.
+func memMethod(m string) bool {
+	switch m {
+	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodDelete:
+		return true
 	}
-	if len(head) > tunnelMaxHead {
-		return nil, errors.New("relay: cabeçalho do pacote grande demais")
-	}
-	out := make([]byte, 4, 4+len(head)+len(body))
-	binary.BigEndian.PutUint32(out, uint32(len(head)))
-	return append(append(out, head...), body...), nil
-}
-
-func decodePacket(p []byte) (tunnelHead, []byte, error) {
-	var h tunnelHead
-	if len(p) < 4 {
-		return h, nil, errors.New("relay: pacote curto")
-	}
-	n := binary.BigEndian.Uint32(p)
-	if n > tunnelMaxHead || int(n) > len(p)-4 {
-		return h, nil, errors.New("relay: cabeçalho do pacote inválido")
-	}
-	dec := json.NewDecoder(bytes.NewReader(p[4 : 4+n]))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&h); err != nil || dec.Decode(new(json.RawMessage)) != io.EOF {
-		return h, nil, errors.New("relay: cabeçalho do pacote inválido")
-	}
-	return h, p[4+n:], nil
+	return false
 }
 
 // MemHandler é o tratamento dos pedidos da memória, sem o túnel (com o
@@ -114,9 +74,106 @@ func (h *Hub) memInner(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// statusTunnelAuth é o código de fecho do WebSocket quando o handshake do
+// túnel falha pela chave: o cliente distingue-o de uma ligação que caiu.
+const statusTunnelAuth websocket.StatusCode = 4401
+
+var errTunnelBudget = errors.New("relay: sem memória para o pacote")
+
+// tunBudget limita a memória dos pacotes da memória externa em todos os
+// túneis juntos: os pedidos que se leem e as respostas por enviar.
+//
+// Só espera quem não guarda nada: o início de um pacote. Quem já guarda
+// memória (o resto de um pacote a meio, a resposta de um pedido) nunca
+// espera: ou há, ou falha logo (o túnel fecha; a resposta vira «ocupado»).
+// Assim nunca ficam uns à espera dos outros.
+type tunBudget struct {
+	mu        sync.Mutex
+	used, max int64
+	peak      int64         // o máximo que chegou a estar em uso (testes)
+	wait      time.Duration // quanto se espera pelo início de um pacote
+	wake      chan struct{} // fechado (e trocado) a cada libertação
+}
+
+func newTunBudget(max int64, wait time.Duration) *tunBudget {
+	return &tunBudget{max: max, wait: wait, wake: make(chan struct{})}
+}
+
+// take reserva n bytes; espera até b.wait por eles.
+func (b *tunBudget) take(ctx context.Context, n int64) error {
+	if n > b.max {
+		return errTunnelBudget
+	}
+	var timeout <-chan time.Time
+	for {
+		b.mu.Lock()
+		if b.used+n <= b.max {
+			b.used += n
+			b.peak = max(b.peak, b.used)
+			b.mu.Unlock()
+			return nil
+		}
+		wake := b.wake
+		b.mu.Unlock()
+		if timeout == nil {
+			t := time.NewTimer(b.wait)
+			defer t.Stop()
+			timeout = t.C
+		}
+		select {
+		case <-wake:
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timeout:
+			return errTunnelBudget
+		}
+	}
+}
+
+// tryTake reserva n bytes se os houver, sem esperar.
+func (b *tunBudget) tryTake(n int64) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.used+n > b.max {
+		return false
+	}
+	b.used += n
+	b.peak = max(b.peak, b.used)
+	return true
+}
+
+func (b *tunBudget) give(n int64) {
+	if n == 0 {
+		return
+	}
+	b.mu.Lock()
+	b.used -= n
+	close(b.wake)
+	b.wake = make(chan struct{})
+	b.mu.Unlock()
+}
+
+func (b *tunBudget) peakUse() int64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.peak
+}
+
+func (b *tunBudget) inUse() int64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.used
+}
+
 // serveTunnel aceita um túnel: upgrade, handshake e depois os pacotes. Um
-// handshake falhado (outra chave, lixo) conta no limitador do IP.
-func (h *Hub) serveTunnel(w http.ResponseWriter, r *http.Request, ip string) {
+// handshake falhado pela chave conta no limitador do IP (o mesmo das salas:
+// a chave é o token do relay).
+//
+// As escritas são síncronas (só acabam quando o WebSocket as escreveu), e o
+// fim normal fecha o WebSocket com o fecho limpo: o que foi escrito chega à
+// outra ponta antes do fecho.
+func (h *Hub) serveTunnel(w http.ResponseWriter, r *http.Request) {
+	ip := h.clientIP(r)
 	if h.fails.locked(ip) {
 		http.Error(w, "bloqueado", http.StatusTooManyRequests)
 		return
@@ -132,15 +189,14 @@ func (h *Hub) serveTunnel(w http.ResponseWriter, r *http.Request, ip string) {
 	if err != nil {
 		return
 	}
-	defer ws.CloseNow()
-	ws.SetReadLimit(maxFrame)
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	c := newConn(ctx, cancel, ws, "túnel")
-	defer c.Close()
+	raw := websocket.NetConn(ctx, ws, websocket.MessageBinary)
+	ws.SetReadLimit(maxFrame) // depois do NetConn, que o tira
+	// No fim, tudo o que tinha de sair já saiu (e com o fecho limpo).
+	defer func() { cancel(); ws.CloseNow() }()
 
-	c.SetDeadline(time.Now().Add(tunnelHandshake))
-	sc, err := secure.Server(c, tunnelKey(h.cfg.Token))
+	raw.SetDeadline(time.Now().Add(h.cfg.handshake))
+	sc, err := secure.Server(raw, tunnelKey(h.cfg.Token))
 	if err != nil {
 		if errors.Is(err, secure.ErrAuth) {
 			if h.fails.fail(ip) {
@@ -148,12 +204,47 @@ func (h *Hub) serveTunnel(w http.ResponseWriter, r *http.Request, ip string) {
 			} else {
 				h.cfg.Log.Printf("túnel: chave errada de %s", ip)
 			}
+			ws.Close(statusTunnelAuth, "")
 		}
 		return
 	}
-	c.SetDeadline(time.Time{})
+	// O prazo do handshake acaba aqui; o primeiro pacote tem o de qualquer
+	// pacote (um primeiro pedido grande numa rede lenta pode demorar).
+	raw.SetDeadline(time.Time{})
+	raw.SetReadDeadline(time.Now().Add(tunnelIdle))
 	sc.MaxMessage = h.tunnelMaxMessage()
-	h.tunnelLoop(ctx, sc, r)
+	t := &tunServer{h: h, ctx: ctx, cancel: cancel, ws: ws, sc: sc, raw: raw, up: r}
+	first, charged, err := t.read(true)
+	if err != nil {
+		return
+	}
+	head, body, err := decodePacket(first)
+	if err != nil {
+		h.tunBudget.give(charged)
+		h.cfg.Log.Printf("túnel: pacote inválido de %s; a fechar", ip)
+		return
+	}
+	raw.SetReadDeadline(time.Time{})
+	switch {
+	case head.Method == tunnelRoomMethod:
+		h.tunBudget.give(charged)
+		h.tunnelRoom(ctx, cancel, ws, raw, sc, head, ip)
+	case memMethod(head.Method) && head.Status == 0:
+		t.loop(head, body, charged)
+	default:
+		// Um pedido que este relay não conhece (de um cliente mais novo).
+		h.tunBudget.give(charged)
+		t.write(mustHead(tunnelHead{ID: head.ID, Status: http.StatusNotImplemented}))
+		t.close()
+	}
+}
+
+func mustHead(h tunnelHead) []byte {
+	b, err := tunnelwire.EncodeHead(h)
+	if err != nil {
+		panic(err) // só com cabeçalhos que o relay não faz
+	}
+	return b
 }
 
 // tunnelMaxMessage é o maior pacote que o relay aceita: o maior corpo que a
@@ -166,56 +257,148 @@ func (h *Hub) tunnelMaxMessage() int {
 	return int(n) + tunnelSlack
 }
 
-// tunnelLoop lê os pacotes e trata até tunnelParallel ao mesmo tempo. Um
-// pacote estragado, de quem já provou ter a chave, fecha o túnel.
-func (h *Hub) tunnelLoop(ctx context.Context, sc *secure.Conn, up *http.Request) {
+// tunServer é o lado do relay de um túnel da memória.
+type tunServer struct {
+	h      *Hub
+	ctx    context.Context
+	cancel context.CancelFunc
+	ws     *websocket.Conn
+	sc     *secure.Conn
+	raw    net.Conn
+	up     *http.Request // o upgrade: o IP e o X-Forwarded-For de cada pedido
+	wmu    sync.Mutex
+	once   sync.Once
+}
+
+// read lê um pacote, descontando-o do orçamento à medida que cresce. Só o
+// início espera por memória; o resto, se não houver, fecha o túnel. O
+// início do primeiro pacote não conta: é pequeno (um registo) e já está
+// contado na vaga da ligação, e assim uma sala abre sempre.
+func (t *tunServer) read(first bool) ([]byte, int64, error) {
+	var charged int64
+	start := true
+	msg, err := t.sc.ReadMessageCharged(func(n int) error {
+		defer func() { start = false }()
+		switch {
+		case start && first:
+			return nil
+		case start:
+			if err := t.h.tunBudget.take(t.ctx, int64(n)); err != nil {
+				return err
+			}
+		case !t.h.tunBudget.tryTake(int64(n)):
+			return errTunnelBudget
+		}
+		charged += int64(n)
+		return nil
+	})
+	if err != nil {
+		t.h.tunBudget.give(charged)
+		if errors.Is(err, errTunnelBudget) {
+			t.h.cfg.Log.Printf("túnel: sem memória para mais pedidos; a fechar um túnel")
+		}
+		return nil, 0, err
+	}
+	return msg, charged, nil
+}
+
+// write envia um pacote (o cabeçalho e as partes do corpo) com prazo. Uma
+// escrita que não acaba fecha o túnel: as que esperam a vez e a leitura
+// soltam-se.
+func (t *tunServer) write(head []byte, body ...[]byte) error {
+	t.wmu.Lock()
+	defer t.wmu.Unlock()
+	t.raw.SetWriteDeadline(time.Now().Add(t.h.cfg.tunnelWrite))
+	err := t.sc.WriteMessageV(append([][]byte{head}, body...)...)
+	t.raw.SetWriteDeadline(time.Time{})
+	if err != nil {
+		t.close()
+	}
+	return err
+}
+
+// close fecha o túnel com o fecho limpo (o que já foi escrito chega lá; se
+// a ligação já caiu, é imediato) e só depois corta.
+func (t *tunServer) close() {
+	t.once.Do(func() {
+		t.ws.Close(websocket.StatusNormalClosure, "")
+		t.cancel()
+	})
+}
+
+// loop trata o primeiro pedido e os seguintes, até tunnelParallel ao mesmo
+// tempo. A vaga é reservada antes de ler o pacote seguinte. Um pacote
+// estragado, de quem já provou ter a chave, fecha o túnel.
+func (t *tunServer) loop(head tunnelHead, body []byte, charged int64) {
 	var wg sync.WaitGroup
 	defer wg.Wait()
-	defer sc.Close()
+	defer t.close()
 	slots := make(chan struct{}, tunnelParallel)
+	slots <- struct{}{} // a vaga do primeiro pedido
 	for {
-		sc.SetReadDeadline(time.Now().Add(tunnelIdle))
-		msg, err := sc.ReadMessage()
+		if head.Method == "" || head.Status != 0 {
+			t.h.tunBudget.give(charged)
+			t.h.cfg.Log.Printf("túnel: pacote inválido; a fechar")
+			return
+		}
+		wg.Add(1) // fica com a vaga reservada antes de ler o pacote
+		go func(head tunnelHead, body []byte, charged int64) {
+			defer wg.Done()
+			defer func() { <-slots }()
+			t.serveOne(head, body, charged)
+		}(head, body, charged)
+
+		// A vaga do pacote seguinte, antes de o ler.
+		select {
+		case slots <- struct{}{}:
+		case <-t.ctx.Done():
+			return
+		}
+		t.raw.SetReadDeadline(time.Now().Add(tunnelIdle))
+		msg, n, err := t.read(false)
 		if err != nil {
 			return
 		}
-		head, body, err := decodePacket(msg)
-		if err != nil || head.Method == "" || head.Status != 0 {
-			h.cfg.Log.Printf("túnel: pacote inválido; a fechar")
-			return
+		var derr error
+		head, body, derr = decodePacket(msg)
+		charged = n
+		if derr != nil {
+			head = tunnelHead{}
 		}
-		select {
-		case slots <- struct{}{}:
-		case <-ctx.Done():
-			return
-		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			defer func() { <-slots }()
-			out, ok := h.tunnelServe(ctx, up, head, body)
-			if !ok {
-				sc.Close() // a resposta perde-se: corta o túnel inteiro
-				return
-			}
-			if sc.WriteMessage(out) != nil {
-				sc.Close()
-			}
-		}()
 	}
+}
+
+// serveOne trata um pedido e responde. O pedido conta no orçamento até ser
+// tratado; a resposta conta desde que é escrita pelo tratamento até sair.
+// Se a resposta se perder (só os testes, com Hijack), o túnel fecha.
+func (t *tunServer) serveOne(head tunnelHead, body []byte, charged int64) {
+	rh, parts, resv, ok := t.h.tunnelServe(t.ctx, t.up, head, body)
+	t.h.tunBudget.give(charged) // o pedido já foi tratado
+	defer t.h.tunBudget.give(resv)
+	if !ok {
+		t.close()
+		return
+	}
+	t.write(rh, parts...)
 }
 
 // tunnelServe trata um pedido do túnel como se viesse do upgrade: o mesmo IP
 // (e o X-Forwarded-For, para o limitador atrás de um proxy de confiança).
-// ok falso: a resposta perde-se (só os testes o pedem, com Hijack).
-func (h *Hub) tunnelServe(ctx context.Context, up *http.Request, head tunnelHead, body []byte) ([]byte, bool) {
+// Devolve o cabeçalho do pacote da resposta e o corpo em partes, já
+// descontado do orçamento (resv bytes, a devolver depois de enviado). ok
+// falso: a resposta perde-se (só os testes o pedem, com Hijack).
+func (h *Hub) tunnelServe(ctx context.Context, up *http.Request, head tunnelHead, body []byte) (rh []byte, parts [][]byte, resv int64, ok bool) {
 	timeout := time.Minute
 	if s := h.cfg.Mem; s != nil {
 		timeout = s.cfg.RequestTimeout
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	w := &tunnelWriter{header: http.Header{}}
+	limit := int64(h.tunnelMaxMessage() - tunnelSlack)
+	if head.Max > 0 && head.Max < limit {
+		limit = head.Max
+	}
+	w := &tunnelWriter{header: http.Header{}, limit: limit, budget: h.tunBudget}
 	if !strings.HasPrefix(head.Path, "/") {
 		w.WriteHeader(http.StatusNotFound)
 	} else if req, err := http.NewRequestWithContext(ctx, head.Method, head.Path, bytes.NewReader(body)); err != nil || req.URL.Path != head.Path {
@@ -234,32 +417,49 @@ func (h *Hub) tunnelServe(ctx context.Context, up *http.Request, head tunnelHead
 		h.mem.ServeHTTP(w, req)
 	}
 	if w.cut {
-		return nil, false
+		w.drop()
+		return nil, nil, 0, false
+	}
+	if w.busy {
+		// Sem memória para a resposta: «ocupado», para tentar mais tarde.
+		w = &tunnelWriter{header: http.Header{}, limit: 4 << 10}
+		w.Header().Set("Retry-After", "5")
+		memshare.WriteError(w, memshare.CodeBusy)
 	}
 	if w.status == 0 {
 		w.status = http.StatusOK
 	}
-	rh := tunnelHead{ID: head.ID, Status: w.status, Header: map[string]string{}}
+	out := tunnelHead{ID: head.ID, Status: w.status, Header: map[string]string{}, Big: w.big}
 	for _, k := range tunnelRespHeaders {
 		if v := w.header.Get(k); v != "" {
-			rh.Header[k] = v
+			out.Header[k] = v
 		}
 	}
-	out, err := encodePacket(rh, w.body.Bytes())
+	hb, err := tunnelwire.EncodeHead(out)
 	if err != nil {
-		return nil, false
+		w.drop()
+		return nil, nil, 0, false
 	}
-	return out, true
+	return hb, w.chunks, w.charged, true
 }
 
-// tunnelWriter guarda a resposta de um pedido do túnel. Hijack corta a
-// resposta (como uma ligação que cai): os testes usam-no para perder
+// tunnelWriter guarda a resposta de um pedido do túnel, até ao limite que
+// o cliente aceita (o resto marca a resposta como grande demais e vai
+// fora). Cada bocado é descontado do orçamento antes de ser guardado; sem
+// memória, a resposta é deitada fora e marcada como ocupada. Hijack corta
+// a resposta (como uma ligação que cai): os testes usam-no para perder
 // respostas.
 type tunnelWriter struct {
-	header http.Header
-	status int
-	body   bytes.Buffer
-	cut    bool
+	header  http.Header
+	status  int
+	chunks  [][]byte
+	size    int64
+	limit   int64
+	budget  *tunBudget // nil: não conta (as respostas pequenas do próprio túnel)
+	charged int64
+	big     bool
+	busy    bool
+	cut     bool
 }
 
 func (w *tunnelWriter) Header() http.Header { return w.header }
@@ -275,8 +475,39 @@ func (w *tunnelWriter) Write(p []byte) (int, error) {
 		return 0, net.ErrClosed
 	}
 	w.WriteHeader(http.StatusOK)
-	return w.body.Write(p)
+	switch {
+	case w.big:
+		return 0, errTunnelBig
+	case w.busy:
+		return 0, errTunnelBudget
+	case len(p) == 0:
+		return 0, nil
+	case w.size+int64(len(p)) > w.limit:
+		w.big = true
+		w.drop()
+		return 0, errTunnelBig
+	case w.budget != nil && !w.budget.tryTake(int64(len(p))):
+		w.busy = true
+		w.drop()
+		return 0, errTunnelBudget
+	}
+	if w.budget != nil {
+		w.charged += int64(len(p))
+	}
+	w.chunks = append(w.chunks, bytes.Clone(p))
+	w.size += int64(len(p))
+	return len(p), nil
 }
+
+// drop deita fora o corpo guardado e devolve-o ao orçamento.
+func (w *tunnelWriter) drop() {
+	if w.budget != nil {
+		w.budget.give(w.charged)
+	}
+	w.charged, w.chunks, w.size = 0, nil, 0
+}
+
+var errTunnelBig = errors.New("relay: resposta maior do que o cliente aceita")
 
 // Flush não faz nada: a resposta vai inteira, num pacote.
 func (w *tunnelWriter) Flush() {}

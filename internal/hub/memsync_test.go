@@ -779,9 +779,15 @@ func TestConnSyncRelayToken(t *testing.T) {
 	}
 	r.mode.Store(rigUp)
 	r.f.h.cfg.MemRelay.Token = "outro-token-qualquer-com-24+"
+	before := upgradesOf(r.f.h.cfg.MemRelay.URL)
 	r.tick(0)
-	// Com outro token, o túnel não passa do handshake: nenhum pedido chega.
+	// Com outro token, o túnel não passa do handshake: nenhum pedido chega,
+	// e depois da recusa ninguém volta a tentar (cada tentativa conta no
+	// limitador do relay).
 	r.expect("token recusado", [4]int32{0, 0, 0, 0})
+	if n := upgradesOf(r.f.h.cfg.MemRelay.URL) - before; n != 1 {
+		t.Fatalf("%d upgrades com o token recusado; quero 1", n)
+	}
 	for _, x := range []connCreated{a, b} {
 		if c := r.conn(x.Connector.ID); c.State != memory.ConnRegistering || !strings.Contains(c.Error, "ligação cifrada") {
 			t.Fatalf("com o token errado: %s %q", c.State, c.Error)

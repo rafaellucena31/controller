@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/subtle"
 	"log"
-	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -30,12 +29,29 @@ type HubConfig struct {
 	Mem        *MemStore // memória externa (conectores); nil = desligada
 	// MemWrap envolve o tratamento dos pedidos da memória que chegam pelo
 	// túnel (só para testes: contar pedidos, perder respostas).
-	MemWrap     func(http.Handler) http.Handler
-	pingEvery   time.Duration // só para testes
-	pingTimeout time.Duration
+	MemWrap func(http.Handler) http.Handler
+	// LegacyRooms ainda aceita as salas pelo caminho antigo (/v1/room, com o
+	// token à vista no cabeçalho), para os clientes por atualizar. Os novos
+	// usam sempre o túnel.
+	LegacyRooms bool
+	// TunnelMemory é a memória (bytes) para os pacotes da memória externa em
+	// todos os túneis juntos: pedidos a chegar e respostas por enviar.
+	TunnelMemory int64
+	// TrustedProxies são os proxies (IPs ou redes) à frente do relay: atrás
+	// deles, o IP de quem liga (para o limitador) sai do X-Forwarded-For.
+	// Validar antes com CheckProxies.
+	TrustedProxies []string
+	pingEvery      time.Duration // só para testes
+	pingTimeout    time.Duration
+	tunnelWrite    time.Duration // prazo de uma escrita no túnel
+	budgetWait     time.Duration // quanto o início de um pacote espera por memória
+	handshake      time.Duration // prazo do handshake do túnel (0: tunnelHandshake)
 }
 
 func (c *HubConfig) setDefaults() {
+	if c.TunnelMemory <= 0 {
+		c.TunnelMemory = 256 << 20
+	}
 	if c.MaxConns <= 0 {
 		c.MaxConns = 256
 	}
@@ -63,6 +79,15 @@ func (c *HubConfig) setDefaults() {
 	if c.pingTimeout <= 0 {
 		c.pingTimeout = pingTimeout
 	}
+	if c.tunnelWrite <= 0 {
+		c.tunnelWrite = 30 * time.Second
+	}
+	if c.budgetWait <= 0 {
+		c.budgetWait = 20 * time.Second
+	}
+	if c.handshake <= 0 {
+		c.handshake = tunnelHandshake
+	}
 }
 
 type discard struct{}
@@ -81,7 +106,9 @@ type Hub struct {
 
 	guests guestDoor // convidados dos links de coworking (ver cowork.go)
 
-	mem http.Handler // os pedidos da memória, já decifrados (ver memtunnel.go)
+	mem       http.Handler // os pedidos da memória, já decifrados (ver memtunnel.go)
+	tunBudget *tunBudget   // a memória dos pacotes da memória, em todos os túneis
+	proxies   proxyList    // os proxies de confiança (HubConfig.TrustedProxies)
 }
 
 type room struct {
@@ -90,7 +117,7 @@ type room struct {
 }
 
 type peer struct {
-	ws      *websocket.Conn
+	link    peerLink
 	role    string
 	room    string
 	ctx     context.Context
@@ -98,6 +125,7 @@ type peer struct {
 	in      chan []byte   // mensagens recebidas desta ponta
 	matched chan struct{} // fechado quando other fica definido
 	ready   chan struct{} // fechado depois de "ready" ser enviado a esta ponta
+	drained chan struct{} // fechado quando a outra ponta acabou de lhe escrever e a fechou
 	other   *peer
 }
 
@@ -111,6 +139,8 @@ func NewHub(cfg HubConfig) *Hub {
 		fails: newFailTable(cfg.MaxFails, cfg.FailWindow, cfg.Lockout),
 	}
 	h.mem = http.HandlerFunc(h.memInner)
+	h.tunBudget = newTunBudget(cfg.TunnelMemory, cfg.budgetWait)
+	h.proxies, _ = parseProxies(cfg.TrustedProxies) // já validados (CheckProxies)
 	if cfg.MemWrap != nil {
 		h.mem = cfg.MemWrap(h.mem)
 	}
@@ -123,16 +153,16 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("ok\n"))
 		return
 	}
-	ip, _, _ := net.SplitHostPort(r.RemoteAddr)
+	ip := h.clientIP(r)
 	if r.URL.Path == TunnelPath {
-		h.serveTunnel(w, r, ip)
+		h.serveTunnel(w, r)
 		return
 	}
 	if h.servePage(w, r) || h.serveGuest(w, r, ip) {
 		return
 	}
 	name, ok := strings.CutPrefix(r.URL.Path, "/v1/room/")
-	if !ok {
+	if !ok || !h.cfg.LegacyRooms {
 		http.NotFound(w, r)
 		return
 	}
@@ -163,10 +193,8 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "limite de ligações atingido", http.StatusTooManyRequests)
 		return
 	}
-	label := name
-	if id, ok := strings.CutPrefix(name, shareRoomPrefix); ok && shareIDRe.MatchString(id) {
-		label = shareRoomPrefix + id[:8] + "…"
-	}
+	label := h.roomLabel(name)
+	h.cfg.Log.Printf("%s: %s pelo caminho antigo, com o token à vista (%s): atualiza esse cliente", label, role, ip)
 	h.attend(w, r, name, label, role, ip, h.cfg.DialWait)
 }
 
@@ -182,15 +210,77 @@ func (h *Hub) attend(w http.ResponseWriter, r *http.Request, name, label, role, 
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	h.meet(ctx, cancel, wsLink{ws: ws, guest: strings.HasPrefix(name, shareRoomPrefix)}, name, label, role, ip, dialWait)
+}
+
+// peerLink é o transporte de uma ponta: o WebSocket do caminho antigo
+// (wsLink), ou o túnel cifrado (tunLink, em roomtunnel.go).
+type peerLink interface {
+	read(ctx context.Context) ([]byte, error)  // a próxima mensagem de dados
+	write(ctx context.Context, b []byte) error // uma mensagem de dados
+	ready(ctx context.Context) error           // diz à ponta que foi emparelhada
+	refuse(ctx context.Context, full bool)     // sala cheia, ou ninguém à escuta
+	ping(ctx context.Context) error
+	close()    // fecho limpo: o que já foi escrito chega lá (com prazo)
+	closeNow() // corta já
+}
+
+// wsLink é uma ponta pelo caminho antigo (/v1/room, /v1/guest).
+type wsLink struct {
+	ws    *websocket.Conn
+	guest bool // o convidado de um link não lê o código de fecho (ver cmd/cowork-wasm)
+}
+
+func (l wsLink) read(ctx context.Context) ([]byte, error) {
+	for {
+		typ, data, err := l.ws.Read(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if typ == websocket.MessageBinary {
+			return data, nil
+		}
+	}
+}
+
+func (l wsLink) write(ctx context.Context, b []byte) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second) // uma escrita que não acaba corta a ligação
+	defer cancel()
+	return l.ws.Write(ctx, websocket.MessageBinary, b)
+}
+
+func (l wsLink) ready(ctx context.Context) error {
+	return l.ws.Write(ctx, websocket.MessageText, []byte(readyMsg))
+}
+
+func (l wsLink) refuse(ctx context.Context, full bool) {
+	if full {
+		l.ws.Close(websocket.StatusTryAgainLater, "sala cheia")
+		return
+	}
+	if l.guest {
+		l.ws.Write(ctx, websocket.MessageText, []byte(guestNoHost))
+	}
+	l.ws.Close(statusNoListener, "ninguém à escuta")
+}
+
+func (l wsLink) ping(ctx context.Context) error { return l.ws.Ping(ctx) }
+func (l wsLink) close()                         { l.ws.Close(websocket.StatusNormalClosure, "") }
+func (l wsLink) closeNow()                      { l.ws.CloseNow() }
+
+// meet põe uma ponta já autorizada na sala, espera pela outra e copia as
+// mensagens até uma delas sair. ctx é a vida desta ponta (cancel fecha-a).
+func (h *Hub) meet(ctx context.Context, cancel context.CancelFunc, l peerLink, name, label, role, ip string, dialWait time.Duration) {
 	p := &peer{
-		ws: ws, role: role, room: name, ctx: ctx, cancel: cancel,
+		link: l, role: role, room: name, ctx: ctx, cancel: cancel,
 		in: make(chan []byte, 16), matched: make(chan struct{}), ready: make(chan struct{}),
+		drained: make(chan struct{}),
 	}
 	go p.readLoop()
 	go h.pingLoop(p)
 
 	if !h.join(p) {
-		ws.Close(websocket.StatusTryAgainLater, "sala cheia")
+		l.refuse(ctx, true)
 		return
 	}
 	h.cfg.Log.Printf("%s: %s entrou (%s)", label, role, ip)
@@ -206,11 +296,7 @@ func (h *Hub) attend(w http.ResponseWriter, r *http.Request, name, label, role, 
 	case <-wait:
 		if h.leave(p) {
 			h.cfg.Log.Printf("%s: dial de %s sem ninguém à escuta", label, ip)
-			if strings.HasPrefix(name, shareRoomPrefix) {
-				// O convidado de um link não consegue ler o código de fecho (ver cmd/cowork-wasm).
-				ws.Write(ctx, websocket.MessageText, []byte(guestNoHost))
-			}
-			ws.Close(statusNoListener, "ninguém à escuta")
+			l.refuse(ctx, false)
 			return
 		}
 		<-p.matched // foi emparelhado mesmo no limite do prazo
@@ -224,23 +310,28 @@ func (h *Hub) attend(w http.ResponseWriter, r *http.Request, name, label, role, 
 
 	// Emparelhado. Avisa esta ponta e só depois deixa a outra escrever-lhe.
 	q := p.other
-	err = ws.Write(ctx, websocket.MessageText, []byte(readyMsg))
+	err := l.ready(ctx)
 	close(p.ready)
-	if err != nil {
-		q.cancel()
-		return
-	}
-	if role == roleDial {
-		h.cfg.Log.Printf("%s: emparelhado (%s)", label, ip)
-	}
 	start := time.Now()
-	n := p.pumpTo(q)
-	q.cancel() // quando uma ponta termina, a outra é fechada
-	q.ws.CloseNow()
-	if role == roleDial {
+	var n int64
+	if err == nil {
+		if role == roleDial {
+			h.cfg.Log.Printf("%s: emparelhado (%s)", label, ip)
+		}
+		n = p.pumpTo(q)
+	}
+	// Quando uma ponta termina, a outra é fechada: com o fecho limpo, para
+	// o que já lhe foi escrito (as escritas são síncronas) lá chegar.
+	q.link.close()
+	q.cancel()
+	close(q.drained)
+	if err == nil && role == roleDial {
 		h.cfg.Log.Printf("%s: sessão terminada (%s, %s, %d bytes enviados pelo dial)",
 			label, ip, time.Since(start).Round(time.Second), n)
 	}
+	// Esta ponta só sai (e é cortada por quem a chamou) depois de a outra
+	// lhe ter escrito tudo e a ter fechado.
+	<-p.drained
 }
 
 // readLoop lê sempre, mesmo antes do emparelhamento, para os pings terem resposta.
@@ -248,12 +339,9 @@ func (p *peer) readLoop() {
 	defer p.cancel()
 	defer close(p.in)
 	for {
-		typ, data, err := p.ws.Read(p.ctx)
+		data, err := p.link.read(p.ctx)
 		if err != nil {
 			return
-		}
-		if typ != websocket.MessageBinary {
-			continue
 		}
 		select {
 		case p.in <- data:
@@ -278,7 +366,7 @@ func (p *peer) pumpTo(q *peer) (n int64) {
 			if !ok {
 				return n
 			}
-			if err := q.ws.Write(q.ctx, websocket.MessageBinary, data); err != nil {
+			if err := q.link.write(q.ctx, data); err != nil {
 				return n
 			}
 			n += int64(len(data))
@@ -297,11 +385,11 @@ func (h *Hub) pingLoop(p *peer) {
 			return
 		case <-t.C:
 			ctx, c := context.WithTimeout(p.ctx, h.cfg.pingTimeout)
-			err := p.ws.Ping(ctx)
+			err := p.link.ping(ctx)
 			c()
 			if err != nil {
 				p.cancel()
-				p.ws.CloseNow()
+				p.link.closeNow()
 				return
 			}
 		}

@@ -166,6 +166,9 @@ func main() {
 		if err := ro.Validate(); err != nil {
 			logger.Fatal(err)
 		}
+		if relay.WeakToken(token) {
+			logger.Printf("AVISO: o token do relay parece fraco; a chave do túnel cifrado sai dele: use um token aleatório de 32 bytes")
+		}
 	} else {
 		os.Unsetenv(relay.EnvToken)
 	}

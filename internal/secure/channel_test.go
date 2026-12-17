@@ -57,3 +57,63 @@ func TestWrongPassword(t *testing.T) {
 		t.Fatalf("cliente devia falhar, veio %v", cerr)
 	}
 }
+
+func TestServerAny(t *testing.T) {
+	keys := [][]byte{DeriveKey("chave-a-longa"), DeriveKey("chave-b-longa"), DeriveKey("chave-c-longa")}
+	for want, k := range keys {
+		a, b := net.Pipe()
+		type res struct {
+			c   *Conn
+			i   int
+			err error
+		}
+		ch := make(chan res, 1)
+		go func() { c, i, err := ServerAny(b, keys); ch <- res{c, i, err} }()
+		cc, err := Client(a, k)
+		s := <-ch
+		if err != nil || s.err != nil || s.i != want {
+			t.Fatalf("chave %d: cliente %v, servidor %d %v", want, err, s.i, s.err)
+		}
+		go cc.WriteMessage([]byte("olá"))
+		if m, err := s.c.ReadMessage(); err != nil || string(m) != "olá" {
+			t.Fatalf("chave %d: %q %v", want, m, err)
+		}
+		go s.c.WriteMessage([]byte("volta"))
+		if m, err := cc.ReadMessage(); err != nil || string(m) != "volta" {
+			t.Fatalf("chave %d, volta: %q %v", want, m, err)
+		}
+		a.Close()
+	}
+	a, b := net.Pipe()
+	go Client(a, DeriveKey("outra-chave-longa"))
+	if _, i, err := ServerAny(b, keys); !errors.Is(err, ErrAuth) || i != -1 {
+		t.Fatalf("chave desconhecida: %d %v", i, err)
+	}
+	a.Close()
+}
+
+func TestWriteMessageVAndCharge(t *testing.T) {
+	c, s, cerr, serr := pair(t, "uma-password-longa", "uma-password-longa")
+	if cerr != nil || serr != nil {
+		t.Fatal(cerr, serr)
+	}
+	full := make([]byte, 3*maxChunk+77)
+	rand.Read(full)
+	cuts := [][]byte{full[:3], full[3:3], full[3 : maxChunk+5], full[maxChunk+5:]}
+	go func() { c.WriteMessageV(cuts...) }()
+	var charged int
+	got, err := s.ReadMessageCharged(func(n int) error { charged += n; return nil })
+	if err != nil || !bytes.Equal(got, full) {
+		t.Fatalf("partes: %v, %d bytes", err, len(got))
+	}
+	if charged != cap(got) {
+		t.Fatalf("descontado %d, capacidade %d", charged, cap(got))
+	}
+	if cap(got) > 2*len(full) {
+		t.Fatalf("capacidade %d para %d bytes", cap(got), len(full))
+	}
+	go func() { c.WriteMessageV() }()
+	if got, err := s.ReadMessage(); err != nil || len(got) != 0 {
+		t.Fatalf("vazia: %v %d", err, len(got))
+	}
+}

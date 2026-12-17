@@ -20,7 +20,6 @@ import (
 	"net/url"
 	"os"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/coder/websocket"
@@ -59,6 +58,8 @@ type Options struct {
 	// a validação normal: serve para certificados autoassinados, por exemplo
 	// quando o relay só tem IP.
 	Pin string
+
+	openTimeout time.Duration // prazo da abertura do túnel (testes; 0: roomOpenTimeout)
 }
 
 // Enabled diz se o relay foi configurado.
@@ -66,14 +67,8 @@ func (o Options) Enabled() bool { return o.URL != "" }
 
 // Validate verifica os campos obrigatórios e o formato.
 func (o Options) Validate() error {
-	u, err := url.Parse(o.URL)
-	if err != nil || u.Host == "" {
-		return fmt.Errorf("endereço do relay inválido: %q (ex.: wss://203.0.113.10:443)", o.URL)
-	}
-	switch u.Scheme {
-	case "wss", "ws", "https", "http":
-	default:
-		return fmt.Errorf("endereço do relay tem de começar por wss:// (recebido %q)", o.URL)
+	if _, err := o.tunnelURL(); err != nil {
+		return err
 	}
 	if !validRoom(o.Room) {
 		return errors.New("sala do relay inválida: use 1 a 64 caracteres entre letras, dígitos, '-', '_' e '.'")
@@ -86,6 +81,30 @@ func (o Options) Validate() error {
 	}
 	return nil
 }
+
+// tunnelURL é o endereço do túnel: só o esquema e o anfitrião do endereço
+// do relay, mais TunnelPath. O endereço não pode ter mais nada (utilizador,
+// caminho, consulta, fragmento): iria no upgrade, à vista de quem está no
+// caminho. Os erros não repetem o endereço.
+func (o Options) tunnelURL() (string, error) {
+	u, err := url.Parse(o.URL)
+	if err != nil || u.Host == "" || u.Opaque != "" {
+		return "", errors.New("endereço do relay inválido (ex.: wss://203.0.113.10:443)")
+	}
+	if u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawFragment != "" {
+		return "", errors.New("endereço do relay inválido: só wss://anfitrião[:porta], sem utilizador, caminho, consulta ou fragmento")
+	}
+	switch u.Scheme {
+	case "wss", "https":
+		return "wss://" + u.Host + TunnelPath, nil
+	case "ws", "http":
+		return "ws://" + u.Host + TunnelPath, nil
+	}
+	return "", errors.New("endereço do relay tem de começar por wss://")
+}
+
+// errPinMismatch: o certificado do relay não tem o SHA-256 do pin.
+var errPinMismatch = errors.New("relay: o certificado não confere com o pin (pode haver inspeção TLS no caminho)")
 
 var errPin = errors.New("pin do relay inválido: tem de ser o SHA-256 do certificado em hexadecimal")
 
@@ -110,6 +129,17 @@ func LoadToken(file string) (string, error) {
 	return tok, nil
 }
 
+// WeakToken diz se o token parece fraco para chave do túnel: menos de 32
+// caracteres ou poucos caracteres diferentes. A chave sai do token por HKDF,
+// que não acrescenta entropia: o token deve ser aleatório (32 bytes).
+func WeakToken(tok string) bool {
+	seen := map[rune]bool{}
+	for _, r := range tok {
+		seen[r] = true
+	}
+	return len(tok) < 32 || len(seen) < 10
+}
+
 func validRoom(s string) bool {
 	if len(s) == 0 || len(s) > 64 {
 		return false
@@ -128,12 +158,10 @@ func normalizePin(p string) string {
 	return strings.ToLower(strings.NewReplacer(":", "", " ", "").Replace(p))
 }
 
-func (o Options) endpoint(role string) string {
-	return strings.TrimRight(o.URL, "/") + "/v1/room/" + url.PathEscape(o.Room) + "?role=" + role
-}
-
 func (o Options) httpClient() *http.Client {
-	return &http.Client{Transport: pinnedTransport(o.Pin)}
+	tr := pinnedTransport(o.Pin)
+	tr.ResponseHeaderTimeout = 30 * time.Second
+	return &http.Client{Transport: tr}
 }
 
 // pinnedTransport é o transporte HTTP para um relay. Com pin, o certificado
@@ -152,8 +180,7 @@ func pinnedTransport(pin string) *http.Transport {
 				}
 				sum := sha256.Sum256(raw[0])
 				if hex.EncodeToString(sum[:]) != want {
-					return fmt.Errorf("relay: o certificado não confere com o pin (recebido %s); "+
-						"pode haver inspeção TLS no caminho", hex.EncodeToString(sum[:]))
+					return errPinMismatch
 				}
 				return nil
 			},
@@ -166,56 +193,6 @@ func pinnedTransport(pin string) *http.Transport {
 // O ctx só limita a ligação e o emparelhamento, não a vida da ligação.
 func Dial(ctx context.Context, o Options) (net.Conn, error) {
 	return connect(ctx, o, roleDial)
-}
-
-func connect(ctx context.Context, o Options, role string) (net.Conn, error) {
-	ws, resp, err := websocket.Dial(ctx, o.endpoint(role), &websocket.DialOptions{
-		HTTPClient: o.httpClient(),
-		HTTPHeader: http.Header{"Authorization": {"Bearer " + o.Token}},
-	})
-	if err != nil {
-		if resp != nil {
-			switch resp.StatusCode {
-			case http.StatusUnauthorized:
-				return nil, errors.New("relay: token recusado")
-			case http.StatusTooManyRequests:
-				return nil, errors.New("relay: demasiadas tentativas ou sala cheia; tente mais tarde")
-			}
-		}
-		return nil, fmt.Errorf("relay: ligação a %s falhou: %w", o.URL, err)
-	}
-	ws.SetReadLimit(maxFrame)
-
-	// A vida da ligação não depende do ctx de quem chamou.
-	life, cancel := context.WithCancel(context.Background())
-	go pinger(life, ws, cancel)
-
-	// Espera pelo "ready". O ctx de quem chamou pode interromper a espera, mas
-	// só a espera: quem chama costuma cancelá-lo mal recebe a ligação, e isso
-	// não a pode fechar. stop diz se o cancelamento ainda foi a tempo de ser
-	// travado; se não foi, a ligação já está a ser fechada e não serve.
-	stop := context.AfterFunc(ctx, cancel)
-	typ, data, err := ws.Read(life)
-	if !stop() && err == nil {
-		err = ctx.Err()
-	}
-	if err != nil {
-		cancel()
-		ws.CloseNow()
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		if websocket.CloseStatus(err) == statusNoListener {
-			return nil, ErrNoListener
-		}
-		return nil, fmt.Errorf("relay: à espera do emparelhamento: %w", err)
-	}
-	if typ != websocket.MessageText || string(data) != readyMsg {
-		cancel()
-		ws.CloseNow()
-		return nil, errors.New("relay: resposta inesperada do relay")
-	}
-	return newConn(life, cancel, ws, o.Room), nil
 }
 
 // pinger mantém a ligação viva através de NAT e proxies, e deteta a morte da
@@ -240,77 +217,10 @@ func pinger(ctx context.Context, ws *websocket.Conn, cancel context.CancelFunc) 
 	}
 }
 
-// conn adapta o WebSocket a net.Conn. Usa um net.Pipe para herdar a semântica
-// de prazos (SetDeadline), que o servidor e o cliente usam.
-type conn struct {
-	net.Conn // ponta local do pipe
-	ws       *websocket.Conn
-	cancel   context.CancelFunc
-	addr     addr
-	once     sync.Once
-}
-
 type addr string
 
 func (a addr) Network() string { return "relay" }
 func (a addr) String() string  { return "relay:" + string(a) }
-
-func newConn(ctx context.Context, cancel context.CancelFunc, ws *websocket.Conn, room string) net.Conn {
-	local, inner := net.Pipe()
-	c := &conn{Conn: local, ws: ws, cancel: cancel, addr: addr(room)}
-
-	// WebSocket -> pipe. Corre sempre, para os pings serem respondidos.
-	go func() {
-		defer inner.Close()
-		defer cancel()
-		for {
-			typ, data, err := ws.Read(ctx)
-			if err != nil {
-				return
-			}
-			if typ != websocket.MessageBinary {
-				continue
-			}
-			if _, err := inner.Write(data); err != nil {
-				return
-			}
-		}
-	}()
-	// pipe -> WebSocket.
-	go func() {
-		defer cancel()
-		buf := make([]byte, 32<<10)
-		for {
-			n, err := inner.Read(buf)
-			if n > 0 {
-				if werr := ws.Write(ctx, websocket.MessageBinary, buf[:n]); werr != nil {
-					inner.Close()
-					return
-				}
-			}
-			if err != nil {
-				ws.Close(websocket.StatusNormalClosure, "")
-				return
-			}
-		}
-	}()
-	return c
-}
-
-func (c *conn) RemoteAddr() net.Addr { return c.addr }
-
-func (c *conn) Close() error {
-	err := c.Conn.Close()
-	// Dá tempo ao fecho limpo do WebSocket; depois corta.
-	c.once.Do(func() {
-		go func() {
-			time.Sleep(2 * time.Second)
-			c.cancel()
-			c.ws.CloseNow()
-		}()
-	})
-	return err
-}
 
 // Listener espera por ligações na sala. Cada Accept estaciona uma ligação no
 // relay até aparecer um iniciador, e religa sozinho quando a rede falha.
@@ -355,7 +265,7 @@ func (l *Listener) Accept() (net.Conn, error) {
 			backoff = time.Second
 		} else {
 			if !failing {
-				l.logf("relay: %v; a tentar de novo", err)
+				l.logf("%v; a tentar de novo", err) // os erros de connect já dizem «relay:»
 			}
 			failing = true
 		}

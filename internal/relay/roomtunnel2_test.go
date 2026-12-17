@@ -1,0 +1,536 @@
+package relay
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/rafaellucena31/controller/internal/memshare"
+	"github.com/rafaellucena31/controller/internal/secure"
+)
+
+// legacyEnd é uma ponta pelo caminho antigo (um cliente por atualizar):
+// /v1/room com o token no cabeçalho, "ready" em texto, dados em binário.
+func legacyEnd(t *testing.T, o Options, role string) net.Conn {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ws, _, err := websocket.Dial(ctx, o.URL+"/v1/room/"+o.Room+"?role="+role, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": {"Bearer " + o.Token}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws.SetReadLimit(maxFrame)
+	if typ, b, err := ws.Read(ctx); err != nil || typ != websocket.MessageText || string(b) != readyMsg {
+		t.Fatalf("ready: %q %v", b, err)
+	}
+	return &legacyConn{Conn: websocket.NetConn(context.Background(), ws, websocket.MessageBinary), ws: ws}
+}
+
+// legacyConn fecha com o fecho limpo direto (o NetConn cancela a leitura
+// antes, o que corta a ligação).
+type legacyConn struct {
+	net.Conn
+	ws *websocket.Conn
+}
+
+func (c *legacyConn) Close() error { return c.ws.Close(websocket.StatusNormalClosure, "") }
+
+// TestRoomCloseFlush: quem escreve e fecha logo a seguir não perde o fim:
+// a outra ponta recebe tudo e depois o fim. Nos dois sentidos, com as
+// pontas novas, antigas e misturadas.
+func TestRoomCloseFlush(t *testing.T) {
+	o := startHub(t, func(c *HubConfig) { c.LegacyRooms = true; c.DialWait = 5 * time.Second })
+	data := make([]byte, 600<<10)
+	for i := range data {
+		data[i] = byte(i * 7)
+	}
+	for _, dialOld := range []bool{false, true} {
+		for _, listenOld := range []bool{false, true} {
+			for _, dialSends := range []bool{false, true} {
+				name := fmt.Sprintf("dial antigo=%v, escuta antiga=%v, o dial escreve=%v", dialOld, listenOld, dialSends)
+				o := o
+				o.Room = fmt.Sprintf("flush-%v-%v-%v", dialOld, listenOld, dialSends)
+				lc := make(chan net.Conn, 1)
+				go func() {
+					if listenOld {
+						lc <- legacyEnd(t, o, roleListen)
+						return
+					}
+					l, err := Listen(o, nil)
+					if err != nil {
+						lc <- nil
+						return
+					}
+					c, err := l.Accept()
+					if err != nil {
+						lc <- nil
+						return
+					}
+					lc <- c
+				}()
+				time.Sleep(150 * time.Millisecond)
+				var dc net.Conn
+				if dialOld {
+					dc = legacyEnd(t, o, roleDial)
+				} else {
+					dc = dialT(t, o)
+				}
+				lconn := <-lc
+				if lconn == nil {
+					t.Fatalf("%s: a escuta falhou", name)
+				}
+				from, to := lconn, dc
+				if dialSends {
+					from, to = dc, lconn
+				}
+				go func() {
+					from.Write(data)
+					from.Close()
+				}()
+				to.SetReadDeadline(time.Now().Add(15 * time.Second))
+				got, err := io.ReadAll(to)
+				if !bytes.Equal(got, data) || err != nil {
+					// err nil: o fim chegou como fecho limpo, não como corte.
+					t.Fatalf("%s: recebidos %d de %d bytes (%v)", name, len(got), len(data), err)
+				}
+				to.Close()
+			}
+		}
+	}
+}
+
+// TestRoomURLClean: o endereço do relay só pode ter o esquema e o
+// anfitrião; o upgrade vai sempre para TunnelPath, sem utilizador,
+// consulta nem cabeçalhos de autorização.
+func TestRoomURLClean(t *testing.T) {
+	var mu sync.Mutex
+	var seen []*http.Request
+	url := httpServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen = append(seen, r)
+		mu.Unlock()
+		http.NotFound(w, r)
+	}))
+	host := strings.TrimPrefix(url, "http://")
+	for _, bad := range []string{"wss://u:p@" + host, "wss://" + host + "/empresa", "wss://" + host + "/?x=1",
+		"wss://" + host + "/#f", "wss://" + host + "?", "ftp://" + host, "wss:opaco"} {
+		o := Options{URL: bad, Room: "sala", Token: testToken}
+		if err := o.Validate(); err == nil {
+			t.Errorf("%q aceite", bad)
+		}
+		if _, err := Dial(context.Background(), o); err == nil || strings.Contains(err.Error(), "u:p") {
+			t.Errorf("%q: dial %v", bad, err)
+		}
+	}
+	mu.Lock()
+	if len(seen) != 0 {
+		t.Fatalf("%d pedidos com endereços recusados", len(seen))
+	}
+	mu.Unlock()
+	for _, good := range []string{"ws://" + host, "ws://" + host + "/", "http://" + host} {
+		Dial(context.Background(), Options{URL: good, Room: "sala", Token: testToken})
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) != 3 {
+		t.Fatalf("%d pedidos", len(seen))
+	}
+	for _, r := range seen {
+		if r.URL.Path != TunnelPath || r.URL.RawQuery != "" || r.Header.Get("Authorization") != "" {
+			t.Fatalf("upgrade com mais do que o caminho fixo: %s %q %v", r.URL.Path, r.URL.RawQuery, r.Header)
+		}
+	}
+}
+
+// TestTunnelUnknownMethod: um primeiro pacote que o relay não conhece (de
+// um cliente mais novo) recebe 501, e o cliente de uma sala diz que o
+// relay é antigo.
+func TestTunnelUnknownMethod(t *testing.T) {
+	o := startHub(t, nil)
+	sc, raw, err := rawTunnel(context.Background(), strings.Replace(o.URL, "ws", "http", 1), tunnelKey(testToken), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	sc.WriteMessage(mustPacket(t, tunnelHead{ID: 7, Method: "OUTRA"}, nil))
+	raw.SetReadDeadline(time.Now().Add(3 * time.Second))
+	m, err := sc.ReadMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h, _, _ := decodePacket(m); h.ID != 7 || h.Status != http.StatusNotImplemented {
+		t.Fatalf("resposta: %+v", h)
+	}
+	if _, err := sc.ReadMessage(); err == nil {
+		t.Fatal("o túnel não fechou")
+	}
+
+	ts, _ := fakeTunnelServer(t, func(ws *websocket.Conn, raw net.Conn) {
+		sc, err := secure.Server(raw, tunnelKey(testToken))
+		if err != nil {
+			return
+		}
+		m, _ := sc.ReadMessage()
+		h, _, _ := decodePacket(m)
+		out, _ := encodePacket(tunnelHead{ID: h.ID, Status: http.StatusNotImplemented}, nil)
+		sc.WriteMessage(out)
+		ws.Close(websocket.StatusNormalClosure, "")
+	})
+	_, err = Dial(context.Background(), Options{URL: "ws" + strings.TrimPrefix(ts.URL, "http"), Room: "sala", Token: testToken})
+	if err == nil || !strings.Contains(err.Error(), "versão antiga") {
+		t.Fatalf("relay sem salas no túnel: %v", err)
+	}
+}
+
+// TestMemSharedDial: quem começa uma abertura partilhada e desiste não a
+// cancela para os outros: só ele recebe o prazo.
+func TestMemSharedDial(t *testing.T) {
+	tr := startTunnel(t, HubConfig{})
+	slow := httpServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(400 * time.Millisecond)
+		tr.ts.Config.Handler.ServeHTTP(w, r)
+	}))
+	c, err := MemClientFor(slow, "", testToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	short, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	first := make(chan error, 1)
+	go func() { _, err := c.Caps(short); first <- err }()
+	time.Sleep(20 * time.Millisecond)
+	if _, err := c.Caps(context.Background()); err != nil {
+		t.Fatalf("quem esperava com tempo: %v", err)
+	}
+	if err := <-first; !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("quem desistiu: %v", err)
+	}
+	if n := tr.upgrades.Load(); n != 1 {
+		t.Fatalf("%d upgrades", n)
+	}
+}
+
+// TestRoomOpenTimeout: um intermediário que aceita a ligação e nunca
+// responde não prende a abertura (nem o Listener).
+func TestRoomOpenTimeout(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer c.Close() // aceita e cala-se
+		}
+	}()
+	o := Options{URL: "ws://" + ln.Addr().String(), Room: "sala", Token: testToken, openTimeout: 300 * time.Millisecond}
+	start := time.Now()
+	if _, err := connect(context.Background(), o, roleListen); err == nil || time.Since(start) > 3*time.Second {
+		t.Fatalf("abertura sem resposta: %v em %s", err, time.Since(start))
+	}
+}
+
+// TestRoomAuthGate: depois de o relay recusar o token, nem as salas nem a
+// memória do mesmo relay voltam a tentar antes da espera (cada tentativa
+// contava no limitador do relay); um token certo não fica preso.
+func TestRoomAuthGate(t *testing.T) {
+	tr := startTunnel(t, HubConfig{DialWait: 300 * time.Millisecond})
+	bad := Options{URL: "ws" + strings.TrimPrefix(tr.ts.URL, "http"), Room: "sala", Token: "outro-token-qualquer-com-tamanho"}
+	if _, err := connect(context.Background(), bad, roleListen); err == nil || !strings.Contains(err.Error(), "token recusado") {
+		t.Fatalf("token errado: %v", err)
+	}
+	if _, err := connect(context.Background(), bad, roleListen); err == nil || !strings.Contains(err.Error(), "nova tentativa") {
+		t.Fatalf("na espera: %v", err)
+	}
+	mc := tr.client(t, bad.Token)
+	if _, err := mc.Caps(context.Background()); !errors.Is(err, ErrTunnelAuth) {
+		t.Fatalf("memória do mesmo relay, na espera: %v", err)
+	}
+	if n := tr.upgrades.Load(); n != 1 {
+		t.Fatalf("%d upgrades; quero 1", n)
+	}
+	good := bad
+	good.Token = testToken
+	if _, err := connect(context.Background(), good, roleDial); !errors.Is(err, ErrNoListener) {
+		t.Fatalf("token certo: %v", err)
+	}
+}
+
+// TestHubProxyIP: os proxies de confiança valem sem a memória externa: o
+// bloqueio é do cliente, não do proxy.
+func TestHubProxyIP(t *testing.T) {
+	ts := httptest.NewServer(NewHub(HubConfig{Token: testToken, MaxFails: 2, TrustedProxies: []string{"127.0.0.1"}}))
+	defer ts.Close()
+	ctx := context.Background()
+	from := func(ip string) http.Header { return http.Header{"X-Forwarded-For": {ip}} }
+	for range 3 {
+		if _, _, err := rawTunnel(ctx, ts.URL, tunnelKey("outro-token-com-tamanho-bom"), from("203.0.113.7")); err == nil {
+			t.Fatal("chave errada aceite")
+		}
+	}
+	if _, _, err := rawTunnel(ctx, ts.URL, tunnelKey(testToken), from("203.0.113.7")); err == nil {
+		t.Fatal("o cliente bloqueado passou")
+	}
+	sc, _, err := rawTunnel(ctx, ts.URL, tunnelKey(testToken), from("198.51.100.9"))
+	if err != nil {
+		t.Fatalf("outro cliente atrás do mesmo proxy: %v", err)
+	}
+	sc.Close()
+	if err := CheckProxies([]string{"não-é-ip"}); err == nil {
+		t.Fatal("proxy inválido aceite")
+	}
+}
+
+// TestRoomLogAndErrors: o log do relay não tem o nome da sala (tem um
+// pseudónimo, o mesmo para a mesma sala), e um intermediário que responde
+// ao upgrade com lixo não põe o texto dele no erro da sala.
+func TestRoomLogAndErrors(t *testing.T) {
+	var logs logBuf
+	o := startHub(t, func(c *HubConfig) { c.Log = log.New(&logs, "", 0); c.DialWait = 2 * time.Second })
+	o.Room = "maquina-do-joao"
+	echoRoom(t, o)
+	time.Sleep(100 * time.Millisecond)
+	c := dialT(t, o)
+	c.Close()
+	time.Sleep(100 * time.Millisecond)
+	if s := logs.String(); strings.Contains(s, "maquina") || !strings.Contains(s, "sala ") {
+		t.Fatalf("log: %s", s)
+	}
+	hub := NewHub(HubConfig{Token: testToken})
+	if a, b := hub.roomLabel("x"), hub.roomLabel("x"); a != b || a == hub.roomLabel("y") {
+		t.Fatal("pseudónimo instável")
+	}
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, rw, _ := w.(http.Hijacker).Hijack()
+		defer conn.Close()
+		rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+			"Sec-WebSocket-Accept: SEGREDO-DO-INTERMEDIARIO\r\n\r\n")
+		rw.Flush()
+		bufio.NewReader(conn).ReadByte()
+	}))
+	defer ts.Close()
+	_, err := Dial(context.Background(), Options{URL: "ws" + strings.TrimPrefix(ts.URL, "http"), Room: "sala", Token: testToken})
+	if err == nil || strings.Contains(err.Error(), "SEGREDO") || strings.Contains(err.Error(), "127.0.0.1") {
+		t.Fatalf("erro com o texto de fora: %v", err)
+	}
+}
+
+// TestMemClientsToken: um token novo para o mesmo relay tira o cliente do
+// antigo (e fecha-lhe o túnel); a lista nunca guarda a chave.
+func TestMemClientsToken(t *testing.T) {
+	tr := startTunnel(t, HubConfig{})
+	a := tr.client(t, testToken)
+	if _, err := a.Caps(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	a.mu.Lock()
+	tun := a.tun
+	a.mu.Unlock()
+	tr.client(t, "outro-token-qualquer-com-tamanho")
+	select {
+	case <-tun.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("o túnel do token antigo ficou aberto")
+	}
+	memClientsMu.Lock()
+	n := 0
+	for _, c := range memClients {
+		if c.relay == a.relay {
+			n++
+		}
+	}
+	memClientsMu.Unlock()
+	if n != 1 {
+		t.Fatalf("%d clientes para o mesmo relay", n)
+	}
+	if tr.client(t, testToken) == a {
+		t.Fatal("o cliente antigo voltou")
+	}
+}
+
+// TestRoomFramesListener: as tramas da escuta também não têm nada em claro
+// (TestRoomFramesPerConn vê as do dial).
+func TestRoomFramesListener(t *testing.T) {
+	tr := startTunnel(t, HubConfig{DialWait: 2 * time.Second})
+	o := Options{URL: "ws" + strings.TrimPrefix(tr.ts.URL, "http"), Room: "sala-secreta-xyz", Token: testToken}
+	echoRoom(t, o) // a escuta entra pela porta com o tap
+	time.Sleep(100 * time.Millisecond)
+	do := o
+	do.URL = "ws" + strings.TrimPrefix(httpServer(t, tr.hub), "http")
+	c := dialT(t, do)
+	c.Write([]byte("DADOS-DA-SALA-EM-CLARO"))
+	got := make([]byte, 22)
+	c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.ReadFull(c, got); err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+	time.Sleep(100 * time.Millisecond)
+	ins, outs := tr.tap.each() // cada ligação da escuta (volta a estacionar depois da sessão)
+	seen := 0
+	for _, b := range append(ins, outs...) {
+		if len(b) == 0 {
+			continue
+		}
+		for _, m := range wsPayloads(t, afterUpgrade(t, b)) {
+			seen++
+			for _, s := range []string{"/v1/room", "sala-secreta-xyz", "role", "ROOM", testToken, "DADOS-DA-SALA"} {
+				if bytes.Contains(m, []byte(s)) {
+					t.Errorf("em claro numa trama: %q", s)
+				}
+			}
+		}
+	}
+	if seen < 4 {
+		t.Fatalf("só %d tramas vistas", seen)
+	}
+}
+
+// TestListenerReparks: uma escuta já estacionada cuja ligação cai volta a
+// estacionar sozinha, e o dial seguinte encontra-a.
+func TestListenerReparks(t *testing.T) {
+	tr := startTunnel(t, HubConfig{DialWait: 5 * time.Second})
+	o := Options{URL: "ws" + strings.TrimPrefix(tr.ts.URL, "http"), Room: "sala", Token: testToken}
+	echoRoom(t, o)
+	time.Sleep(200 * time.Millisecond)
+	before := tr.upgrades.Load()
+	tr.tap.cut() // corta a escuta estacionada
+	deadline := time.Now().Add(5 * time.Second)
+	for tr.upgrades.Load() == before {
+		if time.Now().After(deadline) {
+			t.Fatal("a escuta não voltou")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	c := dialT(t, o)
+	c.Write([]byte("eco"))
+	got := make([]byte, 3)
+	c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.ReadFull(c, got); err != nil || string(got) != "eco" {
+		t.Fatalf("eco depois de voltar: %q %v", got, err)
+	}
+}
+
+var _ = memshare.NewID
+var _ atomic.Int32
+
+// TestRoomRefuseWithUnread: uma recusa chega ao cliente mesmo que o relay
+// ainda tenha dados dele por ler (um corte, com dados por ler, vira um
+// reset no TCP e pode deitar fora a resposta).
+func TestRoomRefuseWithUnread(t *testing.T) {
+	o := startHub(t, func(c *HubConfig) { c.DialWait = 300 * time.Millisecond })
+	for range 5 {
+		sc, raw, err := rawTunnel(context.Background(), strings.Replace(o.URL, "ws", "http", 1), tunnelKey(testToken), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sc.WriteMessage(mustPacket(t, tunnelHead{ID: 1, Method: tunnelRoomMethod, Path: "/v1/room/vazia?role=dial"}, nil))
+		go func() {
+			junk := make([]byte, 32<<10)
+			for range 200 {
+				if sc.WriteMessage(junk) != nil {
+					return
+				}
+			}
+		}()
+		time.Sleep(800 * time.Millisecond) // a recusa já foi
+		raw.SetReadDeadline(time.Now().Add(3 * time.Second))
+		m, err := sc.ReadMessage()
+		if err != nil {
+			t.Fatalf("a recusa perdeu-se: %v", err)
+		}
+		if h, _, _ := decodePacket(m); h.Status != http.StatusNotFound {
+			t.Fatalf("resposta: %+v", h)
+		}
+		raw.Close()
+	}
+}
+
+// TestRoomCloseWithUnread: quem escreve o fim e fecha, com dados da outra
+// ponta ainda por ler, não perde o fim (um corte viraria um reset no TCP).
+func TestRoomCloseWithUnread(t *testing.T) {
+	o := startHub(t, func(c *HubConfig) { c.DialWait = 5 * time.Second })
+	data := bytes.Repeat([]byte("fim-da-sessao-"), 40000) // ~560 KB
+	for i := range 3 {
+		o.Room = fmt.Sprintf("unread-%d", i)
+		l := listen(t, o)
+		lc := make(chan net.Conn, 1)
+		go func() { c, _ := l.Accept(); lc <- c }()
+		time.Sleep(150 * time.Millisecond)
+		dc := dialT(t, o)
+		lconn := <-lc
+		if lconn == nil {
+			t.Fatal("a escuta falhou")
+		}
+		// A escuta manda lixo ao dial, que nunca o lê.
+		go func() {
+			junk := make([]byte, 32<<10)
+			for range 300 {
+				if _, err := lconn.Write(junk); err != nil {
+					return
+				}
+			}
+		}()
+		time.Sleep(200 * time.Millisecond)
+		go func() {
+			dc.Write(data)
+			dc.Close()
+		}()
+		lconn.SetReadDeadline(time.Now().Add(15 * time.Second))
+		got, err := io.ReadAll(lconn)
+		if !bytes.Equal(got, data) {
+			t.Fatalf("recebidos %d de %d bytes (%v)", len(got), len(data), err)
+		}
+		lconn.Close()
+	}
+}
+
+// TestTunnelUnknownWithUnread: o 501 chega mesmo com dados do cliente por
+// ler no relay.
+func TestTunnelUnknownWithUnread(t *testing.T) {
+	o := startHub(t, nil)
+	for range 5 {
+		sc, raw, err := rawTunnel(context.Background(), strings.Replace(o.URL, "ws", "http", 1), tunnelKey(testToken), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			sc.WriteMessage(mustPacket(t, tunnelHead{ID: 9, Method: "OUTRA"}, nil))
+			junk := make([]byte, 32<<10)
+			for range 200 {
+				if sc.WriteMessage(junk) != nil {
+					return
+				}
+			}
+		}()
+		time.Sleep(500 * time.Millisecond)
+		raw.SetReadDeadline(time.Now().Add(3 * time.Second))
+		m, err := sc.ReadMessage()
+		if err != nil {
+			t.Fatalf("o 501 perdeu-se: %v", err)
+		}
+		if h, _, _ := decodePacket(m); h.Status != http.StatusNotImplemented {
+			t.Fatalf("resposta: %+v", h)
+		}
+		raw.Close()
+	}
+}

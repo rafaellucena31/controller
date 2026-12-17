@@ -2,10 +2,13 @@ package hub
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -17,6 +20,7 @@ import (
 	"github.com/rafaellucena31/controller/internal/link"
 	"github.com/rafaellucena31/controller/internal/memory"
 	"github.com/rafaellucena31/controller/internal/memshare"
+	"github.com/rafaellucena31/controller/internal/relay"
 )
 
 // extRig é o syncRig com a ALS a partilhar (empresa e todos os projetos) e
@@ -553,13 +557,15 @@ func TestExtSameConnectorTwoInstances(t *testing.T) {
 // ligar: o túnel precisa do token desse relay, e o hub só tem o do seu.
 func TestExtOtherRelay(t *testing.T) {
 	r := newExtRig(t)
-	var hits atomic.Int32
-	other := memRelayTLS(t, true, func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-			hits.Add(1)
-			next.ServeHTTP(w, req)
-		})
-	})
+	var hits atomic.Int32 // qualquer pedido, o upgrade incluído
+	otherHub := relay.NewHub(relay.HubConfig{Token: memRelayToken})
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		hits.Add(1)
+		otherHub.ServeHTTP(w, req)
+	}))
+	defer ts.Close()
+	sum := sha256.Sum256(ts.Certificate().Raw)
+	other := &MemRelay{URL: strings.Replace(ts.URL, "https://", "wss://", 1), Pin: hex.EncodeToString(sum[:])}
 	l, err := memshare.ParseLink(r.link)
 	if err != nil {
 		t.Fatal(err)

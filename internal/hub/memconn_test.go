@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -34,10 +35,27 @@ func memRelayTLS(t *testing.T, mem bool, wrap func(http.Handler) http.Handler) *
 		cfg.Mem = s
 	}
 	cfg.MemWrap = wrap // os pedidos da memória, já fora do túnel
-	ts := httptest.NewTLSServer(relay.NewHub(cfg))
+	hub := relay.NewHub(cfg)
+	n := new(atomic.Int32)
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == relay.TunnelPath {
+			n.Add(1)
+		}
+		hub.ServeHTTP(w, r)
+	}))
 	t.Cleanup(ts.Close)
 	sum := sha256.Sum256(ts.Certificate().Raw)
-	return &MemRelay{URL: strings.Replace(ts.URL, "https://", "wss://", 1), Token: memRelayToken, Pin: hex.EncodeToString(sum[:])}
+	url := strings.Replace(ts.URL, "https://", "wss://", 1)
+	relayUpgrades.Store(url, n)
+	return &MemRelay{URL: url, Token: memRelayToken, Pin: hex.EncodeToString(sum[:])}
+}
+
+// relayUpgrades conta os upgrades do túnel de cada relay de teste (pelo URL).
+var relayUpgrades sync.Map
+
+func upgradesOf(url string) int32 {
+	n, _ := relayUpgrades.Load(url)
+	return n.(*atomic.Int32).Load()
 }
 
 type connCreated struct {

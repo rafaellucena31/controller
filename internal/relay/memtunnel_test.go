@@ -23,6 +23,8 @@ type tapListener struct {
 	net.Listener
 	mu      sync.Mutex
 	in, out bytes.Buffer // do cliente para o relay, e ao contrário
+	conns   []net.Conn
+	taps    []*tapConn
 }
 
 func (l *tapListener) Accept() (net.Conn, error) {
@@ -30,7 +32,33 @@ func (l *tapListener) Accept() (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &tapConn{Conn: c, l: l}, nil
+	tc := &tapConn{Conn: c, l: l}
+	l.mu.Lock()
+	l.conns = append(l.conns, c)
+	l.taps = append(l.taps, tc)
+	l.mu.Unlock()
+	return tc, nil
+}
+
+// each dá o que passou em cada ligação, em separado.
+func (l *tapListener) each() (in, out [][]byte) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, c := range l.taps {
+		in = append(in, bytes.Clone(c.in.Bytes()))
+		out = append(out, bytes.Clone(c.out.Bytes()))
+	}
+	return in, out
+}
+
+// cut corta todas as ligações aceites (como uma rede que cai).
+func (l *tapListener) cut() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, c := range l.conns {
+		c.Close()
+	}
+	l.conns = nil
 }
 
 func (l *tapListener) bytes() (in, out []byte) {
@@ -41,13 +69,15 @@ func (l *tapListener) bytes() (in, out []byte) {
 
 type tapConn struct {
 	net.Conn
-	l *tapListener
+	l       *tapListener
+	in, out bytes.Buffer // só desta ligação (com o mutex do tapListener)
 }
 
 func (c *tapConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
 	c.l.mu.Lock()
 	c.l.in.Write(p[:n])
+	c.in.Write(p[:n])
 	c.l.mu.Unlock()
 	return n, err
 }
@@ -55,12 +85,14 @@ func (c *tapConn) Read(p []byte) (int, error) {
 func (c *tapConn) Write(p []byte) (int, error) {
 	c.l.mu.Lock()
 	c.l.out.Write(p)
+	c.out.Write(p)
 	c.l.mu.Unlock()
 	return c.Conn.Write(p)
 }
 
 // tunnelRelay é um relay com memória, a contar os upgrades do túnel.
 type tunnelRelay struct {
+	hub      *Hub
 	ts       *httptest.Server
 	tap      *tapListener
 	upgrades atomic.Int32
@@ -79,8 +111,8 @@ func startTunnel(t *testing.T, cfg HubConfig) *tunnelRelay {
 		t.Cleanup(s.Close)
 		cfg.Mem = s
 	}
-	tr := &tunnelRelay{}
 	hub := NewHub(cfg)
+	tr := &tunnelRelay{hub: hub}
 	tr.ts = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == TunnelPath {
 			tr.upgrades.Add(1)
@@ -158,10 +190,30 @@ func TestTunnelWrongToken(t *testing.T) {
 	tr := startTunnel(t, HubConfig{MaxFails: 2})
 	ctx := context.Background()
 	bad := tr.client(t, "outro-token-qualquer-com-tamanho")
-	for i := range 2 {
-		if _, err := bad.Caps(ctx); !errors.Is(err, ErrTunnelAuth) {
-			t.Fatalf("token errado, %dª vez: %v", i+1, err)
-		}
+	// Vários pedidos ao mesmo tempo partilham uma só abertura, e depois da
+	// recusa o cliente espera antes de tentar outra vez.
+	var wg sync.WaitGroup
+	for range 5 {
+		wg.Go(func() {
+			if _, err := bad.Caps(ctx); !errors.Is(err, ErrTunnelAuth) {
+				t.Errorf("token errado: %v", err)
+			}
+		})
+	}
+	wg.Wait()
+	if _, err := bad.Caps(ctx); !errors.Is(err, ErrTunnelAuth) {
+		t.Fatalf("na espera: %v", err)
+	}
+	if n := tr.upgrades.Load(); n != 1 {
+		t.Fatalf("%d upgrades com o token recusado; quero 1", n)
+	}
+	// Sem a espera, cada tentativa conta no limitador do relay.
+	old := authBackoff.Load()
+	authBackoff.Store(0)
+	defer authBackoff.Store(old)
+	bad.gate.ok()
+	if _, err := bad.Caps(ctx); !errors.Is(err, ErrTunnelAuth) {
+		t.Fatalf("token errado, 2ª vez: %v", err)
 	}
 	_, err := bad.Caps(ctx)
 	if err == nil || errors.Is(err, ErrTunnelAuth) || !strings.Contains(err.Error(), "demasiadas") {
@@ -303,16 +355,23 @@ func TestTunnelReopen(t *testing.T) {
 // TestTunnelIdle: o cliente fecha o túnel parado e abre outro no pedido
 // seguinte.
 func TestTunnelIdle(t *testing.T) {
-	old := memTunIdle
-	memTunIdle = 100 * time.Millisecond
-	defer func() { memTunIdle = old }()
 	tr := startTunnel(t, HubConfig{})
+	old := memTunIdle
+	memTunIdle = 100 * time.Millisecond // lido só ao criar o cliente
 	c := tr.client(t, testToken)
+	memTunIdle = old
 	ctx := context.Background()
 	if _, err := c.Caps(ctx); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(300 * time.Millisecond)
+	select {
+	case <-c.tun.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("o túnel parado não fechou")
+	}
+	if err := c.tun.closedErr(); !errors.Is(err, errTunnelIdle) {
+		t.Fatalf("fechou por outro motivo: %v", err)
+	}
 	if _, err := c.Caps(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -336,12 +395,15 @@ func TestTunnelInner(t *testing.T) {
 	}})
 	c := tr.client(t, testToken)
 	ctx := context.Background()
-	tun, err := c.tunnel(ctx)
-	if err != nil {
-		t.Fatal(err)
+	rt := func(h tunnelHead) (tunnelHead, []byte, error) {
+		tun, err := c.tunnel(ctx) // cada pedido conta-se no túnel
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tun.roundTrip(ctx, h, nil)
 	}
-	rh, _, err := tun.roundTrip(ctx, tunnelHead{Method: "GET", Path: "/v1/mem",
-		Header: map[string]string{"X-Forwarded-For": "1.2.3.4", "X-Outro": "x"}}, nil)
+	rh, _, err := rt(tunnelHead{Method: "GET", Path: "/v1/mem",
+		Header: map[string]string{"X-Forwarded-For": "1.2.3.4", "X-Outro": "x"}})
 	if err != nil || rh.Status != 200 {
 		t.Fatalf("capacidades: %+v %v", rh, err)
 	}
@@ -349,13 +411,16 @@ func TestTunnelInner(t *testing.T) {
 		t.Fatalf("o pedido de dentro: %+v", s)
 	}
 	for _, p := range []string{"/v1/mem?x=1", "v1/mem", "/v1/m%65m", "/healthz", TunnelPath} {
-		rh, _, err := tun.roundTrip(ctx, tunnelHead{Method: "GET", Path: p}, nil)
+		rh, _, err := rt(tunnelHead{Method: "GET", Path: p})
 		if err != nil || rh.Status != 404 || rh.Header[memshare.HeaderMem] != "" {
 			t.Fatalf("%s: %+v %v", p, rh, err)
 		}
 	}
 	if n := len(got); n != 2 { // só "/healthz" e TunnelPath chegam ao tratamento (e dão 404)
 		t.Fatalf("%d pedidos chegaram ao tratamento", n)
+	}
+	if tun := c.tun; tun.inflight != 0 {
+		t.Fatalf("inflight %d depois dos pedidos", tun.inflight)
 	}
 	// Um pacote estragado, ou com a forma de uma resposta, fecha o túnel.
 	for _, bad := range [][]byte{{1, 2}, mustPacket(t, tunnelHead{ID: 1, Method: "GET", Path: "/v1/mem", Status: 200}, nil)} {
@@ -401,7 +466,7 @@ func TestTunnelPacket(t *testing.T) {
 	}
 	for _, bad := range [][]byte{
 		nil, {0, 0, 0}, append(long, `{"id":1}`...), append(huge, make([]byte, tunnelMaxHead+1)...),
-		withHead(`{"id":1,"x":2}`), withHead(`{"id":1} {"id":2}`), withHead(`{"id":1}]`), withHead(`{"id":1} x`), withHead(`[1]`), withHead(``),
+		withHead(`{"id":1,"z":2}`), withHead(`{"id":1} {"id":2}`), withHead(`{"id":1}]`), withHead(`{"id":1} x`), withHead(`[1]`), withHead(``),
 	} {
 		if _, _, err := decodePacket(bad); err == nil {
 			t.Errorf("pacote aceite: %q", bad)

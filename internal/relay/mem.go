@@ -143,7 +143,7 @@ type MemStore struct {
 	done  chan struct{}
 	once  sync.Once
 
-	proxies []netip.Prefix
+	proxies proxyList
 
 	mu     sync.Mutex
 	conns  map[string]*memConn
@@ -300,16 +300,9 @@ func OpenMem(cfg MemConfig) (*MemStore, error) {
 		stop:  make(chan struct{}),
 		done:  make(chan struct{}),
 	}
-	for _, p := range cfg.TrustedProxies {
-		pf, err := netip.ParsePrefix(p)
-		if err != nil {
-			a, aerr := netip.ParseAddr(p)
-			if aerr != nil {
-				return nil, errors.New("relay: proxy inválido: " + p)
-			}
-			pf = netip.PrefixFrom(a.Unmap(), a.Unmap().BitLen())
-		}
-		s.proxies = append(s.proxies, pf.Masked())
+	var err error
+	if s.proxies, err = parseProxies(cfg.TrustedProxies); err != nil {
+		return nil, err
 	}
 	entries, err := os.ReadDir(cfg.Dir)
 	if err != nil {
@@ -511,14 +504,41 @@ func sum256(b []byte) string {
 	return hex.EncodeToString(h[:])
 }
 
+func (s *MemStore) clientIP(r *http.Request) string { return s.proxies.clientIP(r) }
+
+// proxyList são os proxies de confiança à frente do relay (IPs ou redes).
+type proxyList []netip.Prefix
+
+func parseProxies(list []string) (proxyList, error) {
+	var out proxyList
+	for _, p := range list {
+		pf, err := netip.ParsePrefix(p)
+		if err != nil {
+			a, aerr := netip.ParseAddr(p)
+			if aerr != nil {
+				return nil, errors.New("relay: proxy inválido: " + p)
+			}
+			pf = netip.PrefixFrom(a.Unmap(), a.Unmap().BitLen())
+		}
+		out = append(out, pf.Masked())
+	}
+	return out, nil
+}
+
+// CheckProxies confere uma lista de proxies de confiança (IPs ou redes).
+func CheckProxies(list []string) error {
+	_, err := parseProxies(list)
+	return err
+}
+
 // clientIP é o IP de quem fez o pedido, para o limitador. Atrás de um proxy
 // de confiança é o primeiro endereço de X-Forwarded-For, a contar da direita,
 // que não é de um proxy de confiança; numa ligação direta o cabeçalho não
 // conta (senão bastava inventá-lo para fugir ao limitador).
-func (s *MemStore) clientIP(r *http.Request) string {
+func (pl proxyList) clientIP(r *http.Request) string {
 	host, _, _ := net.SplitHostPort(r.RemoteAddr)
 	a, err := netip.ParseAddr(host)
-	if err != nil || !s.trusted(a) {
+	if err != nil || !pl.trusted(a) {
 		return host
 	}
 	hops := strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ",")
@@ -527,7 +547,7 @@ func (s *MemStore) clientIP(r *http.Request) string {
 		if err != nil {
 			break // cadeia estragada: fica o último endereço de confiança
 		}
-		if !s.trusted(h) {
+		if !pl.trusted(h) {
 			return h.Unmap().String()
 		}
 		a = h
@@ -535,14 +555,23 @@ func (s *MemStore) clientIP(r *http.Request) string {
 	return a.Unmap().String()
 }
 
-func (s *MemStore) trusted(a netip.Addr) bool {
+func (pl proxyList) trusted(a netip.Addr) bool {
 	a = a.Unmap()
-	for _, p := range s.proxies {
+	for _, p := range pl {
 		if p.Contains(a) {
 			return true
 		}
 	}
 	return false
+}
+
+// clientIP é o IP de quem liga ao relay, para o limitador (ver
+// proxyList.clientIP). Sem proxies no HubConfig, usa os da memória.
+func (h *Hub) clientIP(r *http.Request) string {
+	if len(h.proxies) == 0 && h.cfg.Mem != nil {
+		return h.cfg.Mem.clientIP(r)
+	}
+	return h.proxies.clientIP(r)
 }
 
 // serveMem responde às rotas /v1/mem. Devolve false se o caminho não for delas.

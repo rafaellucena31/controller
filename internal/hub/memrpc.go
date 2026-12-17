@@ -28,6 +28,7 @@ func (h *Hub) registerMemory(lc *link.Conn, with func(fn func(string, []byte) ([
 	lc.Handle("memory.trash", with(h.memTrash))
 	lc.Handle("memory.restore", with(h.memRestore))
 	lc.Handle("memory.search", with(h.memSearch))
+	lc.Handle("memory.sessions", with(h.memSessions))
 	lc.Handle("memory.review.list", with(h.memReviewList))
 	lc.Handle("memory.review.edit", with(h.memReviewEdit))
 	lc.Handle("memory.review.accept", with(h.memReviewAccept))
@@ -213,17 +214,20 @@ func (h *Hub) memRestore(inst string, data []byte) ([]byte, error) {
 	return reply(n)
 }
 
-// memHit é um resultado da procura: uma nota (com o projeto, "" = empresa).
+// memHit é um resultado da procura: uma nota (com o projeto, "" = empresa)
+// ou, com sessions, uma conversa (pelo título ou pelo resumo).
 type memHit struct {
-	Project string      `json:"project"`
-	Note    memory.Note `json:"note"`
+	Project string           `json:"project"`
+	Note    memory.Note      `json:"note"`
+	Session *memSessionState `json:"session,omitempty"`
 }
 
 // memSearch procura palavras (todas) nas notas da empresa e de todos os
 // projetos da instância.
 func (h *Hub) memSearch(inst string, data []byte) ([]byte, error) {
 	var req struct {
-		Query string `json:"query"`
+		Query    string `json:"query"`
+		Sessions bool   `json:"sessions"` // procurar também nas conversas
 	}
 	if err := decode(data, &req); err != nil {
 		return nil, err
@@ -258,6 +262,22 @@ func (h *Hub) memSearch(inst string, data []byte) ([]byte, error) {
 			}
 			if all {
 				out = append(out, memHit{Project: project, Note: n})
+			}
+		}
+	}
+	if req.Sessions {
+		states, err := h.memSessionStates(inst, "")
+		if err != nil {
+			return nil, err
+		}
+		for _, st := range states {
+			text := strings.ToLower(st.Title + "\n" + st.Summary)
+			all := true
+			for _, w := range words {
+				all = all && strings.Contains(text, w)
+			}
+			if all {
+				out = append(out, memHit{Project: st.Project, Session: &st})
 			}
 		}
 	}

@@ -374,8 +374,8 @@ func (m *memSession) remove(scope, name, version string) (string, error) {
 	return "deleted (the user can restore it from the memory panel)", nil
 }
 
-// search procura palavras (todas têm de aparecer) nas notas e nos títulos das
-// conversas da empresa, do projeto e dos ligados.
+// search procura palavras (todas têm de aparecer) nas notas e nos títulos e
+// resumos das conversas da empresa, do projeto e dos ligados.
 func (m *memSession) search(query string) (string, error) {
 	words := strings.Fields(strings.ToLower(query))
 	if len(words) == 0 {
@@ -406,10 +406,15 @@ func (m *memSession) search(query string) (string, error) {
 			fmt.Fprintf(&b, "- note %s / %s — %s\n  %s\n", v.label, n.Name, n.Description, snippet(n.Body, words[0]))
 		}
 	}
+	summaries := m.h.summaries(m.inst)
 	for _, s := range m.sessionRefs() {
-		if has(s.Title) {
+		sum := summaries[s.ID]
+		if has(s.Title + "\n" + sum) {
 			found++
 			fmt.Fprintf(&b, "- conversation %s [%s] %s (%s)\n", s.ID, s.project, s.Title, s.Updated.Format("2006-01-02"))
+			if sum != "" {
+				fmt.Fprintf(&b, "  summary: %s\n", snippet(sum, words[0]))
+			}
 		}
 	}
 	if found == 0 {
@@ -466,6 +471,7 @@ func (m *memSession) sessions() (string, error) {
 	if len(refs) == 0 {
 		return "no conversations yet", nil
 	}
+	summaries := m.h.summaries(m.inst)
 	var b strings.Builder
 	for i, s := range refs {
 		if i == 50 {
@@ -477,6 +483,9 @@ func (m *memSession) sessions() (string, error) {
 			engine = "codex"
 		}
 		fmt.Fprintf(&b, "- %s [%s, %s] %s (updated %s)\n", s.ID, s.project, engine, s.Title, s.Updated.Local().Format("2006-01-02 15:04"))
+		if sum := summaries[s.ID]; sum != "" {
+			fmt.Fprintf(&b, "  summary: %s\n", clip(strings.Join(strings.Fields(sum), " "), 400))
+		}
 	}
 	return b.String(), nil
 }
@@ -519,6 +528,9 @@ func (m *memSession) readSession(id string, offset, limit int) (string, error) {
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "conversation %s [%s] %s — %d messages\n\n", ref.ID, ref.project, ref.Title, len(msgs))
+	if sum := m.h.summaries(m.inst)[ref.ID]; sum != "" && offset == 0 {
+		fmt.Fprintf(&b, "summary (written by the automatic memory, may be behind): %s\n\n", sum)
+	}
 	i := offset
 	for ; i < len(msgs); i++ {
 		line := fmt.Sprintf("[%d] %s: %s\n\n", i, msgs[i].Role, msgs[i].Text)

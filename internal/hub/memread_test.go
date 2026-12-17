@@ -369,3 +369,56 @@ func TestReadChunkCodex(t *testing.T) {
 		t.Fatalf("correção: %+v", cor)
 	}
 }
+
+// Os resumos aparecem no sessions_list, no search, no session_read e no módulo.
+func TestSummaries(t *testing.T) {
+	f := newSchedFixture(t)
+	writeTranscript(t, f.home, f.gel.Dir, "s-gel", "a", "b", "c")
+	b := cursorAt([]Message{{"user", "a"}}, 1)
+	f.mem.PutSessionState(memInstA, memory.SessionState{Session: "s-gel", Project: f.gel.ID, Summary: "Compilámos o AngelGit na .119 com o MSBuild.", Cursor: cursorAt([]Message{{"user", "a"}, {"assistant", "b"}}, 2), Baseline: &b, Engine: EngineCodex})
+	f.mem.PutSessionState(memInstA, memory.SessionState{Session: "s-outro", Project: f.outro.ID, Summary: "Outro projeto, também MSBuild."})
+	m := f.session(t, roleRead)
+
+	out, _ := callMem(t, m, "sessions_list", nil)
+	if !strings.Contains(out, "s-gel") || !strings.Contains(out, "summary: Compilámos o AngelGit") || strings.Contains(out, "Outro projeto") {
+		t.Fatalf("sessions_list: %s", out)
+	}
+	// Procura pelo resumo (o título não tem a palavra); o projeto não ligado não aparece.
+	out, _ = callMem(t, m, "search", map[string]any{"query": "msbuild"})
+	if !strings.Contains(out, "conversation s-gel") || !strings.Contains(out, "summary:") || strings.Contains(out, "s-outro") {
+		t.Fatalf("search: %s", out)
+	}
+	out, _ = callMem(t, m, "session_read", map[string]any{"session": "s-gel"})
+	if !strings.Contains(out, "summary (written by the automatic memory") {
+		t.Fatalf("session_read: %s", out)
+	}
+	if out, _ = callMem(t, m, "session_read", map[string]any{"session": "s-gel", "offset": 1}); strings.Contains(out, "summary") {
+		t.Fatalf("session_read a meio: %s", out)
+	}
+
+	lc := dialHub(t, f.h, memInstA)
+	var list []memSessionState
+	if err := call(t, lc, "memory.sessions", map[string]any{"project": f.gel.ID}, &list, nil); err != nil || len(list) != 1 {
+		t.Fatalf("memory.sessions: %+v %v", list, err)
+	}
+	if s := list[0]; s.Session != "s-gel" || s.Read != 2 || s.Baseline != 1 || s.ReadBy != EngineCodex || s.Engine != EngineClaude || s.Title != "build do gel" || !strings.Contains(s.Summary, "AngelGit") {
+		t.Fatalf("estado: %+v", s)
+	}
+	if err := call(t, lc, "memory.sessions", nil, &list, nil); err != nil || len(list) != 3 {
+		t.Fatalf("todas: %d %v", len(list), err)
+	}
+	var hits []memHit
+	// No módulo a procura é na instância toda (o Outro também aparece).
+	if err := call(t, lc, "memory.search", map[string]any{"query": "msbuild", "sessions": true}, &hits, nil); err != nil || len(hits) != 2 || hits[0].Session == nil || hits[1].Session == nil || !slices.ContainsFunc(hits, func(h memHit) bool { return h.Session.Session == "s-gel" }) {
+		t.Fatalf("memory.search: %+v %v", hits, err)
+	}
+	// Sem sessions, só notas (como antes).
+	if err := call(t, lc, "memory.search", map[string]any{"query": "msbuild"}, &hits, nil); err != nil || len(hits) != 0 {
+		t.Fatalf("memory.search só notas: %+v", hits)
+	}
+	// Outra instância não vê.
+	ws := dialHub(t, f.h, memInstB)
+	if err := call(t, ws, "memory.sessions", map[string]any{"project": f.gel.ID}, &list, nil); err == nil {
+		t.Fatal("outra instância")
+	}
+}

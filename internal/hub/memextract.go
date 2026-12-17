@@ -3,6 +3,7 @@ package hub
 import (
 	"context"
 	"errors"
+	"sort"
 	"time"
 
 	"github.com/rafaellucena31/controller/internal/memory"
@@ -156,4 +157,95 @@ func (h *Hub) checkExtractEngines(c memory.ExtractConfig) error {
 		}
 	}
 	return nil
+}
+
+// summaries são os resumos das conversas da instância (id → resumo).
+func (h *Hub) summaries(inst string) map[string]string {
+	out := map[string]string{}
+	if h.cfg.Memory == nil {
+		return out
+	}
+	states, err := h.cfg.Memory.SessionStates(inst)
+	if err != nil {
+		return out
+	}
+	for _, st := range states {
+		if st.Summary != "" {
+			out[st.Session] = st.Summary
+		}
+	}
+	return out
+}
+
+// memSessionState é uma conversa vista pela memória automática: o resumo e
+// até onde foi lida (para «Por conversa» no módulo Memória).
+type memSessionState struct {
+	Session   string    `json:"session"`
+	Project   string    `json:"project"`
+	Title     string    `json:"title"`
+	Engine    string    `json:"engine"` // o motor da conversa
+	Updated   time.Time `json:"updated"`
+	Summary   string    `json:"summary,omitempty"`
+	Read      int       `json:"read"`               // mensagens lidas (cursor)
+	Baseline  int       `json:"baseline,omitempty"` // mensagens que já lá estavam ao ligar
+	ReadBy    string    `json:"read_by,omitempty"`  // o motor que a leu da última vez
+	LastRun   time.Time `json:"last_run,omitzero"`
+	Failures  int       `json:"failures,omitempty"`
+	NextTry   time.Time `json:"next_try,omitzero"`
+	LastError string    `json:"last_error,omitempty"`
+}
+
+// memSessionStates lista as conversas da instância (ou de um projeto) com o
+// estado de leitura, das mais recentes para as mais antigas.
+func (h *Hub) memSessionStates(inst, project string) ([]memSessionState, error) {
+	states, err := h.cfg.Memory.SessionStates(inst)
+	if err != nil {
+		return nil, err
+	}
+	byID := map[string]memory.SessionState{}
+	for _, st := range states {
+		byID[st.Session] = st
+	}
+	out := []memSessionState{}
+	for _, p := range h.cfg.Store.Projects(inst) {
+		if project != "" && p.ID != project {
+			continue
+		}
+		for _, s := range h.cfg.Store.Sessions(p.ID) {
+			engine := s.Engine
+			if engine == "" {
+				engine = EngineClaude
+			}
+			v := memSessionState{Session: s.ID, Project: p.ID, Title: s.Title, Engine: engine, Updated: s.Updated}
+			if st, ok := byID[s.ID]; ok {
+				v.Summary, v.Read, v.ReadBy = st.Summary, st.Cursor.Messages, st.Engine
+				v.LastRun, v.Failures, v.NextTry, v.LastError = st.LastRun, st.Failures, st.NextTry, st.LastError
+				if st.Baseline != nil {
+					v.Baseline = st.Baseline.Messages
+				}
+			}
+			out = append(out, v)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Updated.After(out[j].Updated) })
+	return out, nil
+}
+
+// memSessions é memory.sessions {project?}: as conversas com o resumo e o
+// estado de leitura.
+func (h *Hub) memSessions(inst string, data []byte) ([]byte, error) {
+	var req struct {
+		Project string `json:"project"`
+	}
+	if err := decode(data, &req); err != nil {
+		return nil, err
+	}
+	if _, err := h.memScope(inst, req.Project); err != nil {
+		return nil, err
+	}
+	out, err := h.memSessionStates(inst, req.Project)
+	if err != nil {
+		return nil, err
+	}
+	return reply(out)
 }

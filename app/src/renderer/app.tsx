@@ -7,6 +7,7 @@ import { AgentsBadge, AgentsCtx } from './agents-ui';
 import { EFFORTS, EngineCtx, MAX_ATTACHMENTS, MAX_ATTACH_BYTES, MODELS, MessageView, appendText, applyClaudeEvent, closeReply, fmtSize, fromPhone, replayText, splitForInject, textMsg, tidyPrompt, toBase64, upsertTool, type Att, type Engine, type Msg } from './chat';
 import { CoworkDialog, IconPeople, type Share, type ShareList } from './coworking';
 import { IconLock, LockScreen, lockBackgroundStyle, lockImageUrl } from './lock';
+import { MemoryView } from './memory';
 import { PlansView } from './plans';
 import { playNotifySound } from './sound';
 import './styles.css';
@@ -1108,6 +1109,8 @@ interface Chat {
   remoteTurn?: boolean;
   /** Agentes lançados nesta conversa desde que a janela abriu (não vêm no histórico do hub). */
   agents: AgentRun[];
+  /** Numa conversa nova: os projetos cuja memória ela vai ler (ausente = os do projeto). */
+  memoryFrom?: string[];
 }
 
 const NO_MSGS: Msg[] = [];
@@ -1288,6 +1291,11 @@ function App() {
   const [log, setLog] = useState<string[]>([]);
   const [now, setNow] = useState(Date.now());
   const [showPlans, setShowPlans] = useState(false);
+  const [showMemory, setShowMemory] = useState(false);
+  const [memPending, setMemPending] = useState(0); // propostas da memória à espera em «Por rever»
+  const [memAt, setMemAt] = useState<{ left: number; top: number } | null>(null); // menu «Ler memória de…»
+  const [newProjectLinks, setNewProjectLinks] = useState<string[]>([]);
+  const [memEnabled, setMemEnabled] = useState(false); // o hub tem a memória ligada (--memory)
   const [folders, setFolders] = useState<Record<string, string>>(() => {
     try {
       const o = JSON.parse(localStorage.getItem('compilot.folders') ?? '{}');
@@ -1491,6 +1499,20 @@ function App() {
       .catch(fail);
   }, [client, link.connected, fail]);
 
+  // A memória do hub: se está ligada e quantas propostas esperam em «Por rever».
+  useEffect(() => {
+    if (!client || !link.connected) return;
+    client
+      .call<{ enabled: boolean }>('memory.info')
+      .then(async (r) => {
+        setMemEnabled(!!r?.enabled);
+        if (!r?.enabled) return setMemPending(0);
+        const ps = await client.call<unknown[]>('memory.review.list', { status: 'pending' });
+        setMemPending((ps ?? []).length);
+      })
+      .catch(() => setMemEnabled(false)); // hub antigo, sem memory.*
+  }, [client, link.connected]);
+
   // Ao abrir (mesmo bloqueado), se ficou ligado e com conversas em controlo
   // remoto ou links de coworking, liga-se sozinho, para elas voltarem a ter as
   // ferramentas desta máquina.
@@ -1616,6 +1638,7 @@ function App() {
       setProjectId(pid);
     }
     setShowPlans(false);
+    setShowMemory(false);
     setForkOf(null);
     setLoadingHistory(false);
     if (!key || isTemp(key)) {
@@ -1651,9 +1674,10 @@ function App() {
     const name = raw.trim();
     if (!name || !client) return setNewProject(null);
     try {
-      const p = await client.call<Project>('project.create', { name });
+      const p = await client.call<Project>('project.create', { name, memory_from: newProjectLinks.length ? newProjectLinks : undefined });
       setProjects((ps) => [...ps, p]);
       setNewProject(null);
+      setNewProjectLinks([]);
       openChat(p.id, null);
     } catch (err) {
       fail(err);
@@ -1904,6 +1928,9 @@ function App() {
       effort: (viaCodex ? options.codexEffort : effort) || undefined,
       mode: options.mode === 'plan' ? 'plan' : 'bypassPermissions',
       write: options.mode === 'bypassPermissions' ? true : undefined,
+      // Só leitura também não escreve na memória (o Plan já não escreve).
+      memory: options.mode === 'readonly' ? 'read' : undefined,
+      memory_from: !from && !fork ? chats.current.get(run.key)?.memoryFrom : undefined,
       root: q.folder || undefined,
       attachments: atts.length ? atts.map((a) => ({ name: a.name, media_type: a.mediaType, data: a.data })) : undefined,
       // O pedido não morre com a ligação: continua no hub e retoma-se de onde ficou.
@@ -2122,6 +2149,7 @@ function App() {
       effort: effort || undefined,
       mode: options.mode === 'plan' ? 'plan' : 'bypassPermissions',
       write: options.mode === 'bypassPermissions' ? true : undefined,
+      memory: options.mode === 'readonly' ? 'read' : undefined,
       root: dir || undefined,
     };
   }
@@ -2345,6 +2373,21 @@ function App() {
     };
   }, [moveAt]);
 
+  // O menu «Ler memória de…» também.
+  useEffect(() => {
+    if (!memAt) return;
+    const down = (e: MouseEvent) => {
+      if (!(e.target instanceof Element && e.target.closest('.mem-wrap'))) setMemAt(null);
+    };
+    const key = (e: globalThis.KeyboardEvent) => e.key === 'Escape' && setMemAt(null);
+    window.addEventListener('mousedown', down);
+    window.addEventListener('keydown', key);
+    return () => {
+      window.removeEventListener('mousedown', down);
+      window.removeEventListener('keydown', key);
+    };
+  }, [memAt]);
+
   // Ao trocar de conversa, a edição do nome e o menu de mover são abandonados.
   useEffect(() => {
     setMoveAt(null);
@@ -2427,6 +2470,26 @@ function App() {
     }
   }
   const session = sessions.find((s) => s.id === sessionId) ?? null;
+  // Memórias que esta conversa lê além da da empresa e da do projeto: as dela, se as mudou, senão as do projeto.
+  const memOwn = session && !forkOf ? session.memory_from !== undefined : current?.memoryFrom !== undefined;
+  const memLinks = (session && !forkOf ? session.memory_from : current?.memoryFrom) ?? project?.memory_from ?? [];
+
+  /** Muda as memórias ligadas da conversa à vista; null volta às do projeto. */
+  async function setChatMemory(links: string[] | null) {
+    if (session && !forkOf) {
+      if (!client) return;
+      try {
+        const r = await client.call<{ memory_from: string[] | null }>('session.setMemory', { session: session.id, memory_from: links });
+        setSessions((ss) => ss.map((x) => (x.id === session.id ? { ...x, memory_from: r.memory_from ?? undefined } : x)));
+      } catch (err) {
+        fail(err);
+      }
+      return;
+    }
+    if (!projectId) return;
+    if (!chats.current.has(viewKey)) chats.current.set(viewKey, newChat(projectId));
+    patchChat(viewKey, (c) => ({ ...c, memoryFrom: links ?? undefined }));
+  }
   // O motor: o da conversa, se ela já começou; senão o escolhido para as novas (se o hub tiver o Codex).
   const startedEngine: Engine | null = session ? (session.engine === 'codex' ? 'codex' : 'claude') : (current?.engine ?? (forkOf ? 'claude' : null));
   const engine: Engine = startedEngine ?? (codex && options.engine === 'codex' ? 'codex' : 'claude');
@@ -2492,8 +2555,15 @@ function App() {
             Browser
           </button>
         )}
-        <button className={'secondary' + (showPlans ? ' active' : '')} onClick={() => setShowPlans(!showPlans)} title="Planos: o COMPILOT planeia e audita, o executor escolhido implementa">
+        <button className={'secondary' + (showPlans ? ' active' : '')} onClick={() => (setShowMemory(false), setShowPlans(!showPlans))} title="Planos: o COMPILOT planeia e audita, o executor escolhido implementa">
           Planos
+        </button>
+        <button
+          className={'secondary' + (showMemory ? ' active' : '')}
+          onClick={() => (setShowPlans(false), setShowMemory(!showMemory))}
+          title={memPending ? `Memória: ${memPending} proposta(s) por rever` : 'Memória: o que as conversas guardam no hub, da empresa e de cada projeto'}
+        >
+          {memPending ? `Memória · ${memPending}` : 'Memória'}
         </button>
         <button className={'secondary' + (showActivity ? ' active' : '')} onClick={() => setShowActivity(!showActivity)}>
           Atividade
@@ -2532,7 +2602,22 @@ function App() {
           </div>
           {newProject !== null && (
             <div className="new-project">
-              <RenameInput className="" initial="" maxLength={80} label="Nome do projeto novo" placeholder="Nome do projeto" onDone={(name) => void createProject(name)} onCancel={() => setNewProject(null)} />
+              <RenameInput className="" initial="" maxLength={80} label="Nome do projeto novo" placeholder="Nome do projeto" onDone={(name) => void createProject(name)} onCancel={() => (setNewProject(null), setNewProjectLinks([]))} />
+              {projects.length > 0 && (
+                <div className="mem-pick" onMouseDown={(e) => e.preventDefault() /* o nome não perde o foco (gravava ao sair) */} title="As conversas do projeto novo também leem a memória destes projetos (da mesma empresa). Muda-se depois em Memória, ou em cada conversa.">
+                  <span className="muted">Ler memória de:</span>
+                  {projects.map((p) => (
+                    <label key={p.id}>
+                      <input
+                        type="checkbox"
+                        checked={newProjectLinks.includes(p.id)}
+                        onChange={(e) => setNewProjectLinks((l) => (e.target.checked ? [...l, p.id] : l.filter((x) => x !== p.id)))}
+                      />
+                      {p.name}
+                    </label>
+                  ))}
+                </div>
+              )}
             </div>
           )}
           <div className="side-list">
@@ -2653,7 +2738,17 @@ function App() {
             </div>
           )}
 
-          {showPlans ? (
+          {showMemory ? (
+            <MemoryView
+              client={client}
+              connected={connected}
+              projects={projects}
+              projectId={projectId}
+              onProject={(p) => setProjects((ps) => ps.map((x) => (x.id === p.id ? p : x)))}
+              onPending={setMemPending}
+              fail={fail}
+            />
+          ) : showPlans ? (
             <PlansView
               client={client}
               connected={connected}
@@ -2714,6 +2809,48 @@ function App() {
                               {p.name}
                             </button>
                           ))}
+                      </div>
+                    )}
+                  </span>
+                )}
+                {memEnabled && !forkOf && projects.length > 1 && (
+                  <span className="mem-wrap">
+                    <button
+                      className={'link mem-chip' + (memAt ? ' on' : '')}
+                      onClick={(e) => {
+                        const r = e.currentTarget.getBoundingClientRect();
+                        setMemAt((m) => (m ? null : { left: r.left, top: r.bottom + 4 }));
+                      }}
+                      disabled={!!session && !connected}
+                      title={
+                        'Memória: esta conversa lê a da empresa, a deste projeto' +
+                        (memLinks.length ? ` e a de ${memLinks.map((id) => projects.find((p) => p.id === id)?.name ?? id).join(', ')}` : '') +
+                        (memOwn ? ' (escolha só desta conversa)' : ' (a escolha do projeto)')
+                      }
+                      aria-expanded={!!memAt}
+                    >
+                      memória{memLinks.length ? ` +${memLinks.length}` : ''}
+                      {memOwn ? '*' : ''}
+                    </button>
+                    {memAt && (
+                      <div className="menu" role="menu" style={memAt}>
+                        <div className="menu-title">Ler memória de</div>
+                        {projects
+                          .filter((p) => p.id !== projectId)
+                          .map((p) => (
+                            <label key={p.id} className="menu-item mem-check">
+                              <input
+                                type="checkbox"
+                                checked={memLinks.includes(p.id)}
+                                onChange={(e) => void setChatMemory(e.target.checked ? [...memLinks, p.id] : memLinks.filter((x) => x !== p.id))}
+                              />
+                              {p.name}
+                            </label>
+                          ))}
+                        <button role="menuitem" className="menu-item" disabled={!memOwn} onClick={() => void setChatMemory(null)} title="Volta a seguir a escolha do projeto">
+                          Repor (a do projeto)
+                        </button>
+                        <div className="menu-hint muted">A memória da empresa e a do projeto leem-se sempre. Uma conversa já começada vê a mudança no próximo pedido.</div>
                       </div>
                     )}
                   </span>

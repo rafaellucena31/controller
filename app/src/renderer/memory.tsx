@@ -1,0 +1,865 @@
+// Módulo Memória: as notas que as conversas do COMPILOT guardam no hub, da
+// empresa (a instância) e de cada projeto. Aqui o utilizador vê o que mudou
+// hoje, aprova o que ficou «Por rever», procura, corrige e recupera do lixo.
+// Recarrega ao abrir e depois de cada ação feita aqui (sem stream).
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import type { AgentClient, MemEntry, MemNote, MemProposal, MemScope, Project, Session } from './agent';
+import { Markdown } from './md';
+
+const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+const TYPES: Record<string, string> = { user: 'Utilizador', feedback: 'Como trabalhar', project: 'Projeto', reference: 'Referência' };
+const ACTIONS: Record<string, string> = { create: 'Criada', update: 'Alterada', delete: 'Apagada', restore: 'Recuperada', external: 'Mudou por fora' };
+const PROPOSAL_ACTIONS: Record<string, string> = { create: 'Nova', update: 'Alterar', delete: 'Apagar' };
+
+type View = { k: 'today' } | { k: 'review' } | { k: 'search' } | { k: 'trash' } | { k: 'scope'; project: string; open?: string };
+
+function fmtTime(ts: string): string {
+  const d = new Date(ts);
+  const today = new Date();
+  const sameDay = d.toDateString() === today.toDateString();
+  return sameDay ? d.toLocaleTimeString('pt-PT', { hour: '2-digit', minute: '2-digit' }) : d.toLocaleString('pt-PT', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+}
+
+function localMidnight(): string {
+  const d = new Date();
+  d.setHours(0, 0, 0, 0);
+  return d.toISOString();
+}
+
+/** Texto inteiro de uma nota, para comparar versões. */
+function noteText(n?: MemNote | null): string {
+  if (!n) return '';
+  return `${n.description}\n[${n.type}]\n\n${n.body ?? ''}`;
+}
+
+/** Diferenças linha a linha (LCS); em textos muito grandes, tudo sai e tudo entra. */
+function lineDiff(a: string, b: string): { t: ' ' | '+' | '-'; l: string }[] {
+  const x = a ? a.split('\n') : [];
+  const y = b ? b.split('\n') : [];
+  if (x.length * y.length > 400_000) return [...x.map((l) => ({ t: '-' as const, l })), ...y.map((l) => ({ t: '+' as const, l }))];
+  const m = x.length;
+  const n = y.length;
+  const dp: number[][] = Array.from({ length: m + 1 }, () => new Array<number>(n + 1).fill(0));
+  for (let i = m - 1; i >= 0; i--) for (let j = n - 1; j >= 0; j--) dp[i][j] = x[i] === y[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+  const out: { t: ' ' | '+' | '-'; l: string }[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < m && j < n) {
+    if (x[i] === y[j]) out.push({ t: ' ', l: x[i++] }), j++;
+    else if (dp[i + 1][j] >= dp[i][j + 1]) out.push({ t: '-', l: x[i++] });
+    else out.push({ t: '+', l: y[j++] });
+  }
+  while (i < m) out.push({ t: '-', l: x[i++] });
+  while (j < n) out.push({ t: '+', l: y[j++] });
+  return out;
+}
+
+function NoteDiff({ before, after }: { before?: MemNote | null; after?: MemNote | null }) {
+  const lines = useMemo(() => lineDiff(noteText(before), noteText(after)), [before, after]);
+  return (
+    <pre className="diff">
+      {lines.map((d, i) => (
+        <div key={i} className={d.t === '+' ? 'add' : d.t === '-' ? 'del' : ''}>
+          {d.t + ' ' + (d.l || ' ')}
+        </div>
+      ))}
+    </pre>
+  );
+}
+
+/** Formulário de uma nota (nova, alteração ou proposta). */
+function NoteForm(props: {
+  initial: MemNote;
+  fixedName?: boolean;
+  scopes?: { value: string; label: string }[];
+  scope?: string;
+  busy: boolean;
+  onSave: (n: MemNote, scope: string) => void;
+  onCancel: () => void;
+}) {
+  const [n, setN] = useState<MemNote>({ ...props.initial, body: props.initial.body ?? '' });
+  const [scope, setScope] = useState(props.scope ?? '');
+  return (
+    <div className="mem-form">
+      <div className="mem-form-row">
+        <label className="field">
+          Nome
+          <input value={n.name} disabled={props.fixedName} maxLength={64} placeholder="ex.: docs-da-119" onChange={(e) => setN({ ...n, name: e.target.value.toLowerCase() })} />
+        </label>
+        <label className="field">
+          Tipo
+          <select value={n.type} onChange={(e) => setN({ ...n, type: e.target.value })}>
+            {Object.entries(TYPES).map(([v, l]) => (
+              <option key={v} value={v}>
+                {l}
+              </option>
+            ))}
+          </select>
+        </label>
+        {props.scopes && (
+          <label className="field">
+            Onde
+            <select value={scope} onChange={(e) => setScope(e.target.value)}>
+              {props.scopes.map((s) => (
+                <option key={s.value} value={s.value}>
+                  {s.label}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+      </div>
+      <label className="field">
+        Descrição (uma linha, até 150 caracteres)
+        <input value={n.description} maxLength={150} onChange={(e) => setN({ ...n, description: e.target.value.replace(/[\r\n]+/g, ' ') })} />
+      </label>
+      <label className="field">
+        Texto
+        <textarea rows={10} value={n.body} onChange={(e) => setN({ ...n, body: e.target.value })} />
+      </label>
+      <div className="actions">
+        <span className="hint">Nunca guardes passwords nem chaves: escreve só onde elas estão.</span>
+        <button className="secondary" onClick={props.onCancel} disabled={props.busy}>
+          Cancelar
+        </button>
+        <button onClick={() => props.onSave(n, scope)} disabled={props.busy || !n.name || !n.description.trim()}>
+          Guardar
+        </button>
+      </div>
+    </div>
+  );
+}
+
+export function MemoryView(props: {
+  client: AgentClient | null;
+  connected: boolean;
+  projects: Project[];
+  projectId: string | null;
+  onProject: (p: Project) => void;
+  onPending: (n: number) => void;
+  fail: (e: unknown) => void;
+}) {
+  const { client, connected, projects, onPending, fail } = props;
+  const [enabled, setEnabled] = useState<boolean | null>(null);
+  const [view, setView] = useState<View>({ k: 'today' });
+  const [pending, setPending] = useState<MemProposal[]>([]);
+  const [titles, setTitles] = useState<Record<string, string>>({});
+  const [sessionsOf, setSessionsOf] = useState<Record<string, Session[]>>({});
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [tick, setTick] = useState(0); // recarregar depois de uma ação
+  const reload = () => setTick((t) => t + 1);
+
+  const projectName = useCallback((id?: string) => (id ? (projects.find((p) => p.id === id)?.name ?? `projeto ${id}`) : 'Empresa'), [projects]);
+  const scopeLabel = (s: MemScope) => projectName(s.project);
+  const who = (o: { session?: string; author: string }) => {
+    const author = o.author === 'user' ? 'tu' : o.author;
+    if (!o.session) return author;
+    return `${author} · «${titles[o.session] ?? (o.session.startsWith('fork-') ? 'fork' : o.session.slice(0, 8))}»`;
+  };
+
+  /** Corre uma ação; o erro fica à vista no módulo. */
+  async function act<T>(fn: () => Promise<T>): Promise<T | undefined> {
+    setBusy(true);
+    setError('');
+    try {
+      const r = await fn();
+      reload();
+      return r;
+    } catch (e) {
+      setError(errText(e));
+      return undefined;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // Ao abrir: se o hub tem memória, as propostas e os títulos das conversas.
+  useEffect(() => {
+    if (!client || !connected) return;
+    client
+      .call<{ enabled: boolean }>('memory.info')
+      .then((r) => setEnabled(!!r?.enabled))
+      .catch(() => setEnabled(false));
+  }, [client, connected]);
+  useEffect(() => {
+    if (!client || !connected || !enabled) return;
+    client
+      .call<MemProposal[]>('memory.review.list', { status: 'pending' })
+      .then((ps) => {
+        setPending(ps ?? []);
+        onPending((ps ?? []).length);
+      })
+      .catch(fail);
+  }, [client, connected, enabled, tick, onPending, fail]);
+  useEffect(() => {
+    if (!client || !connected || !enabled) return;
+    let cancelled = false;
+    Promise.all(projects.map((p) => client.call<Session[]>('session.list', { project: p.id }).then((ss) => [p.id, ss ?? []] as const)))
+      .then((all) => {
+        if (cancelled) return;
+        const t: Record<string, string> = {};
+        const by: Record<string, Session[]> = {};
+        for (const [pid, ss] of all) {
+          by[pid] = ss;
+          for (const s of ss) t[s.id] = s.title || 'Conversa';
+        }
+        setTitles(t);
+        setSessionsOf(by);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [client, connected, enabled, projects]);
+
+  if (!client || !connected) return <div className="plans"><div className="empty"><p>Sem ligação ao hub.</p></div></div>;
+  if (enabled === false)
+    return (
+      <div className="plans">
+        <div className="empty">
+          <p>Este hub não tem a memória ligada. Arranca o controller-hub com «--memory» (e uma instância nas Definições).</p>
+        </div>
+      </div>
+    );
+  if (enabled === null) return <div className="plans" />;
+
+  const sel = (v: View) => JSON.stringify(v) === JSON.stringify(view);
+  const scopeSel = (p: string) => view.k === 'scope' && view.project === p;
+
+  return (
+    <div className="plans memory">
+      <div className="plans-side">
+        <div className="plans-list">
+          <button className={'item' + (sel({ k: 'today' }) ? ' sel' : '')} onClick={() => setView({ k: 'today' })}>
+            Hoje
+          </button>
+          <button className={'item' + (sel({ k: 'review' }) ? ' sel' : '')} onClick={() => setView({ k: 'review' })}>
+            <span>
+              Por rever {pending.length > 0 && <span className="state pausado">{pending.length}</span>}
+            </span>
+          </button>
+          <button className={'item' + (sel({ k: 'search' }) ? ' sel' : '')} onClick={() => setView({ k: 'search' })}>
+            Procurar
+          </button>
+          <button className={'item' + (sel({ k: 'trash' }) ? ' sel' : '')} onClick={() => setView({ k: 'trash' })}>
+            Lixo
+          </button>
+          <div className="side-head mem-head">
+            <span>Notas</span>
+          </div>
+          <button className={'item' + (scopeSel('') ? ' sel' : '')} onClick={() => setView({ k: 'scope', project: '' })} title="Memória da empresa: todos os projetos desta instância a leem">
+            Empresa
+          </button>
+          {projects.map((p) => (
+            <button key={p.id} className={'item' + (scopeSel(p.id) ? ' sel' : '')} onClick={() => setView({ k: 'scope', project: p.id })}>
+              {p.name}
+            </button>
+          ))}
+        </div>
+      </div>
+      <div className="plans-main">
+        <div className="plan">
+          {error && <div className="plan-error">{error}</div>}
+          {view.k === 'today' && <Today key={tick} client={client} pendingCount={pending.length} openReview={() => setView({ k: 'review' })} scopeLabel={scopeLabel} who={who} fail={fail} />}
+          {view.k === 'review' && (
+            <Review
+              client={client}
+              pending={pending}
+              projects={projects}
+              busy={busy}
+              act={act}
+              scopeLabel={scopeLabel}
+              who={who}
+            />
+          )}
+          {view.k === 'search' && <Search client={client} scopeLabel={scopeLabel} open={(project, name) => setView({ k: 'scope', project, open: name })} fail={fail} />}
+          {view.k === 'trash' && <Trash key={tick} client={client} busy={busy} act={act} scopeLabel={scopeLabel} who={who} fail={fail} />}
+          {view.k === 'scope' && (
+            <ScopeView
+              key={view.project + ':' + tick}
+              client={client}
+              project={projects.find((p) => p.id === view.project) ?? null}
+              projects={projects}
+              sessions={sessionsOf[view.project] ?? []}
+              open={view.open}
+              busy={busy}
+              act={act}
+              who={who}
+              onProject={props.onProject}
+              fail={fail}
+            />
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+type Act = <T>(fn: () => Promise<T>) => Promise<T | undefined>;
+
+/** Lista de entradas do diário (mais recentes primeiro), cada uma com as suas diferenças. */
+function EntryList(props: {
+  client: AgentClient;
+  entries: MemEntry[];
+  scopeLabel: (s: MemScope) => string;
+  who: (o: { session?: string; author: string }) => string;
+  showScope?: boolean;
+}) {
+  const [open, setOpen] = useState<string | null>(null);
+  const [current, setCurrent] = useState<Record<string, MemNote | null>>({});
+  const key = (e: MemEntry) => (e.scope.project ?? '') + '/' + e.name;
+  // O estado depois de cada entrada é o «antes» da entrada seguinte da mesma
+  // nota; na mais recente, é a nota tal como está agora.
+  const after = useMemo(() => {
+    const out = new Map<string, MemNote | null | undefined>();
+    const newer = new Map<string, MemEntry>();
+    for (const e of props.entries) {
+      const n = newer.get(key(e));
+      out.set(e.id, n ? (n.prev ?? null) : e.version ? undefined : null);
+      newer.set(key(e), e);
+    }
+    return out;
+  }, [props.entries]);
+
+  function toggle(e: MemEntry) {
+    if (open === e.id) return setOpen(null);
+    setOpen(e.id);
+    if (after.get(e.id) === undefined && !(e.id in current)) {
+      props.client
+        .call<MemNote>('memory.read', { project: e.scope.project ?? '', name: e.name })
+        .then((n) => setCurrent((c) => ({ ...c, [e.id]: n })))
+        .catch(() => setCurrent((c) => ({ ...c, [e.id]: null })));
+    }
+  }
+
+  if (props.entries.length === 0) return <p className="muted">Nada.</p>;
+  return (
+    <div className="tasks">
+      {props.entries.map((e) => {
+        const a = after.get(e.id);
+        const afterNote = a === undefined ? current[e.id] : a;
+        return (
+          <div key={e.id} className="task">
+            <div className="task-head">
+              <span className={'state' + (e.action === 'delete' ? ' falhada' : e.action === 'create' ? ' concluida' : '')}>{ACTIONS[e.action] ?? e.action}</span>
+              <span className="task-id">{e.name}</span>
+              {props.showScope !== false && <span className="muted">{props.scopeLabel(e.scope)}</span>}
+              <span className="spacer" />
+              <span className="muted">
+                {fmtTime(e.ts)} · {props.who(e.origin)}
+              </span>
+              <button className="link" onClick={() => toggle(e)}>
+                {open === e.id ? 'fechar' : 'diferenças'}
+              </button>
+            </div>
+            {open === e.id && (afterNote === undefined && !(e.id in current) ? <p className="muted">A carregar…</p> : <NoteDiff before={e.prev} after={afterNote} />)}
+            {open === e.id && a === undefined && current[e.id] && current[e.id]!.version !== e.version && <p className="muted">A nota voltou a mudar depois disto: as diferenças são até à versão atual.</p>}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function Today(props: {
+  client: AgentClient;
+  pendingCount: number;
+  openReview: () => void;
+  scopeLabel: (s: MemScope) => string;
+  who: (o: { session?: string; author: string }) => string;
+  fail: (e: unknown) => void;
+}) {
+  const [entries, setEntries] = useState<MemEntry[] | null>(null);
+  useEffect(() => {
+    props.client
+      .call<MemEntry[]>('memory.journal', { since: localMidnight() })
+      .then((es) => setEntries(es ?? []))
+      .catch(props.fail);
+  }, []);
+  return (
+    <>
+      <div className="plan-head">
+        <div>
+          <h2>Hoje</h2>
+          <p className="muted">O que as conversas e tu mudaram na memória desde a meia-noite.</p>
+        </div>
+      </div>
+      {props.pendingCount > 0 && (
+        <div className="plan-bar">
+          <span>
+            {props.pendingCount} proposta{props.pendingCount === 1 ? '' : 's'} à espera de aprovação.
+          </span>
+          <button className="secondary" onClick={props.openReview}>
+            Ver «Por rever»
+          </button>
+        </div>
+      )}
+      {entries === null ? <p className="muted">A carregar…</p> : <EntryList client={props.client} entries={entries} scopeLabel={props.scopeLabel} who={props.who} />}
+    </>
+  );
+}
+
+function Review(props: {
+  client: AgentClient;
+  pending: MemProposal[];
+  projects: Project[];
+  busy: boolean;
+  act: Act;
+  scopeLabel: (s: MemScope) => string;
+  who: (o: { session?: string; author: string }) => string;
+}) {
+  const [editing, setEditing] = useState<string | null>(null);
+  const [showDiff, setShowDiff] = useState<string | null>(null);
+  const [current, setCurrent] = useState<Record<string, MemNote | null>>({});
+  const scopes = [{ value: '', label: 'Empresa' }, ...props.projects.map((p) => ({ value: p.id, label: p.name }))];
+  const secrets = props.pending.filter((p) => p.flags?.includes('secret')).length;
+
+  function diff(p: MemProposal) {
+    if (showDiff === p.id) return setShowDiff(null);
+    setShowDiff(p.id);
+    if (p.action !== 'create' && !(p.id in current)) {
+      props.client
+        .call<MemNote>('memory.read', { project: p.scope.project ?? '', name: p.note.name })
+        .then((n) => setCurrent((c) => ({ ...c, [p.id]: n })))
+        .catch(() => setCurrent((c) => ({ ...c, [p.id]: null })));
+    }
+  }
+
+  return (
+    <>
+      <div className="plan-head">
+        <div>
+          <h2>Por rever</h2>
+          <p className="muted">O que os modelos propuseram para a memória da empresa e o que foi importado. Nada disto entra sem a tua aprovação.</p>
+        </div>
+        {props.pending.length > 1 && (
+          <button
+            disabled={props.busy}
+            onClick={() => {
+              if (secrets && !window.confirm(`${secrets} proposta(s) parecem ter um segredo. Aceitar todas na mesma?`)) return;
+              void props.act(async () => {
+                const r = await props.client.call<{ accepted: number; failed: Record<string, string> }>('memory.review.acceptAll');
+                const f = Object.values(r.failed ?? {});
+                if (f.length) throw new Error(`${r.accepted} aceite(s); ${f.length} falharam: ${f.join('; ')}`);
+              });
+            }}
+          >
+            Aceitar todas ({props.pending.length})
+          </button>
+        )}
+      </div>
+      {props.pending.length === 0 && <p className="muted">Nada à espera.</p>}
+      <div className="tasks">
+        {props.pending.map((p) => (
+          <div key={p.id} className="task">
+            <div className="task-head">
+              <span className={'state' + (p.action === 'delete' ? ' falhada' : '')}>{PROPOSAL_ACTIONS[p.action] ?? p.action}</span>
+              <span className="task-id">{p.note.name}</span>
+              <span className="muted">{props.scopeLabel(p.scope)}</span>
+              <span className="spacer" />
+              <span className="muted">
+                {fmtTime(p.created)} · {props.who(p.origin)}
+              </span>
+            </div>
+            {p.flags?.includes('secret') && <div className="task-note warn-note">Parece ter um segredo (password, chave ou token). Guarda só onde ele está.</div>}
+            {editing === p.id ? (
+              <NoteForm
+                initial={p.note}
+                fixedName={p.action !== 'create'}
+                scopes={p.action === 'create' ? scopes : undefined}
+                scope={p.scope.project ?? ''}
+                busy={props.busy}
+                onCancel={() => setEditing(null)}
+                onSave={(n, scope) =>
+                  void props.act(async () => {
+                    await props.client.call('memory.review.edit', { id: p.id, project: p.action === 'create' ? scope : (p.scope.project ?? ''), note: n });
+                    setEditing(null);
+                  })
+                }
+              />
+            ) : (
+              <>
+                <div className="task-desc">{p.note.description}</div>
+                {p.reason && <div className="task-meta muted">Motivo: {p.reason}</div>}
+                {showDiff === p.id ? (
+                  p.action === 'create' ? (
+                    <div className="mem-body">
+                      <Markdown text={p.note.body ?? ''} />
+                    </div>
+                  ) : p.id in current ? (
+                    <NoteDiff before={current[p.id]} after={p.action === 'delete' ? null : p.note} />
+                  ) : (
+                    <p className="muted">A carregar…</p>
+                  )
+                ) : null}
+                <div className="actions">
+                  <button className="link" onClick={() => diff(p)}>
+                    {showDiff === p.id ? 'fechar' : p.action === 'create' ? 'ver texto' : 'diferenças'}
+                  </button>
+                  <span className="spacer" />
+                  {p.action !== 'delete' && (
+                    <button className="secondary" disabled={props.busy} onClick={() => setEditing(p.id)}>
+                      Editar
+                    </button>
+                  )}
+                  <button
+                    className="secondary"
+                    disabled={props.busy}
+                    onClick={() => {
+                      const why = window.prompt('Porque não? (opcional)', '');
+                      if (why === null) return;
+                      void props.act(() => props.client.call('memory.review.reject', { id: p.id, why }));
+                    }}
+                  >
+                    Rejeitar
+                  </button>
+                  <button disabled={props.busy} onClick={() => void props.act(() => props.client.call('memory.review.accept', { id: p.id }))}>
+                    Aceitar
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        ))}
+      </div>
+    </>
+  );
+}
+
+function Search(props: { client: AgentClient; scopeLabel: (s: MemScope) => string; open: (project: string, name: string) => void; fail: (e: unknown) => void }) {
+  const [q, setQ] = useState('');
+  const [hits, setHits] = useState<{ project: string; note: MemNote }[] | null>(null);
+  function run() {
+    if (!q.trim()) return;
+    props.client
+      .call<{ project: string; note: MemNote }[]>('memory.search', { query: q })
+      .then((h) => setHits(h ?? []))
+      .catch(props.fail);
+  }
+  return (
+    <>
+      <div className="plan-head">
+        <div>
+          <h2>Procurar</h2>
+          <p className="muted">Em todas as notas desta instância: empresa e projetos. Todas as palavras têm de aparecer.</p>
+        </div>
+      </div>
+      <div className="plan-bar">
+        <input className="mem-search" autoFocus value={q} placeholder="ex.: documentação 119" onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && run()} />
+        <button onClick={run} disabled={!q.trim()}>
+          Procurar
+        </button>
+      </div>
+      {hits && hits.length === 0 && <p className="muted">Nada encontrado.</p>}
+      <div className="tasks">
+        {hits?.map((h) => (
+          <button key={h.project + '/' + h.note.name} className="task mem-hit" onClick={() => props.open(h.project, h.note.name)}>
+            <div className="task-head">
+              <span className="task-id">{h.note.name}</span>
+              <span className="muted">{props.scopeLabel({ project: h.project || undefined })}</span>
+              <span className="spacer" />
+              <span className="state">{TYPES[h.note.type] ?? h.note.type}</span>
+            </div>
+            <div className="task-desc">{h.note.description}</div>
+          </button>
+        ))}
+      </div>
+    </>
+  );
+}
+
+function Trash(props: {
+  client: AgentClient;
+  busy: boolean;
+  act: Act;
+  scopeLabel: (s: MemScope) => string;
+  who: (o: { session?: string; author: string }) => string;
+  fail: (e: unknown) => void;
+}) {
+  const [entries, setEntries] = useState<MemEntry[] | null>(null);
+  const [open, setOpen] = useState<string | null>(null);
+  useEffect(() => {
+    props.client
+      .call<MemEntry[]>('memory.trash')
+      .then((es) => setEntries(es ?? []))
+      .catch(props.fail);
+  }, []);
+  async function restore(e: MemEntry) {
+    let name = '';
+    for (;;) {
+      try {
+        await props.client.call('memory.restore', { id: e.id, name });
+        return;
+      } catch (err) {
+        if (!/já existe/.test(errText(err))) throw err;
+        const n = window.prompt(`Já há uma nota «${name || e.name}» em ${props.scopeLabel(e.scope)}. Recuperar com outro nome:`, (name || e.name) + '-antiga');
+        if (!n) return;
+        name = n.trim().toLowerCase();
+      }
+    }
+  }
+  return (
+    <>
+      <div className="plan-head">
+        <div>
+          <h2>Lixo</h2>
+          <p className="muted">Notas apagadas. Recuperar volta a gravá-las tal como estavam.</p>
+        </div>
+      </div>
+      {entries === null ? (
+        <p className="muted">A carregar…</p>
+      ) : entries.length === 0 ? (
+        <p className="muted">O lixo está vazio.</p>
+      ) : (
+        <div className="tasks">
+          {entries.map((e) => (
+            <div key={e.id} className="task">
+              <div className="task-head">
+                <span className="task-id">{e.name}</span>
+                <span className="muted">{props.scopeLabel(e.scope)}</span>
+                <span className="spacer" />
+                <span className="muted">
+                  {fmtTime(e.ts)} · {props.who(e.origin)}
+                </span>
+                <button className="link" onClick={() => setOpen(open === e.id ? null : e.id)}>
+                  {open === e.id ? 'fechar' : 'ver'}
+                </button>
+                <button className="secondary" disabled={props.busy} onClick={() => void props.act(() => restore(e))}>
+                  Recuperar
+                </button>
+              </div>
+              <div className="task-desc">{e.prev?.description}</div>
+              {open === e.id && (
+                <div className="mem-body">
+                  <Markdown text={e.prev?.body ?? ''} />
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </>
+  );
+}
+
+/** As notas de um scope (empresa ou projeto), as ligações e as conversas do projeto. */
+function ScopeView(props: {
+  client: AgentClient;
+  project: Project | null;
+  projects: Project[];
+  sessions: Session[];
+  open?: string;
+  busy: boolean;
+  act: Act;
+  who: (o: { session?: string; author: string }) => string;
+  onProject: (p: Project) => void;
+  fail: (e: unknown) => void;
+}) {
+  const pid = props.project?.id ?? '';
+  const [tab, setTab] = useState<'notes' | 'sessions'>('notes');
+  const [notes, setNotes] = useState<MemNote[] | null>(null);
+  const [open, setOpen] = useState<Record<string, MemNote>>({});
+  const [editing, setEditing] = useState<string | null>(null); // nome, ou '' para uma nova
+  const [history, setHistory] = useState<{ name: string; entries: MemEntry[] } | null>(null);
+  const [session, setSession] = useState<{ id: string; entries: MemEntry[] } | null>(null);
+  const others = props.projects.filter((p) => p.id !== pid);
+
+  useEffect(() => {
+    props.client
+      .call<MemNote[]>('memory.list', { project: pid })
+      .then((ns) => setNotes(ns ?? []))
+      .catch(props.fail);
+    if (props.open) expand(props.open);
+  }, []);
+
+  function expand(name: string) {
+    if (open[name]) {
+      const { [name]: _, ...rest } = open;
+      return setOpen(rest);
+    }
+    props.client
+      .call<MemNote>('memory.read', { project: pid, name })
+      .then((n) => setOpen((o) => ({ ...o, [name]: n })))
+      .catch(props.fail);
+  }
+  function showHistory(name: string) {
+    if (history?.name === name) return setHistory(null);
+    props.client
+      .call<MemEntry[]>('memory.journal', { project: pid, name })
+      .then((es) => setHistory({ name, entries: es ?? [] }))
+      .catch(props.fail);
+  }
+  function showSession(id: string) {
+    if (session?.id === id) return setSession(null);
+    props.client
+      .call<MemEntry[]>('memory.journal', { session: id })
+      .then((es) => setSession({ id, entries: es ?? [] }))
+      .catch(props.fail);
+  }
+  function setLinks(ids: string[]) {
+    if (!props.project) return;
+    const p = props.project;
+    void props.act(async () => {
+      const r = await props.client.call<{ memory_from: string[] | null }>('project.setMemory', { project: p.id, memory_from: ids });
+      props.onProject({ ...p, memory_from: r.memory_from ?? [] });
+    });
+  }
+  const links = props.project?.memory_from ?? [];
+
+  return (
+    <>
+      <div className="plan-head">
+        <div>
+          <h2>{props.project ? props.project.name : 'Empresa'}</h2>
+          <p className="muted">
+            {props.project
+              ? 'Notas deste projeto: as conversas dele leem-nas e escrevem-nas.'
+              : 'Notas da empresa: todos os projetos desta instância as leem. O que os modelos propõem aqui passa por «Por rever».'}
+          </p>
+        </div>
+        {tab === 'notes' && (
+          <button disabled={props.busy} onClick={() => setEditing('')}>
+            + Nova nota
+          </button>
+        )}
+      </div>
+      {props.project && (
+        <>
+          {others.length > 0 && (
+            <div className="plan-bar mem-links">
+              <span>Lê também a memória de:</span>
+              {others.map((o) => (
+                <label key={o.id}>
+                  <input
+                    type="checkbox"
+                    checked={links.includes(o.id)}
+                    disabled={props.busy}
+                    onChange={(e) => setLinks(e.target.checked ? [...links, o.id] : links.filter((x) => x !== o.id))}
+                  />
+                  {o.name}
+                </label>
+              ))}
+            </div>
+          )}
+          <div className="plan-bar">
+            <button className={tab === 'notes' ? '' : 'secondary'} onClick={() => setTab('notes')}>
+              Notas
+            </button>
+            <button className={tab === 'sessions' ? '' : 'secondary'} onClick={() => setTab('sessions')}>
+              Por conversa
+            </button>
+          </div>
+        </>
+      )}
+
+      {tab === 'notes' && (
+        <>
+          {editing === '' && (
+            <div className="task">
+              <NoteForm
+                initial={{ name: '', description: '', type: 'project', body: '' }}
+                busy={props.busy}
+                onCancel={() => setEditing(null)}
+                onSave={(n) =>
+                  void props.act(async () => {
+                    await props.client.call('memory.write', { project: pid, note: n });
+                    setEditing(null);
+                  })
+                }
+              />
+            </div>
+          )}
+          {notes === null ? (
+            <p className="muted">A carregar…</p>
+          ) : notes.length === 0 && editing !== '' ? (
+            <p className="muted">Ainda não há notas aqui.</p>
+          ) : (
+            <div className="tasks">
+              {notes.map((m) => {
+                const n = open[m.name];
+                return (
+                  <div key={m.name} className="task">
+                    <div className="task-head">
+                      <span className="task-id">{m.name}</span>
+                      <span className="state">{TYPES[m.type] ?? m.type}</span>
+                      <span className="spacer" />
+                      <button className="link" onClick={() => expand(m.name)}>
+                        {n ? 'fechar' : 'abrir'}
+                      </button>
+                      <button className="link" onClick={() => showHistory(m.name)}>
+                        histórico
+                      </button>
+                    </div>
+                    <div className="task-desc">{m.description}</div>
+                    {n && editing !== m.name && (
+                      <>
+                        <div className="mem-body">
+                          <Markdown text={n.body ?? ''} />
+                        </div>
+                        <div className="actions">
+                          <button className="secondary" disabled={props.busy} onClick={() => setEditing(m.name)}>
+                            Editar
+                          </button>
+                          <button
+                            className="danger"
+                            disabled={props.busy}
+                            onClick={() => {
+                              if (!window.confirm(`Apagar a nota «${m.name}»? Fica no lixo e pode ser recuperada.`)) return;
+                              void props.act(() => props.client.call('memory.delete', { project: pid, name: m.name, version: n.version }));
+                            }}
+                          >
+                            Apagar
+                          </button>
+                        </div>
+                      </>
+                    )}
+                    {n && editing === m.name && (
+                      <NoteForm
+                        initial={n}
+                        fixedName
+                        busy={props.busy}
+                        onCancel={() => setEditing(null)}
+                        onSave={(x) =>
+                          void props.act(async () => {
+                            await props.client.call('memory.write', { project: pid, note: x, version: n.version });
+                            setEditing(null);
+                          })
+                        }
+                      />
+                    )}
+                    {history?.name === m.name && (
+                      <div className="mem-history">
+                        <EntryList client={props.client} entries={history.entries} scopeLabel={() => ''} who={props.who} showScope={false} />
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </>
+      )}
+
+      {tab === 'sessions' && (
+        <div className="tasks">
+          {props.sessions.length === 0 && <p className="muted">Este projeto ainda não tem conversas.</p>}
+          {props.sessions.map((s) => (
+            <div key={s.id} className="task">
+              <div className="task-head">
+                <span>{s.title || 'Conversa'}</span>
+                <span className="spacer" />
+                <span className="muted">{fmtTime(s.updated)}</span>
+                <button className="link" onClick={() => showSession(s.id)}>
+                  {session?.id === s.id ? 'fechar' : 'o que mudou'}
+                </button>
+              </div>
+              {session?.id === s.id && <EntryList client={props.client} entries={session.entries} scopeLabel={(sc) => (sc.project ? (props.projects.find((p) => p.id === sc.project)?.name ?? '') : 'Empresa')} who={props.who} />}
+            </div>
+          ))}
+        </div>
+      )}
+    </>
+  );
+}

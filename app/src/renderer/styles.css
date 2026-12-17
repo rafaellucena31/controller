@@ -1873,3 +1873,89 @@ button.lock-btn {
   margin-top: 10px;
   accent-color: var(--accent, #6366f1);
 }
+
+/* Memória */
+.memory input:not([type='checkbox']),
+.memory select {
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 5px 8px;
+  font: inherit;
+}
+.memory .mem-head {
+  margin-top: 10px;
+  padding: 0 8px;
+}
+.mem-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+.mem-form-row {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.mem-form .field input {
+  width: 100%;
+}
+.mem-body {
+  margin-top: 8px;
+  padding: 2px 12px;
+  border-left: 2px solid var(--line);
+}
+.mem-history {
+  margin-top: 8px;
+}
+.mem-search {
+  flex: 1;
+  min-width: 220px;
+}
+.task.mem-hit {
+  display: block;
+  width: 100%;
+  text-align: left;
+  color: var(--text);
+  font-weight: normal;
+  cursor: pointer;
+}
+.task.mem-hit:hover {
+  border-color: var(--accent);
+}
+.mem-links label,
+.mem-pick label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text);
+}
+.mem-pick {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  padding: 6px 2px 0;
+  font-size: 12px;
+}
+.mem-wrap {
+  display: inline-flex;
+  flex-shrink: 0;
+}
+.mem-chip {
+  font-size: 12px;
+}
+.mem-chip.on {
+  color: var(--text);
+}
+label.menu-item.mem-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+.menu-hint {
+  padding: 6px 10px 4px;
+  font-size: 11px;
+}

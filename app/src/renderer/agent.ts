@@ -99,6 +99,8 @@ export interface Project {
   name: string;
   dir: string;
   created: string;
+  /** Projetos (da mesma instância) cuja memória as conversas deste projeto leem. */
+  memory_from?: string[];
 }
 
 export interface Session {
@@ -113,6 +115,50 @@ export interface Session {
   engine?: string;
   /** Um pedido desta conversa está a correr no hub e pode ser retomado (chat.attach). */
   running?: { turn: string; prompt: string; started: string; write?: boolean; by?: string };
+  /** Memórias ligadas só desta conversa; ausente = as do projeto. */
+  memory_from?: string[];
+}
+
+/** Uma nota da memória do hub. */
+export interface MemNote {
+  name: string;
+  description: string;
+  type: string;
+  body?: string;
+  version?: string;
+}
+
+/** Onde fica uma nota: sem project é a memória da empresa (a instância). */
+export interface MemScope {
+  project?: string;
+}
+
+/** Uma linha do diário da memória: o que mudou, quando e por quem. */
+export interface MemEntry {
+  id: string;
+  ts: string;
+  scope: MemScope;
+  name: string;
+  action: string;
+  origin: { session?: string; author: string };
+  version?: string;
+  prev_version?: string;
+  /** O conteúdo antes desta ação. */
+  prev?: MemNote;
+}
+
+/** Uma proposta à espera em «Por rever». */
+export interface MemProposal {
+  id: string;
+  created: string;
+  scope: MemScope;
+  action: string;
+  note: MemNote;
+  base?: string;
+  origin: { session?: string; author: string };
+  reason?: string;
+  flags?: string[];
+  status: string;
 }
 
 /** Resposta de chat.attach: o fim de um pedido retomado. */

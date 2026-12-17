@@ -238,6 +238,10 @@ func main() {
 			cfg.ShareURL = ro.URL
 		}
 	}
+	if ro.Enabled() && cfg.Memory != nil {
+		// Os conectores de partilha da memória nascem no mesmo relay.
+		cfg.MemRelay = &hub.MemRelay{URL: ro.URL, Token: ro.Token, Pin: ro.Pin}
+	}
 	h := hub.New(cfg)
 	password = ""
 

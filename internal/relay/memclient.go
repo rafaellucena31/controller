@@ -99,6 +99,9 @@ func MemClientFor(relay, pin string) (*MemClient, error) {
 	return c, nil
 }
 
+// Base é o endereço do relay (https://host[:porta]), para o link.
+func (c *MemClient) Base() string { return c.base }
+
 // memBase reduz o endereço de um relay a https://host[:porta]. Os erros não
 // repetem o endereço: pode trazer um segredo (o fragmento de um link).
 func memBase(relay string) (string, error) {
@@ -263,11 +266,26 @@ func (c *MemClient) Caps(ctx context.Context) (MemCaps, error) {
 // Register regista um conector, com o token do relay. Só cria: um id que já
 // existe dá memshare.CodeExists (o hub confirma pelo State se era o dele).
 func (c *MemClient) Register(ctx context.Context, relayToken, id string, read, write []byte) error {
-	if err := errors.Join(checkID(id), checkToken(read), checkToken(write)); err != nil {
+	if err := checkToken(read); err != nil {
 		return err
 	}
+	return c.RegisterHashed(ctx, relayToken, id, memshare.TokenHash(read), write)
+}
+
+// RegisterHashed é o Register com o hash do token de leitura, que é o que o
+// hub guarda (para repetir um registo por confirmar sem o token).
+func (c *MemClient) RegisterHashed(ctx context.Context, relayToken, id, readHash string, write []byte) error {
+	if err := checkID(id); err != nil {
+		return err
+	}
+	if err := checkToken(write); err != nil {
+		return err
+	}
+	if !memshare.ValidHash(readHash) || readHash == memshare.TokenHash(write) {
+		return errors.New("relay: hash de leitura inválido")
+	}
 	body, _ := json.Marshal(map[string]string{
-		"id": id, "read": memshare.TokenHash(read), "write": memshare.TokenHash(write)})
+		"id": id, "read": readHash, "write": memshare.TokenHash(write)})
 	var out struct {
 		ID string `json:"id"`
 	}

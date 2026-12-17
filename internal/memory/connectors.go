@@ -1,0 +1,300 @@
+package memory
+
+import (
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+)
+
+// Conectores de partilha (memória externa): quem partilha publica as notas de
+// alguns projetos, cifradas, num relay. Cada instância guarda os seus em
+// instances/<chave>/connectors.json, com o lock da instância. O ficheiro tem
+// as chaves do conector: fica só no hub (0600) e nunca vai para a app.
+//
+// Ver o plano «memória externa por conectores», secção 4.
+
+// MaxConnectors é o máximo de conectores por instância (os revogados não contam).
+const MaxConnectors = 16
+
+const connectorsFile = "connectors.json"
+
+// Estados de um conector.
+const (
+	ConnRegistering = "registering" // criado; o registo no relay ainda não foi confirmado
+	ConnRegistered  = "registered"  // registado no relay; ainda sem nenhum commit
+	ConnPublished   = "published"   // o relay confirmou pelo menos um commit
+	ConnRevoking    = "revoking"    // revogação pedida, ainda não confirmada pelo relay
+	ConnRevoked     = "revoked"     // revogado: definitivo
+)
+
+var (
+	ErrConnLimit   = fmt.Errorf("já há %d conectores nesta instância", MaxConnectors)
+	ErrNoConnector = errors.New("conector desconhecido")
+)
+
+// Connector é um conector de partilha, como fica no disco.
+type Connector struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Instance string `json:"instance"` // o código da instância (a pasta só tem o hash)
+
+	// O relay onde o conector nasceu e onde continua a publicar.
+	Relay string `json:"relay"` // https://host[:porta]
+	Pin   string `json:"pin,omitempty"`
+
+	EncKey     string `json:"enc_key"`     // k_cifra, em hex: nunca sai do hub
+	ReadHash   string `json:"read_hash"`   // SHA-256 do token de leitura (o relay guarda o mesmo)
+	WriteToken string `json:"write_token"` // token de escrita, em hex: só este hub o tem
+
+	// Âmbito: todos os projetos da instância (também os criados depois), ou
+	// a lista; a empresa é à parte.
+	All      bool     `json:"all"`
+	Projects []string `json:"projects,omitempty"`
+	Company  bool     `json:"company,omitempty"`
+
+	Created time.Time `json:"created"`
+	State   string    `json:"state"`
+	Seq     uint64    `json:"seq"`             // a última sequência usada (nunca volta atrás)
+	Error   string    `json:"error,omitempty"` // o último erro, para a app
+}
+
+// lowerHex diz se s é hex minúsculo com n bytes (a forma canónica do
+// protocolo: o relay recusa maiúsculas).
+func lowerHex(s string, n int) bool {
+	b, err := hex.DecodeString(s)
+	return err == nil && len(b) == n && s == strings.ToLower(s)
+}
+
+var connStates = map[string]bool{ConnRegistering: true, ConnRegistered: true, ConnPublished: true, ConnRevoking: true, ConnRevoked: true}
+
+// connNext são as mudanças de estado permitidas (além de ficar no mesmo).
+var connNext = map[string][]string{
+	ConnRegistering: {ConnRegistered, ConnRevoking},
+	ConnRegistered:  {ConnPublished, ConnRevoking},
+	ConnPublished:   {ConnRevoking},
+	ConnRevoking:    {ConnRevoked},
+}
+
+func (c Connector) check() error {
+	switch {
+	case !lowerHex(c.ID, 16), c.Instance == "", c.Name == "", !strings.HasPrefix(c.Relay, "https://"),
+		c.Pin != "" && !lowerHex(c.Pin, 32):
+		return fmt.Errorf("%w: conector", ErrInvalid)
+	case !lowerHex(c.EncKey, 32), !lowerHex(c.ReadHash, 32), !lowerHex(c.WriteToken, 32):
+		return fmt.Errorf("%w: chaves do conector", ErrInvalid)
+	case !connStates[c.State]:
+		return fmt.Errorf("%w: estado do conector", ErrInvalid)
+	case c.All && len(c.Projects) > 0, !c.All && len(c.Projects) == 0 && !c.Company:
+		return fmt.Errorf("%w: âmbito do conector", ErrInvalid)
+	}
+	return nil
+}
+
+// mine diz se c é um conector válido da pasta key. Os outros (copiados de
+// outra instância, ou estragados) ficam no ficheiro, mas não se veem nem se
+// mudam.
+func mine(key string, c Connector) bool {
+	k, err := InstanceKey(c.Instance)
+	return err == nil && k == key && c.check() == nil
+}
+
+func (s *Store) connPath(key string) string { return filepath.Join(s.instDir(key), connectorsFile) }
+
+func (s *Store) connsLocked(key string) ([]Connector, error) {
+	raw, err := readFile(s.connPath(key))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var cs []Connector
+	if err := json.Unmarshal(raw, &cs); err != nil {
+		return nil, fmt.Errorf("connectors.json: %w", err)
+	}
+	return cs, nil
+}
+
+func (s *Store) saveConnsLocked(key string, cs []Connector) error {
+	sort.Slice(cs, func(i, j int) bool { return cs[i].Created.Before(cs[j].Created) })
+	raw, err := json.MarshalIndent(cs, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeAtomic(filepath.Join(s.root, "tmp"), s.connPath(key), raw)
+}
+
+// Connectors devolve os conectores da instância, pela ordem em que foram criados.
+func (s *Store) Connectors(inst string) ([]Connector, error) {
+	key, unlock, err := s.lock(inst)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	cs, err := s.connsLocked(key)
+	if err != nil {
+		return nil, err
+	}
+	var out []Connector
+	for _, c := range cs {
+		if mine(key, c) {
+			out = append(out, c)
+		}
+	}
+	return out, nil
+}
+
+// AddConnector guarda um conector novo. Recusa um id repetido e o 17.º
+// conector vivo.
+func (s *Store) AddConnector(inst string, c Connector) error {
+	if err := c.check(); err != nil {
+		return err
+	}
+	if c.Instance != inst {
+		return fmt.Errorf("%w: conector de outra instância", ErrInvalid)
+	}
+	key, unlock, err := s.lock(inst)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	cs, err := s.connsLocked(key)
+	if err != nil {
+		return err
+	}
+	live := 0
+	for _, o := range cs {
+		if o.ID == c.ID {
+			return fmt.Errorf("%w: conector repetido", ErrInvalid)
+		}
+		if k, err := InstanceKey(o.Instance); err == nil && k == key && o.State != ConnRevoked {
+			live++ // um estragado desta instância também ocupa a vaga
+		}
+	}
+	if live >= MaxConnectors {
+		return ErrConnLimit
+	}
+	if c.Created.IsZero() {
+		c.Created = s.now().UTC()
+	}
+	return s.saveConnsLocked(key, append(cs, c))
+}
+
+// UpdateConnector muda um conector com fn, com o lock da instância. Se fn
+// devolver um erro, nada muda. O id, a instância, o relay, o pin e as chaves
+// não mudam; o estado só avança (connNext) e a sequência nunca recua
+// (ErrInvalid se fn o tentar).
+func (s *Store) UpdateConnector(inst, id string, fn func(*Connector) error) (Connector, error) {
+	key, unlock, err := s.lock(inst)
+	if err != nil {
+		return Connector{}, err
+	}
+	defer unlock()
+	cs, err := s.connsLocked(key)
+	if err != nil {
+		return Connector{}, err
+	}
+	for i := range cs {
+		if cs[i].ID != id || !mine(key, cs[i]) {
+			continue
+		}
+		old, c := cs[i], cs[i]
+		c.Projects = slices.Clone(old.Projects)
+		if err := fn(&c); err != nil {
+			return old, err
+		}
+		if c.ID != old.ID || c.Instance != old.Instance || c.Relay != old.Relay || c.Pin != old.Pin ||
+			c.EncKey != old.EncKey || c.ReadHash != old.ReadHash || c.WriteToken != old.WriteToken || !c.Created.Equal(old.Created) {
+			return old, fmt.Errorf("%w: a identidade de um conector não muda", ErrInvalid)
+		}
+		if c.State != old.State && !slices.Contains(connNext[old.State], c.State) {
+			return old, fmt.Errorf("%w: um conector %s não passa a %s", ErrInvalid, old.State, c.State)
+		}
+		if c.Seq < old.Seq {
+			return old, fmt.Errorf("%w: a sequência de um conector não recua", ErrInvalid)
+		}
+		if err := c.check(); err != nil {
+			return old, err
+		}
+		cs[i] = c
+		return c, s.saveConnsLocked(key, cs)
+	}
+	return Connector{}, ErrNoConnector
+}
+
+// RemoveConnector tira um conector do ficheiro (um registo que falhou, ou um
+// revogado que o utilizador apaga).
+func (s *Store) RemoveConnector(inst, id string) error {
+	key, unlock, err := s.lock(inst)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	cs, err := s.connsLocked(key)
+	if err != nil {
+		return err
+	}
+	for i := range cs {
+		if cs[i].ID == id && mine(key, cs[i]) {
+			return s.saveConnsLocked(key, append(cs[:i], cs[i+1:]...))
+		}
+	}
+	return ErrNoConnector
+}
+
+// AllConnectors percorre as instâncias e devolve os conectores de todas, para
+// o ciclo de publicação: um conector continua a ser tratado mesmo que a
+// instância já não tenha projetos. Um ficheiro estragado não para os outros.
+func (s *Store) AllConnectors() ([]Connector, error) {
+	ents, err := os.ReadDir(filepath.Join(s.root, "instances"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var out []Connector
+	var errs []error
+	for _, e := range ents {
+		if !e.IsDir() {
+			continue
+		}
+		unlock, err := s.lockKey(e.Name())
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		cs, err := s.connsLocked(e.Name())
+		unlock()
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		for _, c := range cs {
+			if mine(e.Name(), c) {
+				out = append(out, c) // fora da pasta da sua instância, ou estragado, não conta
+			}
+		}
+	}
+	return out, errors.Join(errs...)
+}
+
+// Export devolve todas as notas de um scope, com o corpo e a versão, numa
+// só passagem e com um só lock (para publicar). Uma nota que existe mas não
+// se lê é um erro: a fotografia tem de estar inteira.
+func (s *Store) Export(inst string, sc Scope) ([]Note, error) {
+	key, unlock, err := s.lock(inst)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	return s.scanLocked(key, sc, true)
+}

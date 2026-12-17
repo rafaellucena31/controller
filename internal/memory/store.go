@@ -83,6 +83,12 @@ func (s *Store) lock(inst string) (key string, unlock func(), err error) {
 	if err != nil {
 		return "", nil, err
 	}
+	unlock, err = s.lockKey(key)
+	return key, unlock, err
+}
+
+// lockKey é lock pela chave (a pasta) da instância.
+func (s *Store) lockKey(key string) (unlock func(), err error) {
 	s.mu.Lock()
 	l := s.locks[key]
 	if l == nil {
@@ -97,13 +103,13 @@ func (s *Store) lock(inst string) (key string, unlock func(), err error) {
 	if !done {
 		if err := s.reconcileLocked(key); err != nil {
 			l.Unlock()
-			return "", nil, err
+			return nil, err
 		}
 		s.mu.Lock()
 		s.checked[key] = true
 		s.mu.Unlock()
 	}
-	return key, l.Unlock, nil
+	return l.Unlock, nil
 }
 
 func (s *Store) instDir(key string) string { return filepath.Join(s.root, "instances", key) }
@@ -140,7 +146,12 @@ func (s *Store) List(inst string, sc Scope) ([]Note, error) {
 	return s.listLocked(key, sc)
 }
 
-func (s *Store) listLocked(key string, sc Scope) ([]Note, error) {
+func (s *Store) listLocked(key string, sc Scope) ([]Note, error) { return s.scanLocked(key, sc, false) }
+
+// scanLocked lê as notas de um scope, por ordem de nome. Sem export, salta
+// as que não consegue ler e tira o corpo; com export, traz o corpo e uma nota
+// ilegível é um erro (publicar sem ela seria apagá-la do outro lado).
+func (s *Store) scanLocked(key string, sc Scope, export bool) ([]Note, error) {
 	dir, err := s.dir(key, sc)
 	if err != nil {
 		return nil, err
@@ -160,9 +171,14 @@ func (s *Store) listLocked(key string, sc Scope) ([]Note, error) {
 		}
 		n, err := s.readLocked(key, sc, name)
 		if err != nil {
+			if export && !errors.Is(err, fs.ErrNotExist) {
+				return nil, fmt.Errorf("nota %s: %w", name, err)
+			}
 			continue
 		}
-		n.Body = ""
+		if !export {
+			n.Body = ""
+		}
 		out = append(out, n)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })

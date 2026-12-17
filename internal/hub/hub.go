@@ -66,6 +66,9 @@ type Config struct {
 	// MemoryExtract permite a memória automática (fase 2), que cada instância
 	// liga nas suas definições.
 	MemoryExtract bool
+	// MemRelay é o relay onde se criam os conectores de partilha da memória
+	// (memconn.go). nil = não se podem criar.
+	MemRelay *MemRelay
 }
 
 // Hub serve ligações de agents.

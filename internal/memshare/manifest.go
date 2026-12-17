@@ -83,7 +83,7 @@ func (m Manifest) Check() error {
 	if m.Seq == 0 {
 		return bad("sequência 0")
 	}
-	if !validName(m.Name, MaxConnectorName) {
+	if !ValidName(m.Name, MaxConnectorName) {
 		return bad("nome do conector")
 	}
 	seen := map[string]bool{}
@@ -94,7 +94,7 @@ func (m Manifest) Check() error {
 			return bad("id de projeto %q", clip(p.ID, 64))
 		case seen[p.ID]:
 			return bad("projeto repetido %s", p.ID)
-		case !validName(p.Name, MaxProjectName):
+		case !ValidName(p.Name, MaxProjectName):
 			return bad("nome do projeto %s", p.ID)
 		case p.Notes < 0 || p.Notes > MaxConnectorNotes:
 			return bad("número de notas do projeto %s", p.ID)
@@ -122,6 +122,8 @@ func (m Manifest) Project(id string) (ManifestProject, bool) {
 	return ManifestProject{}, false
 }
 
-func validName(s string, max int) bool {
+// ValidName diz se s serve de nome (de um conector ou de um projeto): não
+// vazio, até max caracteres, uma linha sem controlos nem marcas bidi.
+func ValidName(s string, max int) bool {
 	return strings.TrimSpace(s) != "" && utf8.RuneCountInString(s) <= max && cleanLine(s)
 }

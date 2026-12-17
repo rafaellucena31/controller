@@ -294,6 +294,7 @@ func main() {
 	h.ResumeRemote()
 	h.StartCowork()
 	h.StartExtractor(context.Background())
+	h.StartConnectors(context.Background())
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)

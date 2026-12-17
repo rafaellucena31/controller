@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -69,8 +70,14 @@ func TestConnectors(t *testing.T) {
 	}
 
 	// O estado só avança; um revogado é definitivo; a sequência não recua.
-	if _, err := s.UpdateConnector(als, c.ID, setState(ConnRevoked)); !errors.Is(err, ErrInvalid) {
-		t.Fatalf("a registar → revogado: %v", err)
+	if _, err := s.UpdateConnector(als, c.ID, setState(ConnPublished)); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("a registar → publicado: %v", err)
+	}
+	if err := s.RemoveRegistering(als, c.ID); err != nil {
+		t.Fatalf("remover a registar: %v", err)
+	}
+	if err := s.AddConnector(als, c); err != nil {
+		t.Fatal(err)
 	}
 	for _, st := range []string{ConnRegistered, ConnPublished} {
 		if _, err := s.UpdateConnector(als, c.ID, setState(st)); err != nil {
@@ -92,6 +99,9 @@ func TestConnectors(t *testing.T) {
 			t.Fatalf("%s: %v", name, err)
 		}
 	}
+	if err := s.RemoveRegistering(als, c.ID); !errors.Is(err, ErrNoConnector) {
+		t.Fatalf("removeu um publicado: %v", err)
+	}
 	for _, st := range []string{ConnRevoking, ConnRevoked} {
 		if _, err := s.UpdateConnector(als, c.ID, setState(st)); err != nil {
 			t.Fatalf("→ %s: %v", st, err)
@@ -112,8 +122,9 @@ func TestConnectors(t *testing.T) {
 	if err != nil || len(got) != MaxConnectors+1 {
 		t.Fatalf("lista: %d %v", len(got), err)
 	}
-	if got[0].ID != c.ID || got[0].Name != "partilha" || got[0].State != ConnRevoked || got[0].Seq != 5 {
-		t.Fatalf("primeiro: %v %q %s %d", got[0].ID == c.ID, got[0].Name, got[0].State, got[0].Seq)
+	i := slices.IndexFunc(got, func(x Connector) bool { return x.ID == c.ID })
+	if i < 0 || got[i].Name != "partilha" || got[i].State != ConnRevoked || got[i].Seq != 5 {
+		t.Fatalf("o revogado não está como devia (índice %d)", i)
 	}
 	if _, err := s.UpdateConnector(als, hexN(16), func(*Connector) error { return nil }); !errors.Is(err, ErrNoConnector) {
 		t.Fatalf("desconhecido: %v", err)

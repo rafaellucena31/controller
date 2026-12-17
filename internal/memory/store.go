@@ -65,6 +65,9 @@ func Open(root string) (*Store, error) {
 	return &Store{root: root, now: time.Now, locks: map[string]*sync.Mutex{}, checked: map[string]bool{}}, nil
 }
 
+// Root é a pasta da memória.
+func (s *Store) Root() string { return s.root }
+
 // InstanceKey é o nome da pasta de uma instância: um hash do código, para que
 // códigos que só diferem em maiúsculas não partilhem a pasta (o NTFS não
 // distingue maiúsculas) e para que o código nunca vá parar a um caminho.

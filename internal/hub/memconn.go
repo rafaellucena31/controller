@@ -187,6 +187,20 @@ type connView struct {
 	State    string        `json:"state"`
 	Seq      uint64        `json:"seq"`
 	Error    string        `json:"error,omitempty"`
+
+	// A última publicação confirmada: quando, a última confirmação do
+	// relay, e o que foi (projetos e notas).
+	Published time.Time   `json:"published,omitzero"`
+	Checked   time.Time   `json:"checked,omitzero"`
+	Sent      []connSentP `json:"sent"`
+	Pending   bool        `json:"pending,omitempty"` // há uma publicação por confirmar
+	Halted    bool        `json:"halted,omitempty"`  // parado até «Sincronizar agora»
+}
+
+type connSentP struct {
+	ID    string `json:"id"`
+	Name  string `json:"name"`
+	Notes int    `json:"notes"`
 }
 
 type connProject struct {
@@ -196,7 +210,11 @@ type connProject struct {
 
 func (h *Hub) connView(inst string, c memory.Connector) connView {
 	v := connView{ID: c.ID, Name: c.Name, Relay: c.Relay, All: c.All, Company: c.Company,
-		Created: c.Created, State: c.State, Seq: c.Seq, Error: c.Error, Projects: []connProject{}}
+		Created: c.Created, State: c.State, Seq: c.Seq, Error: c.Error, Projects: []connProject{},
+		Published: c.Published, Checked: c.Checked, Sent: []connSentP{}, Pending: c.Pending != nil, Halted: c.Halt != ""}
+	for _, b := range c.Blobs {
+		v.Sent = append(v.Sent, connSentP{b.ID, b.Name, b.Notes})
+	}
 	for _, id := range c.Projects {
 		p, _ := h.cfg.Store.Project(id, inst)
 		v.Projects = append(v.Projects, connProject{ID: id, Name: p.Name})
@@ -257,49 +275,70 @@ func connErrText(err error) string {
 	return "falha de rede"
 }
 
-// regResult é o desfecho de um registo.
+// regResult é o desfecho de um registo (ou da confirmação pelo estado).
 type regResult int
 
 const (
-	regDone    regResult = iota // o relay tem o conector, com os tokens deste hub
-	regRefused                  // o relay recusou: não ficou nada lá
-	regUnsure                   // não se sabe (rede, proxy, erro interno): repetir
+	regDone       regResult = iota // o relay tem o conector, com os tokens deste hub
+	regRefused                     // o relay recusou o registo antes de gravar
+	regRelayToken                  // o relay recusou o token do relay deste hub
+	regForeignID                   // o id existe no relay com outro token de escrita
+	regRevoked                     // o id é deste hub e está revogado
+	regUnknown                     // o relay (com memória) não conhece o id
+	regUnsure                      // não se sabe (rede, proxy, erro interno): repetir
 )
 
-// connRegister regista c no relay (ou confirma que já lá está). Só dá
-// regRefused com um erro do protocolo que o relay devolve antes de gravar.
-// Um exists confirma-se pelo estado, com o token de escrita: se responde,
-// o conector é deste hub (um registo anterior cuja resposta se perdeu).
-func connRegister(ctx context.Context, client *relay.MemClient, relayToken string, c memory.Connector) (regResult, error) {
+// connRegister regista c no relay. Só dá regRefused ou regRelayToken com um
+// erro do protocolo que o relay devolve antes de gravar. Um exists
+// confirma-se pelo estado, com o token de escrita (connConfirm). Com
+// regDone, st é o estado do relay quando o conector já lá estava.
+func connRegister(ctx context.Context, client *relay.MemClient, relayToken string, c memory.Connector) (regResult, relay.MemState, error) {
 	write, err := hex.DecodeString(c.WriteToken)
 	if err != nil {
-		return regRefused, err
+		return regRefused, relay.MemState{}, err
 	}
 	err = client.RegisterHashed(ctx, relayToken, c.ID, c.ReadHash, write)
 	if err == nil {
-		return regDone, nil
+		return regDone, relay.MemState{}, nil
 	}
 	var pe *memshare.Error
 	if !errors.As(err, &pe) {
-		return regUnsure, err
+		return regUnsure, relay.MemState{}, err
 	}
 	switch pe.Code {
-	case memshare.CodeBadToken, memshare.CodeBadRequest, memshare.CodeTooLarge, memshare.CodeQuota, memshare.CodeBusy:
-		return regRefused, err
+	case memshare.CodeBadToken:
+		return regRelayToken, relay.MemState{}, err
+	case memshare.CodeBadRequest, memshare.CodeTooLarge, memshare.CodeQuota, memshare.CodeBusy:
+		return regRefused, relay.MemState{}, err
 	case memshare.CodeExists:
-		_, serr := client.State(ctx, c.ID, write)
-		var se *memshare.Error
-		switch {
-		case serr == nil:
-			return regDone, nil
-		case errors.As(serr, &se) && se.Code == memshare.CodeRevoked:
-			return regDone, nil // já é deste hub, e foi revogado: o ciclo trata
-		case errors.As(serr, &se) && se.Code == memshare.CodeBadToken:
-			return regRefused, err // o id é de outro (não acontece com 128 bits ao acaso)
+		res, st, cerr := connConfirm(ctx, client, c.ID, write)
+		if res == regUnknown {
+			res = regUnsure // existe e não existe: o relay mudou a meio
 		}
-		return regUnsure, serr
+		return res, st, cerr
 	}
-	return regUnsure, err
+	return regUnsure, relay.MemState{}, err
+}
+
+// connConfirm pergunta o estado de um conector com o token de escrita: se
+// responde, o conector é deste hub (um registo cuja resposta se perdeu).
+func connConfirm(ctx context.Context, client *relay.MemClient, id string, write []byte) (regResult, relay.MemState, error) {
+	st, err := client.State(ctx, id, write)
+	if err == nil {
+		return regDone, st, nil
+	}
+	var pe *memshare.Error
+	if errors.As(err, &pe) {
+		switch pe.Code {
+		case memshare.CodeRevoked:
+			return regRevoked, st, err
+		case memshare.CodeBadToken:
+			return regForeignID, st, err
+		case memshare.CodeUnknownConnector:
+			return regUnknown, st, err
+		}
+	}
+	return regUnsure, st, err
 }
 
 // memConnCreate cria um conector: confere que o relay tem memória externa,
@@ -366,6 +405,10 @@ func (h *Hub) memConnCreate(inst string, data []byte) ([]byte, error) {
 		return nil, fmt.Errorf("o relay %s não está disponível: %s", client.Base(), connErrText(err))
 	}
 
+	if h.conns.relayTokenRefused() {
+		return nil, errRelayTokenFix
+	}
+
 	id, secret, write := memshare.NewID(), memshare.NewSecret(), memshare.NewToken()
 	keys := memshare.DeriveKeys(req.Password, secret)
 	c := memory.Connector{
@@ -373,37 +416,19 @@ func (h *Hub) memConnCreate(inst string, data []byte) ([]byte, error) {
 		EncKey: hex.EncodeToString(keys.Enc[:]), ReadHash: memshare.TokenHash(keys.Read[:]), WriteToken: hex.EncodeToString(write),
 		All: sc.All, Projects: sc.Projects, Company: sc.Company, State: memory.ConnRegistering,
 	}
+	// O ciclo não toca no conector até o registo acabar aqui.
+	release, _ := h.conns.hold(id)
+	defer release()
 	if err := h.cfg.Memory.AddConnector(inst, c); err != nil {
 		return nil, err
 	}
 	link := memshare.Link{Relay: client.Base(), ID: id, Secret: secret, Pin: c.Pin}.String()
 
-	res, rerr := connRegister(ctx, client, h.cfg.MemRelay.Token, c)
+	res, st, rerr := connRegister(ctx, client, h.cfg.MemRelay.Token, c)
 	warning := ""
-	switch res {
-	case regDone:
-		got, err := h.cfg.Memory.UpdateConnector(inst, id, func(x *memory.Connector) error {
-			if x.State == memory.ConnRegistering {
-				x.State, x.Error = memory.ConnRegistered, ""
-			}
-			return nil
-		})
-		if err != nil {
-			// O relay tem-no; aqui fica «a registar» e o ciclo confirma (exists).
-			h.cfg.Log.Printf("memória: conector %s… registado, mas não gravado: %v", id[:8], err)
-			warning = "o conector ficou registado no relay, mas não consegui gravá-lo neste hub; ele confirma-o mais tarde"
-		} else {
-			c = got
-		}
-	case regRefused:
-		why := connErrText(rerr)
-		var pe *memshare.Error
-		if errors.As(rerr, &pe) && pe.Code == memshare.CodeBadToken {
-			why = "o token do relay deste hub está errado"
-		}
-		if err := h.cfg.Memory.RemoveConnector(inst, id); err != nil {
-			// Não saiu: fica «a registar» e o ciclo volta a tentar (e a falhar,
-			// à vista na lista) até o utilizador o apagar.
+	refuse := func(why string) ([]byte, error) {
+		if err := h.cfg.Memory.RemoveRegistering(inst, id); err != nil {
+			// Não saiu: fica «a registar» e o ciclo confirma-o pelo estado.
 			h.cfg.Log.Printf("memória: conector %s… recusado e não apagado: %v", id[:8], err)
 			h.cfg.Memory.UpdateConnector(inst, id, func(x *memory.Connector) error {
 				x.Error = "o relay recusou o registo: " + why
@@ -411,6 +436,30 @@ func (h *Hub) memConnCreate(inst string, data []byte) ([]byte, error) {
 			})
 		}
 		return nil, errors.New("o relay recusou o registo: " + why)
+	}
+	switch res {
+	case regDone:
+		got, err := h.cfg.Memory.UpdateConnector(inst, id, func(x *memory.Connector) error {
+			if x.State == memory.ConnRegistering {
+				x.State, x.Error = memory.ConnRegistered, ""
+			}
+			x.Seq = max(x.Seq, st.Seq)
+			return nil
+		})
+		if err != nil {
+			// O relay tem-no; aqui fica «a registar» e o ciclo confirma-o.
+			h.cfg.Log.Printf("memória: conector %s… registado, mas não gravado: %v", id[:8], err)
+			warning = "o conector ficou registado no relay, mas não consegui gravá-lo neste hub; ele confirma-o mais tarde"
+		} else {
+			c = got
+		}
+	case regRelayToken:
+		h.conns.setRelayTokenRefused()
+		return refuse("o token do relay deste hub está errado")
+	case regRefused:
+		return refuse(connErrText(rerr))
+	case regForeignID, regRevoked:
+		return refuse("o id já existe no relay")
 	default:
 		got, err := h.cfg.Memory.UpdateConnector(inst, id, func(x *memory.Connector) error {
 			x.Error = "registo por confirmar: " + connErrText(rerr)

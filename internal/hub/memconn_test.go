@@ -240,6 +240,12 @@ func TestMemConnCreateFails(t *testing.T) {
 	if n := count(); n != 0 {
 		t.Fatalf("token errado: ficaram %d", n)
 	}
+	// Até reiniciar (com o token corrigido), nem tenta: cada tentativa conta
+	// no limitador do relay.
+	if err := call(t, lc, "memory.conn.create", map[string]any{"name": "ALS", "all": true}, nil, nil); err == nil || !strings.Contains(err.Error(), "reinicia o hub") {
+		t.Fatalf("token errado, segunda vez: %v", err)
+	}
+	f.h.conns = newConnSyncer()
 
 	// A rede falha no registo: antes de o POST chegar ao relay (modo 1), ou
 	// depois de o relay registar, com a resposta perdida (modo 2). Nos dois,
@@ -292,7 +298,7 @@ func TestMemConnCreateFails(t *testing.T) {
 		}
 
 		mode.Store(0)
-		if res, err := connRegister(context.Background(), client, memRelayToken, c); res != regDone {
+		if res, _, err := connRegister(context.Background(), client, memRelayToken, c); res != regDone {
 			t.Fatalf("modo %d: repetir o registo: %d %v", m, res, err)
 		}
 		openLink(t, out.Link, pw)
@@ -305,10 +311,10 @@ func TestMemConnCreateFails(t *testing.T) {
 	if err != nil || len(cs) != 2 {
 		t.Fatalf("conectores: %d %v", len(cs), err)
 	}
-	if res, err := connRegister(context.Background(), client, "outro-token-qualquer-com-24+", cs[0]); res != regRefused {
+	if res, _, err := connRegister(context.Background(), client, "outro-token-qualquer-com-24+", cs[0]); res != regRelayToken {
 		t.Fatalf("token errado na repetição: %d %v", res, err)
 	}
-	if res, err := connRegister(context.Background(), client, memRelayToken, cs[0]); res != regDone {
+	if res, _, err := connRegister(context.Background(), client, memRelayToken, cs[0]); res != regDone {
 		t.Fatalf("exists: %d %v", res, err)
 	}
 }

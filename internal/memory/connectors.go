@@ -64,6 +64,58 @@ type Connector struct {
 	State   string    `json:"state"`
 	Seq     uint64    `json:"seq"`             // a última sequência usada (nunca volta atrás)
 	Error   string    `json:"error,omitempty"` // o último erro, para a app
+
+	// A última publicação confirmada pelo relay: o SHA-256 do manifesto
+	// cifrado (Sum), o hash do que foi enviado (Hash: nomes, contagens e os
+	// hashes em claro dos pacotes; muda com «enviar mesmo assim», nomes e
+	// âmbito) e os blobs em vigor, para reaproveitar os que não mudaram.
+	Sum       string     `json:"sum,omitempty"`
+	Hash      string     `json:"hash,omitempty"`
+	Blobs     []ConnBlob `json:"blobs,omitempty"`
+	Published time.Time  `json:"published,omitzero"` // quando
+	Checked   time.Time  `json:"checked,omitzero"`   // a última vez que o relay confirmou o estado
+
+	// Pending é a publicação começada e ainda não confirmada: gravada antes
+	// do primeiro pedido, confirmada (ou deitada fora) pelo estado do relay.
+	Pending *ConnPending `json:"pending,omitempty"`
+
+	// Halt: o ciclo não tenta sozinho (o relay recusou o token de escrita).
+	// Só «Sincronizar agora» volta a tentar.
+	Halt string `json:"halt,omitempty"`
+}
+
+// ConnBlob é o pacote de um projeto numa publicação.
+type ConnBlob struct {
+	ID    string `json:"id"`    // id do projeto (ou "empresa")
+	Name  string `json:"name"`  // nome do projeto, como foi no manifesto
+	Notes int    `json:"notes"` // notas no pacote
+	Blob  string `json:"blob"`  // SHA-256 do cifrado: o nome no relay
+	Size  int64  `json:"size"`  // bytes do cifrado
+	Sum   string `json:"sum"`   // SHA-256 do pacote em claro
+}
+
+// ConnPending é uma publicação por confirmar.
+type ConnPending struct {
+	Seq   uint64     `json:"seq"`
+	Sum   string     `json:"sum"`  // SHA-256 do manifesto cifrado
+	Hash  string     `json:"hash"` // o Hash que fica se for confirmada
+	Blobs []ConnBlob `json:"blobs"`
+}
+
+func (b ConnBlob) check() bool {
+	return b.ID != "" && lowerHex(b.Blob, 32) && lowerHex(b.Sum, 32) && b.Size > 0 && b.Notes >= 0
+}
+
+// clone copia c sem partilhar as listas nem a operação pendente.
+func (c Connector) clone() Connector {
+	c.Projects = slices.Clone(c.Projects)
+	c.Blobs = slices.Clone(c.Blobs)
+	if c.Pending != nil {
+		p := *c.Pending
+		p.Blobs = slices.Clone(p.Blobs)
+		c.Pending = &p
+	}
+	return c
 }
 
 // lowerHex diz se s é hex minúsculo com n bytes (a forma canónica do
@@ -76,10 +128,12 @@ func lowerHex(s string, n int) bool {
 var connStates = map[string]bool{ConnRegistering: true, ConnRegistered: true, ConnPublished: true, ConnRevoking: true, ConnRevoked: true}
 
 // connNext são as mudanças de estado permitidas (além de ficar no mesmo).
+// Revogado é definitivo; chega-se lá de qualquer estado quando o relay o
+// confirma (uma revogação cuja resposta se perdeu).
 var connNext = map[string][]string{
-	ConnRegistering: {ConnRegistered, ConnRevoking},
-	ConnRegistered:  {ConnPublished, ConnRevoking},
-	ConnPublished:   {ConnRevoking},
+	ConnRegistering: {ConnRegistered, ConnRevoking, ConnRevoked},
+	ConnRegistered:  {ConnPublished, ConnRevoking, ConnRevoked},
+	ConnPublished:   {ConnRevoking, ConnRevoked},
 	ConnRevoking:    {ConnRevoked},
 }
 
@@ -94,6 +148,12 @@ func (c Connector) check() error {
 		return fmt.Errorf("%w: estado do conector", ErrInvalid)
 	case c.All && len(c.Projects) > 0, !c.All && len(c.Projects) == 0 && !c.Company:
 		return fmt.Errorf("%w: âmbito do conector", ErrInvalid)
+	case c.Sum != "" && !lowerHex(c.Sum, 32), c.Hash != "" && !lowerHex(c.Hash, 32),
+		slices.ContainsFunc(c.Blobs, func(b ConnBlob) bool { return !b.check() }):
+		return fmt.Errorf("%w: publicação do conector", ErrInvalid)
+	case c.Pending != nil && (c.Pending.Seq == 0 || c.Pending.Seq > c.Seq || !lowerHex(c.Pending.Sum, 32) || !lowerHex(c.Pending.Hash, 32) ||
+		slices.ContainsFunc(c.Pending.Blobs, func(b ConnBlob) bool { return !b.check() })):
+		return fmt.Errorf("%w: publicação pendente do conector", ErrInvalid)
 	}
 	return nil
 }
@@ -206,8 +266,7 @@ func (s *Store) UpdateConnector(inst, id string, fn func(*Connector) error) (Con
 		if cs[i].ID != id || !mine(key, cs[i]) {
 			continue
 		}
-		old, c := cs[i], cs[i]
-		c.Projects = slices.Clone(old.Projects)
+		old, c := cs[i], cs[i].clone()
 		if err := fn(&c); err != nil {
 			return old, err
 		}
@@ -244,6 +303,27 @@ func (s *Store) RemoveConnector(inst, id string) error {
 	}
 	for i := range cs {
 		if cs[i].ID == id && mine(key, cs[i]) {
+			return s.saveConnsLocked(key, append(cs[:i], cs[i+1:]...))
+		}
+	}
+	return ErrNoConnector
+}
+
+// RemoveRegistering tira um conector que o relay recusou registar, só se
+// ainda estiver «a registar» e nunca tiver publicado nada (ErrNoConnector se
+// já não estiver assim).
+func (s *Store) RemoveRegistering(inst, id string) error {
+	key, unlock, err := s.lock(inst)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	cs, err := s.connsLocked(key)
+	if err != nil {
+		return err
+	}
+	for i, c := range cs {
+		if c.ID == id && mine(key, c) && c.State == ConnRegistering && c.Seq == 0 && c.Pending == nil && c.Sum == "" {
 			return s.saveConnsLocked(key, append(cs[:i], cs[i+1:]...))
 		}
 	}

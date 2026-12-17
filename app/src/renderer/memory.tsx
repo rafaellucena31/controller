@@ -644,6 +644,91 @@ function Trash(props: {
   );
 }
 
+interface Correction {
+  action: 'update' | 'delete' | 'none';
+  note: MemNote;
+  reason: string;
+  base: string;
+}
+
+/**
+ * «Pedir correção»: o utilizador diz o que está errado; o Claude (no hub, só a
+ * ler a memória) propõe a nota corrigida; nada é gravado sem «Aplicar».
+ */
+function CorrectPanel(props: { client: AgentClient; project: string; note: MemNote; busy: boolean; act: Act; onClose: () => void }) {
+  const [text, setText] = useState('');
+  const [asking, setAsking] = useState(false);
+  const [error, setError] = useState('');
+  const [c, setC] = useState<Correction | null>(null);
+  const [editing, setEditing] = useState(false);
+  async function ask() {
+    setAsking(true);
+    setError('');
+    setC(null);
+    try {
+      setC(await props.client.call<Correction>('memory.correct', { project: props.project, name: props.note.name, version: props.note.version, instruction: text }));
+    } catch (e) {
+      setError(errText(e));
+    } finally {
+      setAsking(false);
+    }
+  }
+  const apply = (n: MemNote) =>
+    void props.act(() =>
+      c!.action === 'delete'
+        ? props.client.call('memory.delete', { project: props.project, name: props.note.name, version: c!.base })
+        : props.client.call('memory.write', { project: props.project, note: n, version: c!.base }),
+    );
+  return (
+    <div className="mem-correct">
+      {!c && (
+        <>
+          <label className="field">
+            O que está errado ou mudou?
+            <textarea rows={3} autoFocus value={text} disabled={asking} placeholder="ex.: a pasta passou para D:\docs; a parte do VPN já não vale" onChange={(e) => setText(e.target.value)} />
+          </label>
+          <div className="actions">
+            <span className="hint">{asking ? 'O Claude está a corrigir a nota (pode levar um minuto)…' : 'O Claude propõe a correção e pode consultar as outras notas e as conversas. Nada é gravado sem «Aplicar».'}</span>
+            <button className="secondary" onClick={props.onClose} disabled={asking}>
+              Cancelar
+            </button>
+            <button onClick={() => void ask()} disabled={asking || !text.trim()}>
+              {asking ? 'A corrigir…' : 'Pedir correção'}
+            </button>
+          </div>
+        </>
+      )}
+      {error && <div className="plan-error">{error}</div>}
+      {c && !editing && (
+        <>
+          <div className="task-note">{c.reason || (c.action === 'none' ? 'O Claude acha que a nota não precisa de mudar.' : '')}</div>
+          {c.action !== 'none' && <NoteDiff before={props.note} after={c.action === 'delete' ? null : c.note} />}
+          <div className="actions">
+            <span className="hint">{c.action === 'delete' ? 'Proposta: apagar a nota (fica no lixo).' : c.action === 'none' ? '' : 'Proposta de correção.'}</span>
+            <button className="secondary" onClick={() => setC(null)} disabled={props.busy}>
+              Pedir de novo
+            </button>
+            <button className="secondary" onClick={props.onClose} disabled={props.busy}>
+              {c.action === 'none' ? 'Fechar' : 'Descartar'}
+            </button>
+            {c.action === 'update' && (
+              <button className="secondary" onClick={() => setEditing(true)} disabled={props.busy}>
+                Editar
+              </button>
+            )}
+            {c.action !== 'none' && (
+              <button className={c.action === 'delete' ? 'danger' : ''} onClick={() => apply(c.note)} disabled={props.busy}>
+                {c.action === 'delete' ? 'Apagar' : 'Aplicar'}
+              </button>
+            )}
+          </div>
+        </>
+      )}
+      {c && editing && <NoteForm initial={c.note} fixedName busy={props.busy} onCancel={() => setEditing(false)} onSave={(n) => apply(n)} />}
+    </div>
+  );
+}
+
 /** As notas de um scope (empresa ou projeto), as ligações e as conversas do projeto. */
 function ScopeView(props: {
   client: AgentClient;
@@ -662,6 +747,7 @@ function ScopeView(props: {
   const [notes, setNotes] = useState<MemNote[] | null>(null);
   const [open, setOpen] = useState<Record<string, MemNote>>({});
   const [editing, setEditing] = useState<string | null>(null); // nome, ou '' para uma nova
+  const [correcting, setCorrecting] = useState<string | null>(null);
   const [history, setHistory] = useState<{ name: string; entries: MemEntry[] } | null>(null);
   const [session, setSession] = useState<{ id: string; entries: MemEntry[] } | null>(null);
   const others = props.projects.filter((p) => p.id !== pid);
@@ -793,12 +879,18 @@ function ScopeView(props: {
                       </button>
                     </div>
                     <div className="task-desc">{m.description}</div>
-                    {n && editing !== m.name && (
+                    {n && editing !== m.name && correcting === m.name && (
+                      <CorrectPanel client={props.client} project={pid} note={n} busy={props.busy} act={props.act} onClose={() => setCorrecting(null)} />
+                    )}
+                    {n && editing !== m.name && correcting !== m.name && (
                       <>
                         <div className="mem-body">
                           <Markdown text={n.body ?? ''} />
                         </div>
                         <div className="actions">
+                          <button className="secondary" disabled={props.busy} onClick={() => setCorrecting(m.name)}>
+                            Pedir correção
+                          </button>
                           <button className="secondary" disabled={props.busy} onClick={() => setEditing(m.name)}>
                             Editar
                           </button>

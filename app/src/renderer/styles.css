@@ -2004,3 +2004,11 @@ label.mem-row:hover {
   border-top: 1px solid var(--line);
   font-size: 12px;
 }
+.mem-correct {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}

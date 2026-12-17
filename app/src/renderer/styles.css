@@ -166,11 +166,6 @@ textarea:focus {
     animation: none !important;
   }
 }
-.status .target {
-  max-width: 260px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
 
 .body {
   flex: 1;

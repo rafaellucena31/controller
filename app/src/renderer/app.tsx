@@ -2536,8 +2536,7 @@ function App() {
       <header className="top">
         <div className={'status ' + statusClass} title={statusTitle}>
           <span className="dot" />
-          {statusText}
-          {connected && settings && <span className="muted target">{settings.relayUrl.replace(/^wss?:\/\//, '')}</span>}
+          {!connected && statusText}
         </div>
         {agent.running &&
           (connected || reconnecting ? (

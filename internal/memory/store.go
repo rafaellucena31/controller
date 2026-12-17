@@ -320,6 +320,29 @@ func (s *Store) DeleteScope(inst string, sc Scope, o Origin) (int, error) {
 	return len(notes), nil
 }
 
+// ProjectScopes devolve os ids dos projetos que têm pasta de notas na
+// instância (para encontrar as de projetos que já não existem).
+func (s *Store) ProjectScopes(inst string) ([]string, error) {
+	key, err := InstanceKey(inst)
+	if err != nil {
+		return nil, err
+	}
+	ents, err := os.ReadDir(filepath.Join(s.instDir(key), "projects"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, e := range ents {
+		if e.IsDir() && projectRE.MatchString(e.Name()) {
+			out = append(out, e.Name())
+		}
+	}
+	return out, nil
+}
+
 // Index é o índice de um conjunto de notas: uma linha por nota com o nome e a
 // descrição, no formato do MEMORY.md do Claude Code.
 func Index(notes []Note) string {

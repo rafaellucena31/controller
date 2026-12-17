@@ -125,7 +125,33 @@ func New(cfg Config) *Hub {
 	if cfg.Lockout <= 0 {
 		cfg.Lockout = 10 * time.Minute
 	}
-	return &Hub{cfg: cfg, running: map[string]runningTurn{}, finished: map[string]*turnRun{}, live: map[string]*liveSession{}, cowork: newCowork(), arts: newArtifactCache(filepath.Join(cfg.Store.dir, "artifacts")), accounts: newAccounts(filepath.Join(cfg.Store.dir, "usage-accounts.json")), extract: &extractor{now: time.Now}}
+	h := &Hub{cfg: cfg, running: map[string]runningTurn{}, finished: map[string]*turnRun{}, live: map[string]*liveSession{}, cowork: newCowork(), arts: newArtifactCache(filepath.Join(cfg.Store.dir, "artifacts")), accounts: newAccounts(filepath.Join(cfg.Store.dir, "usage-accounts.json")), extract: &extractor{now: time.Now}}
+	h.sweepOrphanNotes()
+	return h
+}
+
+// sweepOrphanNotes manda para o lixo as notas de projetos que já não existem
+// (apagados antes de o hub o fazer sozinho). Ficam no diário e recuperáveis.
+func (h *Hub) sweepOrphanNotes() {
+	if h.cfg.Memory == nil {
+		return
+	}
+	for _, inst := range h.cfg.Store.Instances() {
+		ids, err := h.cfg.Memory.ProjectScopes(inst)
+		if err != nil {
+			continue
+		}
+		for _, id := range ids {
+			if _, ok := h.cfg.Store.Project(id, inst); ok {
+				continue
+			}
+			if n, err := h.cfg.Memory.DeleteScope(inst, memory.ProjectScope(id), memory.Origin{Author: "user", Why: "o projeto foi apagado"}); err != nil {
+				h.cfg.Log.Printf("memória: notas do projeto apagado %s: %v", id, err)
+			} else if n > 0 {
+				h.cfg.Log.Printf("memória: %d nota(s) do projeto apagado %s foram para o lixo", n, id)
+			}
+		}
+	}
 }
 
 // Serve aceita ligações de ln até ele fechar.
@@ -653,7 +679,14 @@ func (h *Hub) projectDelete(inst string, data []byte) ([]byte, error) {
 			os.Remove(filepath.Join(home, ".claude", "projects", encodeDir(p.Dir))) // só sai se ficou vazia
 		}
 	}
-	h.cfg.Log.Printf("projeto removido: %s (%s), %d conversa(s)", p.Name, p.ID, len(sessions))
+	notes := 0
+	if h.cfg.Memory != nil {
+		// As notas do projeto vão para o lixo (ficam no diário, recuperáveis).
+		if notes, err = h.cfg.Memory.DeleteScope(inst, memory.ProjectScope(p.ID), memory.Origin{Author: "user", Why: "o projeto «" + p.Name + "» foi apagado"}); err != nil {
+			h.cfg.Log.Printf("memória: notas do projeto %s: %v", p.ID, err)
+		}
+	}
+	h.cfg.Log.Printf("projeto removido: %s (%s), %d conversa(s), %d nota(s) para o lixo", p.Name, p.ID, len(sessions), notes)
 	return reply(map[string]any{"deleted": true, "sessions": len(sessions)})
 }
 

@@ -166,3 +166,30 @@ func TestSecretsModel(t *testing.T) {
 		t.Fatalf("só regras: %+v %v", r, err)
 	}
 }
+
+// Apagar um projeto manda as notas dele para o lixo; as que ficaram de
+// projetos apagados antes vão para o lixo quando o hub arranca.
+func TestProjectDeleteNotes(t *testing.T) {
+	f := newMemFixture(t)
+	o := memory.Origin{Author: "user"}
+	f.mem.Create(memInstA, memory.ProjectScope(f.outro.ID), memory.Note{Name: "a", Description: "a", Type: "project", Body: "a"}, o)
+	f.mem.Create(memInstA, memory.ProjectScope(f.quote.ID), memory.Note{Name: "b", Description: "b", Type: "project", Body: "b"}, o)
+	lc := dialHub(t, f.h, memInstA)
+	if err := call(t, lc, "project.delete", map[string]string{"project": f.outro.ID}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if ns, _ := f.mem.List(memInstA, memory.ProjectScope(f.outro.ID)); len(ns) != 0 {
+		t.Fatalf("notas do projeto apagado: %+v", ns)
+	}
+	trash, _ := f.mem.Journal(memInstA, memory.Filter{Name: "a"})
+	if len(trash) != 2 || trash[0].Action != memory.ActDelete || !strings.Contains(trash[0].Origin.Why, "Outro") {
+		t.Fatalf("lixo: %+v", trash)
+	}
+	// Um projeto apagado sem passar pelo hub novo: as notas ficam órfãs até
+	// ao próximo arranque.
+	f.st.DeleteProject(f.quote.ID, memInstA)
+	New(Config{PSK: testPSK, Store: f.st, Backend: &fakeBackend{}, Memory: f.mem})
+	if ns, _ := f.mem.List(memInstA, memory.ProjectScope(f.quote.ID)); len(ns) != 0 {
+		t.Fatalf("órfãs: %+v", ns)
+	}
+}

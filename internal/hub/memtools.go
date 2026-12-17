@@ -256,7 +256,56 @@ func (m *memSession) read(scope, name string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("scope: %s\nname: %s\ndescription: %s\ntype: %s\nversion: %s\n\n%s", label, n.Name, n.Description, n.Type, n.Version, n.Body), nil
+	return fmt.Sprintf("scope: %s\nname: %s\ndescription: %s\ntype: %s\nversion: %s\n%s\n%s", label, n.Name, n.Description, n.Type, n.Version, m.provenance(sc, n.Name), n.Body), nil
+}
+
+// provenance diz, pelo diário, quem criou a nota e quem a mudou por último
+// (quando, e em que conversa), para o modelo saber de onde ela vem.
+func (m *memSession) provenance(sc memory.Scope, name string) string {
+	entries, err := m.h.cfg.Memory.Journal(m.inst, memory.Filter{Scope: &sc, Name: name})
+	if err != nil || len(entries) == 0 {
+		return ""
+	}
+	// O diário vem do mais recente para o mais antigo; a criação é a última
+	// entrada create (ou restore) antes de tudo o resto.
+	first := entries[len(entries)-1]
+	for i := len(entries) - 1; i >= 0; i-- {
+		if a := entries[i].Action; a == memory.ActCreate || a == memory.ActRestore {
+			first = entries[i]
+			break
+		}
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "created: %s\n", m.describeEntry(sc, first))
+	if last := entries[0]; last.ID != first.ID {
+		fmt.Fprintf(&b, "last changed: %s\n", m.describeEntry(sc, last))
+	}
+	return b.String()
+}
+
+func (m *memSession) describeEntry(sc memory.Scope, e memory.Entry) string {
+	who := map[string]string{
+		"claude":   "Claude",
+		"codex":    "Codex",
+		"user":     "the user (in the COMPILOT Memory module)",
+		"import":   "imported from the old Claude Code memory",
+		"external": "changed outside the hub (by hand)",
+	}[e.Origin.Author]
+	if who == "" {
+		who = e.Origin.Author
+	}
+	// Na empresa, o que vem de um modelo ou da importação passou por «Por rever».
+	if sc.IsCompany() && e.Origin.Author != "user" && e.Origin.Author != "external" {
+		who += ", approved by the user"
+	}
+	out := e.Time.Local().Format("2006-01-02 15:04") + " by " + who
+	if e.Origin.Session != "" {
+		out += " in conversation " + e.Origin.Session
+		if s, _, ok := m.h.cfg.Store.SessionIn(e.Origin.Session, m.inst); ok && s.Title != "" {
+			out += " «" + s.Title + "»"
+		}
+	}
+	return out
 }
 
 func (m *memSession) write(scope string, n memory.Note, version string) (string, error) {
@@ -511,7 +560,7 @@ func memorySpecs() json.RawMessage {
 	}
 	specs := []map[string]any{
 		tool("memory_list", "List the memory notes (name, type, version, description). Without scope: company, project and linked projects.", map[string]any{"scope": scope}),
-		tool("memory_read", "Read a memory note, with its body and version.", map[string]any{"scope": scope, "name": str("note name")}, "name"),
+		tool("memory_read", "Read a memory note: body, version, and who created and last changed it (when, and in which conversation).", map[string]any{"scope": scope, "name": str("note name")}, "name"),
 		tool("memory_write", `Create a note (no version) or update one (pass the version you read). In "empresa" it becomes a proposal the user approves. Not for helpers launched by another assistant (subagents, Codex agents).`, map[string]any{
 			"scope": scope, "name": str("lowercase letters, digits and hyphens, up to 64"),
 			"description": str("one line, up to 150 characters: what the note is about, used to decide when to read it"),

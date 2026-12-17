@@ -432,3 +432,35 @@ func TestCodexConversationMemory(t *testing.T) {
 		t.Fatal("memória sem --memory")
 	}
 }
+
+// memory_read diz quem criou a nota e quem a mudou por último, e em que conversa.
+func TestMemoryReadProvenance(t *testing.T) {
+	f := newMemFixture(t)
+	m := f.session(t, roleMain)
+	p := memory.ProjectScope(f.gel.ID)
+	n, err := f.mem.Create(memInstA, p, memory.Note{Name: "build", Description: "como correr o build", Type: "project", Body: "x"}, memory.Origin{Session: "s-gel", Author: "codex"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	text, isErr := callMem(t, m, "memory_read", map[string]any{"name": "build"})
+	if isErr || !strings.Contains(text, "created: ") || !strings.Contains(text, "by Codex in conversation s-gel «build do gel»") || strings.Contains(text, "last changed") {
+		t.Fatalf("%s", text)
+	}
+	n.Body = "y"
+	if _, err := f.mem.Update(memInstA, p, n, n.Version, memUser); err != nil {
+		t.Fatal(err)
+	}
+	text, _ = callMem(t, m, "memory_read", map[string]any{"name": "build"})
+	if !strings.Contains(text, "last changed: ") || !strings.Contains(text, "by the user (in the COMPILOT Memory module)") || !strings.HasSuffix(text, "\n\ny") {
+		t.Fatalf("%s", text)
+	}
+	// Na empresa: a proposta de um modelo, aceite, diz que foi aprovada.
+	pr, _ := f.mem.Propose(memInstA, memory.Proposal{Scope: memory.Company(), Action: memory.ActCreate, Note: memory.Note{Name: "vpn", Description: "vpn", Type: "reference", Body: "z"}, Origin: memory.Origin{Session: "s-quote", Author: "claude"}})
+	if _, err := f.mem.Accept(memInstA, pr.ID); err != nil {
+		t.Fatal(err)
+	}
+	text, _ = callMem(t, m, "memory_read", map[string]any{"scope": "empresa", "name": "vpn"})
+	if !strings.Contains(text, "by Claude, approved by the user in conversation s-quote «cotações em lote»") {
+		t.Fatalf("%s", text)
+	}
+}

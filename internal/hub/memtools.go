@@ -496,7 +496,7 @@ Rules:
 - Prefer updating an existing note to creating a duplicate: memory_list / memory_read first, then memory_write with its version.
 - When a note turns out to be wrong or outdated, fix it (or propose the fix for "empresa").
 - Never store passwords, tokens or other secrets: store where they are kept instead.
-- After an agent (Codex or a subagent) finishes, you save what is durable from its result. Agents and subagents never call memory_write or memory_delete.
+- You, the assistant of this conversation (Claude or Codex), write the notes. The only ones that must not write are helpers you launch yourself (subagents, Codex agents): when one finishes, you save what is durable from its result. If you were launched by another assistant as such a helper, do not call memory_write or memory_delete; report back instead. The hub refuses writes from callers that may only read.
 - Use search, sessions_list and session_read to look things up in earlier conversations before asking the user.`
 
 func memorySpecs() json.RawMessage {
@@ -512,13 +512,13 @@ func memorySpecs() json.RawMessage {
 	specs := []map[string]any{
 		tool("memory_list", "List the memory notes (name, type, version, description). Without scope: company, project and linked projects.", map[string]any{"scope": scope}),
 		tool("memory_read", "Read a memory note, with its body and version.", map[string]any{"scope": scope, "name": str("note name")}, "name"),
-		tool("memory_write", `Create a note (no version) or update one (pass the version you read). In "empresa" it becomes a proposal the user approves. Agents and subagents must not call this.`, map[string]any{
+		tool("memory_write", `Create a note (no version) or update one (pass the version you read). In "empresa" it becomes a proposal the user approves. Not for helpers launched by another assistant (subagents, Codex agents).`, map[string]any{
 			"scope": scope, "name": str("lowercase letters, digits and hyphens, up to 64"),
 			"description": str("one line, up to 150 characters: what the note is about, used to decide when to read it"),
 			"type":        map[string]any{"type": "string", "enum": memory.Types},
 			"body":        str("the note (markdown, up to 32 KB)"), "version": str("the version you read, to update an existing note"),
 		}, "name", "description", "type", "body"),
-		tool("memory_delete", `Delete a note (it can be restored by the user). In "empresa" it becomes a proposal. Agents and subagents must not call this.`, map[string]any{"scope": scope, "name": str("note name"), "version": str("the version you read")}, "name", "version"),
+		tool("memory_delete", `Delete a note (it can be restored by the user). In "empresa" it becomes a proposal. Not for helpers launched by another assistant (subagents, Codex agents).`, map[string]any{"scope": scope, "name": str("note name"), "version": str("the version you read")}, "name", "version"),
 		tool("search", "Search words in the memory notes and in the titles of earlier conversations (this project and linked ones). All words must match.", map[string]any{"query": str("words to search")}, "query"),
 		tool("sessions_list", "List earlier conversations of this project and of linked projects.", map[string]any{}),
 		tool("session_read", "Read the text of an earlier conversation, in parts.", map[string]any{"session": str("conversation id from sessions_list"), "offset": map[string]any{"type": "integer", "description": "first message (default 0)"}, "limit": map[string]any{"type": "integer", "description": "bytes of text (default 16384, max 32768)"}}, "session"),

@@ -64,6 +64,9 @@ func main() {
 	project := flag.String("project", "", "com --chat: projeto (id ou nome)")
 	session := flag.String("session", "", "com --chat: continua a conversa com este id")
 	raw := flag.Bool("raw", false, "com --chat: imprime os eventos tal como chegam (JSON por linha)")
+	engine := flag.String("engine", "", "com --chat numa conversa nova: claude (omissão) ou codex")
+	callMethod := flag.String("call", "", "chama este método do hub (ex.: memory.list) e imprime a resposta em JSON")
+	callParams := flag.String("params", "", "com --call: parâmetros em JSON")
 	proxy := flag.String("proxy", "", "abre um proxy HTTP local neste endereço (ex.: 127.0.0.1:8899) que navega através do hub (precisa do hub com --tunnel)")
 	version := flag.Bool("version", false, "mostra a versão e sai")
 	flag.Parse()
@@ -214,7 +217,7 @@ func main() {
 		if *project == "" {
 			fail("--chat precisa de --project")
 		}
-		req := hub.ChatRequest{Project: resolveProject(ctx, lc, *project), Session: *session, Prompt: prompt}
+		req := hub.ChatRequest{Project: resolveProject(ctx, lc, *project), Session: *session, Prompt: prompt, Engine: *engine}
 		var res hub.TurnResult
 		printed := false
 		call(ctx, lc, "chat.send", req, &res, func(ev []byte) {
@@ -237,8 +240,16 @@ func main() {
 		if res.IsError {
 			os.Exit(1)
 		}
+	case *callMethod != "":
+		var params any
+		if *callParams != "" {
+			params = json.RawMessage(*callParams)
+		}
+		var out json.RawMessage
+		call(ctx, lc, *callMethod, params, &out, nil)
+		fmt.Println(string(out))
 	default:
-		fail("nada a fazer: use --serve, --info, --projects, --new-project, --sessions, --history, --delete-session, --delete-project ou --chat")
+		fail("nada a fazer: use --serve, --info, --projects, --new-project, --sessions, --history, --delete-session, --delete-project, --chat ou --call")
 	}
 }
 

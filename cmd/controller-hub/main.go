@@ -17,6 +17,7 @@ import (
 
 	"github.com/rafaellucena31/controller/internal/config"
 	"github.com/rafaellucena31/controller/internal/hub"
+	"github.com/rafaellucena31/controller/internal/memory"
 	"github.com/rafaellucena31/controller/internal/protocol"
 	"github.com/rafaellucena31/controller/internal/relay"
 	"github.com/rafaellucena31/controller/internal/secure"
@@ -41,9 +42,10 @@ func main() {
 	codexBin := flag.String("codex-bin", "", "executável do Codex CLI (vazio = procurar no PATH, no npm e na extensão do VS Code)")
 	codexModel := flag.String("codex-model", "", "modelo dos agentes do Codex quando o pedido não escolhe um (vazio = o padrão do Codex)")
 	addProject := flag.String("add-project", "", "regista uma pasta existente como projeto e sai: nome=caminho")
-	instance := flag.String("instance", "", "com --add-project e --import-session: código da instância do COMPILOT dona do projeto")
+	instance := flag.String("instance", "", "com --add-project, --import-session e --import-memory: código da instância do COMPILOT dona do projeto")
 	importSession := flag.String("import-session", "", "copia uma conversa local do Claude Code (ficheiro .jsonl ou id da sessão) para um projeto e sai; precisa de --project e --instance")
-	importProject := flag.String("project", "", "com --import-session: projeto de destino (id ou nome)")
+	importProject := flag.String("project", "", "com --import-session e --import-memory: projeto de destino (id ou nome)")
+	importMemory := flag.String("import-memory", "", "propõe as notas de uma pasta de memória (por exemplo a do Claude Code) para \"Por rever\" e sai; precisa de --instance; com --project vão para esse projeto, senão para a empresa. Pode correr com o hub ligado e ser repetido")
 	importTitle := flag.String("title", "", "com --import-session: título da conversa (omissão: o primeiro pedido)")
 	assignLegacy := flag.String("assign-legacy", "", "entrega a esta instância os projetos sem instância (anteriores às instâncias) e sai; correr com o hub parado")
 	logPath := flag.String("log", "-", "ficheiro de log; \"-\" escreve no stderr")
@@ -103,6 +105,32 @@ func main() {
 			logger.Fatal(err)
 		}
 		fmt.Printf("conversa importada: %s  %s\n", s.ID, s.Title)
+		return
+	}
+	if *importMemory != "" {
+		if !hub.ValidInstance(*instance) {
+			logger.Fatal("--import-memory precisa de --instance válida (8 a 64 letras, dígitos ou hífenes)")
+		}
+		mem, err := memory.Open(filepath.Join(*stateDir, "memory"))
+		if err != nil {
+			logger.Fatal(err)
+		}
+		scope := memory.Company()
+		if *importProject != "" {
+			p, ok := store.FindProject(*importProject, *instance)
+			if !ok {
+				logger.Fatalf("o projeto %q não existe nessa instância", *importProject)
+			}
+			scope = memory.ProjectScope(p.ID)
+		}
+		r, err := mem.Import(*instance, scope, *importMemory, memory.Origin{Author: "import"})
+		if err != nil {
+			logger.Fatal(err)
+		}
+		fmt.Printf("%s: %s\n", scope, r.Summary())
+		if err := r.SkippedError(); err != nil {
+			fmt.Println(err)
+		}
 		return
 	}
 	if *assignLegacy != "" {

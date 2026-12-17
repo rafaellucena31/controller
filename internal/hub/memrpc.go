@@ -30,6 +30,7 @@ func (h *Hub) registerMemory(lc *link.Conn, with func(fn func(string, []byte) ([
 	lc.Handle("memory.search", with(h.memSearch))
 	lc.Handle("memory.envrefs", with(h.memEnvRefs))
 	lc.Handle("memory.secrets.scan", with(h.memSecretsScan))
+	lc.Handle("memory.secrets.list", with(h.memSecretsList))
 	lc.Handle("memory.secrets.take", with(h.memSecretsTake))
 	lc.Handle("memory.secrets.apply", with(h.memSecretsApply))
 	lc.Handle("memory.sessions", with(h.memSessions))

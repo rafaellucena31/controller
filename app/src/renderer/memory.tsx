@@ -12,7 +12,7 @@ const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const TYPES: Record<string, string> = { user: 'Utilizador', feedback: 'Como trabalhar', project: 'Projeto', reference: 'Referência' };
 const ACTIONS: Record<string, string> = { create: 'Criada', update: 'Alterada', delete: 'Apagada', restore: 'Recuperada', external: 'Mudou por fora' };
 const PROPOSAL_ACTIONS: Record<string, string> = { create: 'Nova', update: 'Alterar', delete: 'Apagar' };
-const AUTHORS: Record<string, string> = { user: 'tu', claude: 'Claude', codex: 'Codex', import: 'importação', external: 'mudou por fora', extract: 'memória automática' };
+const AUTHORS: Record<string, string> = { user: 'tu', claude: 'Claude', codex: 'Codex', import: 'importação', external: 'mudou por fora', extract: 'memória automática', assessment: 'assessment (segredo → variável)' };
 const CONFIDENCE: Record<string, string> = { high: 'confiança alta', medium: 'confiança média', low: 'confiança baixa' };
 const FLAGS: Record<string, string> = {
   'no-quote': 'A citação não foi encontrada tal e qual na conversa: confirma antes de aceitar.',

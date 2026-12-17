@@ -360,6 +360,41 @@ func parseSecrets(text string) ([]modelSecret, error) {
 	return r.Secrets, nil
 }
 
+// memSecretsList: memory.secrets.list → os achados que faltam aplicar, com o
+// texto refeito da nota atual (depois de aplicar um, os outros mudam).
+func (h *Hub) memSecretsList(inst string, _ []byte) ([]byte, error) {
+	if _, err := h.memScope(inst, ""); err != nil {
+		return nil, err
+	}
+	h.secrets.mu.Lock()
+	var fs []*secretFinding
+	for _, f := range h.secrets.m[inst] {
+		fs = append(fs, f)
+	}
+	h.secrets.mu.Unlock()
+	out := []secretFinding{}
+	for _, f := range fs {
+		c := *f
+		if sc, err := h.memScope(inst, f.Project); err == nil {
+			if n, err := h.cfg.Memory.Read(inst, sc, f.Note); err == nil && strings.Contains(n.Description+"\n"+n.Body, f.secret) {
+				c.Version = n.Version
+				c.Description = strings.ReplaceAll(n.Description, f.secret, secretRef(f.Var))
+				c.Body = strings.ReplaceAll(n.Body, f.secret, secretRef(f.Var))
+				c.Context = secretContext(n.Description+"\n"+n.Body, f.secret)
+			}
+		}
+		out = append(out, c)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		a, b := out[i].ID, out[j].ID
+		if len(a) != len(b) {
+			return len(a) < len(b)
+		}
+		return a < b
+	})
+	return reply(map[string]any{"findings": out})
+}
+
 // memSecretsTake: memory.secrets.take {id} → {value}.
 func (h *Hub) memSecretsTake(inst string, data []byte) ([]byte, error) {
 	var req struct {

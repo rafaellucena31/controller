@@ -2361,3 +2361,90 @@ label.mem-row:hover {
   gap: 12px;
   padding: 6px 0;
 }
+
+/* Definições → Assessment */
+.sec-engine {
+  display: flex;
+  align-items: flex-end;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin: 10px 0 4px;
+}
+.sec-engine label,
+.sec-actions label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+.sec-clean {
+  padding: 8px 12px;
+  border-radius: 6px;
+  background: rgba(76, 195, 138, 0.12);
+  color: #6fd6a4;
+}
+.sec-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.sec-item {
+  padding: 10px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+}
+.sec-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.sec-kind,
+.sec-source {
+  padding: 1px 8px;
+  border-radius: 10px;
+  font-size: 11px;
+  background: rgba(239, 107, 107, 0.14);
+  color: #f19a9a;
+}
+.sec-source {
+  background: rgba(159, 196, 255, 0.12);
+  color: #9fc4ff;
+}
+.sec-masked {
+  font-size: 12px;
+}
+.sec-context {
+  margin: 6px 0;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.sec-actions {
+  display: flex;
+  align-items: flex-end;
+  gap: 12px;
+}
+.sec-actions input {
+  width: 280px;
+  font-family: var(--mono, monospace);
+}
+.sec-actions input.invalid {
+  border-color: #ef6b6b;
+}
+.sec-actions .spacer {
+  flex: 1;
+}
+.sec-body {
+  display: block;
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.sec-body textarea {
+  width: 100%;
+  font-family: var(--mono, monospace);
+  font-size: 12px;
+}

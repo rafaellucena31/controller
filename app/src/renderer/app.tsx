@@ -8,6 +8,7 @@ import { EFFORTS, EngineCtx, MAX_ATTACHMENTS, MAX_ATTACH_BYTES, MODELS, MessageV
 import { CoworkDialog, IconPeople, type Share, type ShareList } from './coworking';
 import { IconLock, LockScreen, lockBackgroundStyle, lockImageUrl } from './lock';
 import { EnvView } from './envvars';
+import { AssessmentView } from './assessment';
 import { MemoryAutoSettings } from './memauto';
 import { MemoryLinks, MemoryView } from './memory';
 import { PlansView } from './plans';
@@ -611,13 +612,14 @@ function Composer(p: {
 // ---------------------------------------------------------------- definições
 
 /** As secções das Definições: as de formulário partilham o «Guardar»; as outras são módulos. */
-export type SettingsSection = 'ligacao' | 'conversas' | 'memoria' | 'memauto' | 'variaveis' | 'planos' | 'seguranca' | 'aparencia' | 'atividade';
+export type SettingsSection = 'ligacao' | 'conversas' | 'memoria' | 'memauto' | 'variaveis' | 'assessment' | 'planos' | 'seguranca' | 'aparencia' | 'atividade';
 const SECTIONS: { key: SettingsSection; label: string; form: boolean }[] = [
   { key: 'ligacao', label: 'Ligação', form: true },
   { key: 'conversas', label: 'Conversas', form: true },
   { key: 'memoria', label: 'Memória', form: false },
   { key: 'memauto', label: 'Memória automática', form: true },
   { key: 'variaveis', label: 'Variáveis de ambiente', form: false },
+  { key: 'assessment', label: 'Assessment', form: false },
   { key: 'planos', label: 'Planos', form: false },
   { key: 'seguranca', label: 'Segurança', form: true },
   { key: 'aparencia', label: 'Aparência', form: true },
@@ -2845,7 +2847,7 @@ function App() {
             <SettingsPage
               section={settingsAt}
               onSection={setSettingsAt}
-              hidden={memEnabled ? [] : ['memoria']}
+              hidden={memEnabled ? [] : ['memoria', 'assessment']}
               pending={memPending}
               adminControl={adminControl}
               settings={settings}
@@ -2863,6 +2865,16 @@ function App() {
                     client={client}
                     connected={connected}
                     projects={projects}
+                    onRestartAgent={() => void api.restartAgent().then(() => note('Agent reiniciado: já vê as variáveis novas. Se a ligação caiu, volta a ligar.'), fail)}
+                  />
+                ),
+                assessment: (
+                  <AssessmentView
+                    api={api}
+                    client={client}
+                    connected={connected}
+                    projects={projects}
+                    codex={codex}
                     onRestartAgent={() => void api.restartAgent().then(() => note('Agent reiniciado: já vê as variáveis novas. Se a ligação caiu, volta a ligar.'), fail)}
                   />
                 ),

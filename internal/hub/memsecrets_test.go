@@ -88,6 +88,11 @@ func TestSecretsScanTakeApply(t *testing.T) {
 	if len(hist) != 2 || hist[0].Origin.Author != AuthorAssessment || strings.Contains(hist[0].Prev.Body, testPAT) {
 		t.Fatalf("histórico: %+v", hist)
 	}
+	// A lista já não tem o resolvido nem a cópia (o mesmo segredo).
+	var left struct{ Findings []secretFinding }
+	if err := call(t, lc, "memory.secrets.list", nil, &left, nil); err != nil || len(left.Findings) != 1 || left.Findings[0].Note != "relay" {
+		t.Fatalf("lista: %+v %v", left, err)
+	}
 	// O achado resolvido desaparece; o mesmo id já não serve.
 	if err := call(t, lc, "memory.secrets.take", map[string]any{"id": gh.ID}, nil, nil); err == nil {
 		t.Fatal("achado resolvido ainda existe")

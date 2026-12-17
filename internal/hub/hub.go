@@ -87,6 +87,7 @@ type Hub struct {
 	extract     *extractor // a memória automática (memsched.go)
 	secrets     secretBook // os achados do assessment de segredos (memsecrets.go)
 	cowork      *cowork    // links de coworking
+	guestRAM    sync.Map   // marcas de convidado que não se conseguiram gravar (inst/sessão)
 }
 
 // runningTurn é um turno em curso: como cancelá-lo e de que instância é.
@@ -740,6 +741,7 @@ type ChatRequest struct {
 	guestRO bool
 	// guestTrusted: o link do convidado tem «pode corrigir a memória».
 	guestTrusted bool
+	guestLink    *share // esse link: a opção é conferida em cada escrita
 }
 
 // maxPrefix é o tamanho máximo do prefixo dos títulos, em caracteres.
@@ -976,6 +978,11 @@ func (h *Hub) chat(ctx context.Context, lc *link.Conn, inst string, req ChatRequ
 			if err := h.cfg.Store.SetSessionFork(res.SessionID, inst, existing.ID, forkAt); err != nil {
 				h.cfg.Log.Printf("gravar o fork: %v", err)
 			}
+			// O fork leva a marca de convidado da original: não a perde se a
+			// original for apagada.
+			if h.cfg.Memory != nil && h.hadGuest(inst, *existing) {
+				h.guestWrote(inst, res.SessionID, false)
+			}
 		}
 		h.cfg.Log.Printf("turno: projeto=%s sessão=%s modelo=%s esforço=%s modo=%s anexos=%d fork=%v dur=%s erro=%v", p.Name, res.SessionID, orDefault(t.Model), orDefault(t.Effort), t.PermissionMode, len(t.Attachments), t.Fork, time.Since(start).Round(time.Millisecond), res.IsError)
 		out, err := reply(res)
@@ -1068,8 +1075,19 @@ type InjectRequest struct {
 	Prompt      string       `json:"prompt"`
 	Attachments []Attachment `json:"attachments,omitempty"`
 
-	by      string // o dispositivo, se veio por um link de coworking
-	trusted bool   // e o link tem «pode corrigir a memória»
+	by       string // o dispositivo, se veio por um link de coworking
+	trusted  bool   // e o link tem «pode corrigir a memória»
+	link     *share // esse link
+	readonly bool   // o convidado escreveu em «Só leitura» ou «Plan mode»
+}
+
+// guestMark é a marca de quem enviou esta mensagem a meio do turno.
+func (r InjectRequest) guestMark() guestMark {
+	g := guestMark{by: r.by, readonly: r.readonly, trusted: r.trusted}
+	if g.trusted && r.link != nil {
+		g.links = []*share{r.link}
+	}
+	return g
 }
 
 // chatInject entrega uma mensagem ao turno em curso, como na CLI interativa:
@@ -1092,7 +1110,7 @@ func (h *Hub) injectTurn(inst string, req InjectRequest) ([]byte, error) {
 		lv.announce(req.Prompt, req.by)
 		uuid := NewSessionID()
 		if req.by != "" {
-			lv.tools.mem.taint(guestMark{by: req.by, trusted: req.trusted}, uuid)
+			lv.tools.mem.taint(req.guestMark(), uuid)
 			h.guestWrote(inst, req.Session, req.trusted)
 		}
 		if err := lv.send(req.Prompt, req.Attachments, uuid); err != nil {
@@ -1111,7 +1129,7 @@ func (h *Hub) injectTurn(inst string, req InjectRequest) ([]byte, error) {
 	if req.by != "" && rt.run != nil {
 		// A mensagem do convidado entra no turno do dono: a memória fica
 		// restringida até esse turno acabar.
-		rt.run.mem.Load().taint(guestMark{by: req.by, trusted: req.trusted}, "")
+		rt.run.mem.Load().taint(req.guestMark(), "")
 		h.guestWrote(inst, req.Session, req.trusted)
 	}
 	if err := rt.inbox.Send(req.Prompt, req.Attachments); err != nil {

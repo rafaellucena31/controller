@@ -94,7 +94,7 @@ export function ChatView({ session, hello, onExit }: { session: Session; hello: 
     try {
       room.remember(w.prompt, w.atts);
       if (room.busy) {
-        const r = await session.call<{ accepted?: boolean }>('guest.inject', body);
+        const r = await session.call<{ accepted?: boolean }>('guest.inject', { ...body, mode: w.mode });
         if (!r?.accepted) {
           refused.current = room.busy ? w.id : 0;
           patch(w.id, { state: 'wait' });

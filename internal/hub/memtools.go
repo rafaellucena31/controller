@@ -72,13 +72,37 @@ type memSession struct {
 
 // guestMark é quem, entre os convidados, escreveu para o trabalho em curso.
 type guestMark struct {
-	by       string // o dispositivo do convidado
+	by       string // o dispositivo do convidado (vários, separados por vírgulas)
 	readonly bool   // pediu em «Só leitura» ou «Plan mode»: lê e não propõe
 	trusted  bool   // o link tem «pode corrigir a memória»: grava como o dono
+	// links são os links dos convidados com «pode corrigir a memória»: a opção
+	// é conferida em cada chamada, e cai se o dono a tirar ou revogar o link.
+	links []*share
 }
 
 func guestOf(req ChatRequest) guestMark {
-	return guestMark{by: req.by, readonly: req.guestRO, trusted: req.guestTrusted}
+	g := guestMark{by: req.by, readonly: req.guestRO, trusted: req.guestTrusted}
+	if g.trusted && req.guestLink != nil {
+		g.links = []*share{req.guestLink}
+	}
+	return g
+}
+
+// withName junta o nome de outro convidado, sem repetir.
+func (g *guestMark) withName(by string) {
+	if by == "" {
+		return
+	}
+	for _, n := range strings.Split(g.by, ", ") {
+		if n == by {
+			return
+		}
+	}
+	if g.by == "" {
+		g.by = by
+	} else {
+		g.by += ", " + by
+	}
 }
 
 // rank: quanto mais alto, mais restringe.
@@ -102,8 +126,21 @@ func (m *memSession) taint(g guestMark, uuid string) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.guest == nil || g.rank() > m.guest.rank() {
+	switch {
+	case m.guest == nil:
 		m.guest = &g
+	case g.rank() > m.guest.rank():
+		// A restrição mais forte ganha; os nomes de todos ficam na origem.
+		by := m.guest.by
+		m.guest = &g
+		m.guest.by = ""
+		m.guest.withName(by)
+		m.guest.withName(g.by)
+	default:
+		m.guest.withName(g.by)
+		if g.trusted && m.guest.trusted {
+			m.guest.links = append(m.guest.links, g.links...)
+		}
 	}
 	if uuid != "" {
 		if m.pending == nil {
@@ -126,11 +163,34 @@ func (m *memSession) seen(uuid string) {
 // unsent esquece uma mensagem que não chegou a ser entregue.
 func (m *memSession) unsent(uuid string) { m.seen(uuid) }
 
-// byGuest diz se o que se grava agora é por um convidado (vira proposta).
-func (m *memSession) byGuest() bool {
+// who fixa o papel e a origem de uma chamada quando ela começa: o fim do
+// turno (endTurn) a meio da chamada não a promove. A opção «pode corrigir a
+// memória» é conferida agora nos links, porque o dono pode tê-la tirado.
+func (m *memSession) who() (role string, o memory.Origin, closed bool) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.effectiveLocked() == roleGuest
+	var g *guestMark
+	if m.guest != nil {
+		c := *m.guest
+		g = &c
+	}
+	base, session, closed := m.role, m.session, m.closed
+	m.mu.Unlock()
+	if g != nil && g.trusted {
+		for _, s := range g.links {
+			if !m.h.linkTrusted(s) {
+				g.trusted = false
+				break
+			}
+		}
+		if len(g.links) == 0 {
+			g.trusted = false
+		}
+	}
+	o = memory.Origin{Session: session, Author: m.engine}
+	if g != nil {
+		o.By = g.by
+	}
+	return effectiveRole(base, g), o, closed
 }
 
 // endTurn tira a restrição no fim de um turno do processo vivo, se nenhuma
@@ -164,15 +224,16 @@ func (m *memSession) state() (session, role string, closed bool) {
 // effectiveLocked é o papel que vale agora: o da conversa, restringido se um
 // convidado escreveu para o trabalho em curso. Um convidado lê como o dono;
 // em «Só leitura» não propõe, e no resto o que grava vira proposta.
-func (m *memSession) effectiveLocked() string {
-	r := m.role
-	if m.guest == nil || r == "" || r == roleAgent {
+func (m *memSession) effectiveLocked() string { return effectiveRole(m.role, m.guest) }
+
+func effectiveRole(r string, g *guestMark) string {
+	if g == nil || r == "" || r == roleAgent {
 		return r
 	}
-	if m.guest.readonly || r == roleRead {
+	if g.readonly || r == roleRead {
 		return roleRead
 	}
-	if m.guest.trusted {
+	if g.trusted {
 		return r // como o dono; o nome dele fica na origem
 	}
 	return roleGuest
@@ -191,16 +252,6 @@ func (m *memSession) close() {
 	m.mu.Lock()
 	m.closed = true
 	m.mu.Unlock()
-}
-
-func (m *memSession) origin() memory.Origin {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	o := memory.Origin{Session: m.session, Author: m.engine}
-	if m.guest != nil {
-		o.By = m.guest.by
-	}
-	return o
 }
 
 // linked devolve os projetos ligados desta conversa, lidos a cada chamada
@@ -248,7 +299,7 @@ func (m *memSession) scopeArg(arg string) (sc memory.Scope, label string, linked
 
 // call trata uma chamada a uma ferramenta da memória.
 func (m *memSession) call(ctx context.Context, name string, raw json.RawMessage) (string, bool) {
-	_, role, closed := m.state()
+	role, o, closed := m.who()
 	if closed {
 		return "error: this request has ended", true
 	}
@@ -282,9 +333,9 @@ func (m *memSession) call(ctx context.Context, name string, raw json.RawMessage)
 			return "error: memory is read-only in this request (" + role + "); tell the user what you would save instead", true
 		}
 		if name == "memory_write" {
-			text, err = m.write(a.Scope, memory.Note{Name: a.Name, Description: a.Description, Type: a.Type, Body: a.Body}, a.Version)
+			text, err = m.write(a.Scope, memory.Note{Name: a.Name, Description: a.Description, Type: a.Type, Body: a.Body}, a.Version, role, o)
 		} else {
-			text, err = m.remove(a.Scope, a.Name, a.Version)
+			text, err = m.remove(a.Scope, a.Name, a.Version, role, o)
 		}
 	case "search":
 		text, err = m.search(a.Query)
@@ -419,7 +470,8 @@ func (m *memSession) describeEntry(sc memory.Scope, e memory.Entry) string {
 	return out
 }
 
-func (m *memSession) write(scope string, n memory.Note, version string) (string, error) {
+// write grava ou propõe; role e o são os da chamada (ver who).
+func (m *memSession) write(scope string, n memory.Note, version, role string, o memory.Origin) (string, error) {
 	sc, _, linked, err := m.scopeArg(scope)
 	if err != nil {
 		return "", err
@@ -427,8 +479,7 @@ func (m *memSession) write(scope string, n memory.Note, version string) (string,
 	if linked {
 		return "", errors.New("linked projects are read-only: save it in \"projeto\" or propose it for \"empresa\"")
 	}
-	st, o := m.h.cfg.Memory, m.origin()
-	guest := m.byGuest()
+	st, guest := m.h.cfg.Memory, role == roleGuest
 	if sc.IsCompany() || guest {
 		p := memory.Proposal{Scope: sc, Action: memory.ActCreate, Note: n, Origin: o}
 		if guest {
@@ -466,7 +517,7 @@ func (m *memSession) write(scope string, n memory.Note, version string) (string,
 	return fmt.Sprintf("saved in the project memory: %s (version %s)", out.Name, out.Version), nil
 }
 
-func (m *memSession) remove(scope, name, version string) (string, error) {
+func (m *memSession) remove(scope, name, version, role string, o memory.Origin) (string, error) {
 	sc, _, linked, err := m.scopeArg(scope)
 	if err != nil {
 		return "", err
@@ -474,8 +525,8 @@ func (m *memSession) remove(scope, name, version string) (string, error) {
 	if linked {
 		return "", errors.New("linked projects are read-only")
 	}
-	st, o := m.h.cfg.Memory, m.origin()
-	if guest := m.byGuest(); sc.IsCompany() || guest {
+	st := m.h.cfg.Memory
+	if guest := role == roleGuest; sc.IsCompany() || guest {
 		p := memory.Proposal{Scope: sc, Action: memory.ActDelete, Note: memory.Note{Name: name}, Base: version, Origin: o}
 		if guest {
 			p.Flags = []string{memory.FlagGuest}
@@ -483,6 +534,9 @@ func (m *memSession) remove(scope, name, version string) (string, error) {
 		p, err := st.Propose(m.inst, p)
 		if err != nil {
 			return "", err
+		}
+		if guest {
+			return fmt.Sprintf("proposed removing it (proposal %s): a coworking guest wrote in this request, so changes to the memory only take effect after the owner approves them in \"Por rever\". Tell the user.", p.ID), nil
 		}
 		return fmt.Sprintf("proposed removing it from the company memory (proposal %s): the user has to approve it in \"Por rever\".", p.ID), nil
 	}
@@ -671,7 +725,7 @@ func (m *memSession) readSession(id string, offset, limit int) (string, error) {
 // ao contrário das descrições das ferramentas, que ficam congeladas.
 const memoryInstructions = `Memory that persists across conversations of this company (one COMPILOT instance). Scopes:
 - "empresa": company-wide, read by every project of the company. Writing there creates a proposal that only takes effect after the user approves it.
-- "projeto": this project. Writes take effect immediately.
+- "projeto": this project. Writes take effect immediately, unless the tool answers that it made a proposal (a coworking guest wrote in this request): then tell the user it waits for the owner's approval.
 - "ligado:<project>": linked projects of the same company. Read-only.
 Rules:
 - Save durable, non-obvious facts: decisions, user preferences, where things live (docs, credentials' location, environments), pitfalls and how they were solved. Not what is already in the code or git history.

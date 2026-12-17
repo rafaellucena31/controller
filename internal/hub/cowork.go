@@ -460,8 +460,12 @@ func (h *Hub) coworkSetMemory(inst string, data []byte) ([]byte, error) {
 		return nil, errors.New("link desconhecido")
 	}
 	h.cowork.mu.Lock()
+	old := s.MemoryWrite
 	s.MemoryWrite = req.MemoryWrite
 	err := h.saveShares()
+	if err != nil {
+		s.MemoryWrite = old // não ficou gravado: não vale
+	}
 	h.cowork.mu.Unlock()
 	if err != nil {
 		return nil, fmt.Errorf("gravar o link: %w", err)
@@ -476,6 +480,17 @@ func (h *Hub) trusted(s *share) bool {
 	h.cowork.mu.Lock()
 	defer h.cowork.mu.Unlock()
 	return s.MemoryWrite
+}
+
+// linkTrusted diz se o link ainda dá «pode corrigir a memória»: conferido em
+// cada escrita, para valer logo que o dono a tire ou revogue o link.
+func (h *Hub) linkTrusted(s *share) bool {
+	if s == nil {
+		return false
+	}
+	h.cowork.mu.Lock()
+	defer h.cowork.mu.Unlock()
+	return s.MemoryWrite && !s.revoked
 }
 
 // dropShare acaba com um link: deixa de atender e corta quem estiver ligado.

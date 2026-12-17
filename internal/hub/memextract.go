@@ -68,6 +68,9 @@ func (h *Hub) guestWrote(inst, session string, trusted bool) {
 		return
 	}
 	if err := h.cfg.Memory.MarkGuest(inst, session); err != nil {
+		// Sem a marca no disco, fica em memória até o hub reiniciar: a
+		// memória automática não grava sozinha entretanto.
+		h.guestRAM.Store(inst+"/"+session, true)
 		h.cfg.Log.Printf("memória: marcar o convidado em %s: %v", session, err)
 	}
 }
@@ -76,6 +79,7 @@ func (h *Hub) guestWrote(inst, session string, trusted bool) {
 func (h *Hub) forgetGuest(inst, session string) {
 	if h.cfg.Memory != nil && inst != "" {
 		h.cfg.Memory.ForgetGuest(inst, session)
+		h.guestRAM.Delete(inst + "/" + session)
 	}
 }
 
@@ -84,6 +88,9 @@ func (h *Hub) forgetGuest(inst, session string) {
 func (h *Hub) hadGuest(inst string, s Session) bool {
 	for i := 0; i < 20; i++ {
 		if h.cfg.Memory.HasGuest(inst, s.ID) {
+			return true
+		}
+		if _, ok := h.guestRAM.Load(inst + "/" + s.ID); ok {
 			return true
 		}
 		if s.ForkOf == "" {

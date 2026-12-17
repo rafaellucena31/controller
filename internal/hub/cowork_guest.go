@@ -401,7 +401,7 @@ func (g *guest) send(data []byte) ([]byte, error) {
 	req := ChatRequest{
 		Project: p.ID, Session: s.ID, Prompt: in.Prompt, Model: orElse(in.Model, give.Model), Effort: orElse(in.Effort, give.Effort),
 		Attachments: in.Attachments, Detach: true, by: g.device, wait: guestWait,
-		guestTrusted: g.h.trusted(g.s),
+		guestTrusted: g.h.trusted(g.s), guestLink: g.s,
 	}
 	switch in.Mode {
 	case "", "bypassPermissions":
@@ -455,7 +455,20 @@ func (g *guest) inject(data []byte) ([]byte, error) {
 	if err := decode(data, &in); err != nil {
 		return nil, err
 	}
-	in.Session, in.by, in.trusted = g.s.Session, g.device, g.h.trusted(g.s)
+	var m struct {
+		Mode string `json:"mode"`
+	}
+	if err := decode(data, &m); err != nil {
+		return nil, err
+	}
+	switch m.Mode {
+	case "", "bypassPermissions":
+	case "readonly", "plan":
+		in.readonly = true // a memória fica só de leitura até esse turno acabar
+	default:
+		return nil, errors.New("modo inválido")
+	}
+	in.Session, in.by, in.trusted, in.link = g.s.Session, g.device, g.h.trusted(g.s), g.s
 	return g.h.injectTurn(g.s.Instance, in)
 }
 

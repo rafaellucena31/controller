@@ -51,7 +51,7 @@ func ParseLink(raw string) (Link, error) {
 		return Link{}, ErrLink
 	}
 	id, ok := strings.CutPrefix(u.Path, "/m/")
-	if !ok || !validID(id) {
+	if !ok || !ValidID(id) {
 		return Link{}, ErrLink
 	}
 	frag, pin, _ := strings.Cut(u.Fragment, "&")
@@ -70,7 +70,12 @@ func ParseLink(raw string) (Link, error) {
 	return l, nil
 }
 
-func validID(id string) bool {
+// ValidID diz se id é o id de um conector: 16 bytes em hex minúsculo. Os ids
+// vindos de fora são conferidos antes de entrarem num caminho.
+func ValidID(id string) bool {
 	b, err := hex.DecodeString(id)
 	return err == nil && len(b) == IDSize && id == strings.ToLower(id)
 }
+
+// ValidHash diz se h é um SHA-256 em hex minúsculo (nome de um blob, Sum).
+func ValidHash(h string) bool { return hashRE.MatchString(h) }

@@ -263,4 +263,26 @@ func TestProtocolErrors(t *testing.T) {
 	if ReadError(rec.Result()) != nil {
 		t.Fatal("código desconhecido aceite")
 	}
+	// Um intermediário que cola outra coisa ao corpo, ou um corpo enorme: não conta.
+	for name, body := range map[string]string{
+		"colado":  `{"error":"bad_token"}<html>`,
+		"dois":    `{"error":"bad_token"}{"error":"bad_token"}`,
+		"chaveta": `{"error":"bad_token"}}`,
+		"enorme":  `{"error":"bad_token"}` + strings.Repeat(" ", 5000),
+	} {
+		rec = httptest.NewRecorder()
+		rec.Header().Set(HeaderMem, "1")
+		rec.WriteHeader(401)
+		rec.Write([]byte(body))
+		if ReadError(rec.Result()) != nil {
+			t.Fatalf("%s: aceite", name)
+		}
+	}
+	rec = httptest.NewRecorder()
+	rec.Header().Set(HeaderMem, "1")
+	rec.WriteHeader(401)
+	rec.Write([]byte(`{"error":"bad_token"}` + "\n"))
+	if ReadError(rec.Result()) == nil {
+		t.Fatal("o corpo normal, com a quebra de linha do Encoder, não foi aceite")
+	}
 }

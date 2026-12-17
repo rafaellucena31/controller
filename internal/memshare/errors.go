@@ -1,6 +1,7 @@
 package memshare
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -17,6 +18,7 @@ type Code string
 const (
 	CodeUnknownConnector Code = "unknown_connector" // 404: o relay não conhece o conector
 	CodeGoneBlob         Code = "gone_blob"         // 404: o blob saiu com a geração seguinte
+	CodeNotPublished     Code = "not_published"     // 404: registado, mas ainda sem nenhum commit
 	CodeBadToken         Code = "bad_token"         // 401: token errado
 	CodeRevoked          Code = "revoked"           // 410: revogado, para sempre
 	CodeStaleSeq         Code = "stale_seq"         // 409: sequência menor, ou igual com outro manifesto
@@ -26,11 +28,13 @@ const (
 	CodeTooLarge         Code = "too_large"         // 413: passa de um limite
 	CodeQuota            Code = "quota"             // 507: o relay ou o conector estão cheios
 	CodeBusy             Code = "busy"              // 503: demasiados pedidos ou tentativas erradas
+	CodeInternal         Code = "internal"          // 500: falha do próprio relay (disco, estado ilegível)
 )
 
 var statusOf = map[Code]int{
 	CodeUnknownConnector: http.StatusNotFound,
 	CodeGoneBlob:         http.StatusNotFound,
+	CodeNotPublished:     http.StatusNotFound,
 	CodeBadToken:         http.StatusUnauthorized,
 	CodeRevoked:          http.StatusGone,
 	CodeStaleSeq:         http.StatusConflict,
@@ -40,6 +44,7 @@ var statusOf = map[Code]int{
 	CodeTooLarge:         http.StatusRequestEntityTooLarge,
 	CodeQuota:            http.StatusInsufficientStorage,
 	CodeBusy:             http.StatusServiceUnavailable,
+	CodeInternal:         http.StatusInternalServerError,
 }
 
 // Status é o código HTTP de um erro do protocolo.
@@ -73,11 +78,16 @@ func ReadError(resp *http.Response) *Error {
 	if resp.Header.Get(HeaderMem) != "1" {
 		return nil
 	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4097))
+	if err != nil || len(raw) > 4096 {
+		return nil
+	}
 	var body struct {
 		Error Code `json:"error"`
 	}
-	if json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&body) != nil {
-		return nil
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if dec.Decode(&body) != nil || dec.Decode(new(json.RawMessage)) != io.EOF {
+		return nil // só um documento JSON, inteiro: nada colado depois
 	}
 	if _, ok := statusOf[body.Error]; !ok || body.Error.Status() != resp.StatusCode {
 		return nil

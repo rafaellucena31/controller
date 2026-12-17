@@ -27,6 +27,7 @@ type HubConfig struct {
 	FailWindow  time.Duration
 	Lockout     time.Duration
 	Log         *log.Logger
+	Mem         *MemStore     // memória externa (conectores); nil = desligada
 	pingEvery   time.Duration // só para testes
 	pingTimeout time.Duration
 }
@@ -116,6 +117,9 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/healthz" {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Write([]byte("ok\n"))
+		return
+	}
+	if h.serveMem(w, r) {
 		return
 	}
 	ip, _, _ := net.SplitHostPort(r.RemoteAddr)

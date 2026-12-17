@@ -27,15 +27,16 @@ const (
 	roleMain  = "principal" // lê; escreve no projeto; propõe para a empresa
 	roleRead  = "leitura"   // só lê (Plan, Só leitura, orquestrador)
 	roleAgent = "agente"    // só lê (agentes do Codex lançados pelo Claude)
+	roleGuest = "convidado" // lê como o dono; o que escreve vira proposta, marcada
 )
 
 // memRole é o papel de um pedido. Vazio = sem memória (pedidos feitos por um
 // link de coworking).
+// O de um convidado é o papel base da conversa; a restrição dele vem por cima
+// (taint), e dura até o trabalho dele acabar.
 func memRole(req ChatRequest, mode string) string {
 	switch {
-	case req.by != "":
-		return ""
-	case req.Memory == MemoryRead || mode == "plan":
+	case req.Memory == MemoryRead || mode == "plan" || req.guestRO:
 		return roleRead
 	default:
 		return roleMain
@@ -71,7 +72,18 @@ type memSession struct {
 
 // guestMark é quem, entre os convidados, escreveu para o trabalho em curso.
 type guestMark struct {
-	by string // o dispositivo do convidado
+	by       string // o dispositivo do convidado
+	readonly bool   // pediu em «Só leitura» ou «Plan mode»: lê e não propõe
+}
+
+func guestOf(req ChatRequest) guestMark { return guestMark{by: req.by, readonly: req.guestRO} }
+
+// rank: quanto mais alto, mais restringe.
+func (g guestMark) rank() int {
+	if g.readonly {
+		return 2
+	}
+	return 1
 }
 
 // taint restringe a memória porque um convidado escreveu para o trabalho em
@@ -84,7 +96,7 @@ func (m *memSession) taint(g guestMark, uuid string) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.guest == nil {
+	if m.guest == nil || g.rank() > m.guest.rank() {
 		m.guest = &g
 	}
 	if uuid != "" {
@@ -107,6 +119,13 @@ func (m *memSession) seen(uuid string) {
 
 // unsent esquece uma mensagem que não chegou a ser entregue.
 func (m *memSession) unsent(uuid string) { m.seen(uuid) }
+
+// byGuest diz se o que se grava agora é por um convidado (vira proposta).
+func (m *memSession) byGuest() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.effectiveLocked() == roleGuest
+}
 
 // endTurn tira a restrição no fim de um turno do processo vivo, se nenhuma
 // mensagem de convidado ficar por ler (essa entra no turno seguinte).
@@ -137,12 +156,17 @@ func (m *memSession) state() (session, role string, closed bool) {
 }
 
 // effectiveLocked é o papel que vale agora: o da conversa, restringido se um
-// convidado escreveu para o trabalho em curso. Um convidado não tem memória.
+// convidado escreveu para o trabalho em curso. Um convidado lê como o dono;
+// em «Só leitura» não propõe, e no resto o que grava vira proposta.
 func (m *memSession) effectiveLocked() string {
-	if m.guest != nil {
-		return ""
+	r := m.role
+	if m.guest == nil || r == "" || r == roleAgent {
+		return r
 	}
-	return m.role
+	if m.guest.readonly || r == roleRead {
+		return roleRead
+	}
+	return roleGuest
 }
 
 func (m *memSession) setRole(role string) {
@@ -161,8 +185,13 @@ func (m *memSession) close() {
 }
 
 func (m *memSession) origin() memory.Origin {
-	session, _, _ := m.state()
-	return memory.Origin{Session: session, Author: m.engine}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	o := memory.Origin{Session: m.session, Author: m.engine}
+	if m.guest != nil {
+		o.By = m.guest.by
+	}
+	return o
 }
 
 // linked devolve os projetos ligados desta conversa, lidos a cada chamada
@@ -240,7 +269,7 @@ func (m *memSession) call(ctx context.Context, name string, raw json.RawMessage)
 	case "memory_read":
 		text, err = m.read(a.Scope, a.Name)
 	case "memory_write", "memory_delete":
-		if role != roleMain {
+		if role != roleMain && role != roleGuest {
 			return "error: memory is read-only in this request (" + role + "); tell the user what you would save instead", true
 		}
 		if name == "memory_write" {
@@ -361,6 +390,9 @@ func (m *memSession) describeEntry(sc memory.Scope, e memory.Entry) string {
 	if who == "" {
 		who = e.Origin.Author
 	}
+	if e.Origin.By != "" {
+		who += " (asked by the coworking guest " + e.Origin.By + ")"
+	}
 	// Na empresa, o que vem de um modelo ou da importação passou por «Por rever».
 	if sc.IsCompany() && e.Origin.Author != "user" && e.Origin.Author != "external" {
 		who += ", approved by the user"
@@ -387,8 +419,12 @@ func (m *memSession) write(scope string, n memory.Note, version string) (string,
 		return "", errors.New("linked projects are read-only: save it in \"projeto\" or propose it for \"empresa\"")
 	}
 	st, o := m.h.cfg.Memory, m.origin()
-	if sc.IsCompany() {
+	guest := m.byGuest()
+	if sc.IsCompany() || guest {
 		p := memory.Proposal{Scope: sc, Action: memory.ActCreate, Note: n, Origin: o}
+		if guest {
+			p.Flags = []string{memory.FlagGuest}
+		}
 		cur, err := st.Read(m.inst, sc, n.Name)
 		switch {
 		case err == nil && version == "":
@@ -403,6 +439,9 @@ func (m *memSession) write(scope string, n memory.Note, version string) (string,
 		p, err = st.Propose(m.inst, p)
 		if err != nil {
 			return "", err
+		}
+		if guest {
+			return fmt.Sprintf("proposed (proposal %s): a coworking guest wrote in this request, so changes to the memory only take effect after the owner approves them in \"Por rever\". Tell the user.", p.ID), nil
 		}
 		return fmt.Sprintf("proposed for the company memory (proposal %s): it only takes effect after the user approves it in \"Por rever\". Tell the user.", p.ID), nil
 	}
@@ -427,8 +466,12 @@ func (m *memSession) remove(scope, name, version string) (string, error) {
 		return "", errors.New("linked projects are read-only")
 	}
 	st, o := m.h.cfg.Memory, m.origin()
-	if sc.IsCompany() {
-		p, err := st.Propose(m.inst, memory.Proposal{Scope: sc, Action: memory.ActDelete, Note: memory.Note{Name: name}, Base: version, Origin: o})
+	if guest := m.byGuest(); sc.IsCompany() || guest {
+		p := memory.Proposal{Scope: sc, Action: memory.ActDelete, Note: memory.Note{Name: name}, Base: version, Origin: o}
+		if guest {
+			p.Flags = []string{memory.FlagGuest}
+		}
+		p, err := st.Propose(m.inst, p)
 		if err != nil {
 			return "", err
 		}

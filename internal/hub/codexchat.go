@@ -289,6 +289,10 @@ func (h *Hub) codexChat(ctx context.Context, lc *link.Conn, inst string, p Proje
 		initial = req.MemoryFrom
 	}
 	if x.Memory = h.newMemSession(p, id, "codex", memRole(req, mode), initial); x.Memory != nil {
+		if req.by != "" {
+			x.Memory.taint(guestOf(req), "")
+			h.guestWrote(p.Instance, id)
+		}
 		// O Codex não tem a fotografia num ficheiro: vai nas instruções, com
 		// as regras (que o Claude recebe no initialize do servidor).
 		x.Instructions += "\n\n" + memoryInstructions + "\n\n" + x.Memory.snapshot()

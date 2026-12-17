@@ -157,8 +157,12 @@ func TestMemoryToolsRoles(t *testing.T) {
 	if _, isErr := callMem(t, m, "memory_delete", map[string]any{"name": "x", "version": n.Version}); isErr {
 		t.Fatal("o papel novo não valeu")
 	}
-	if got := memRole(ChatRequest{by: "convidado"}, "bypassPermissions"); got != "" {
+	// Um convidado tem o papel base da conversa; a restrição vem por cima.
+	if got := memRole(ChatRequest{by: "convidado"}, "bypassPermissions"); got != roleMain {
 		t.Fatalf("convidado: %q", got)
+	}
+	if got := memRole(ChatRequest{by: "convidado", guestRO: true}, "bypassPermissions"); got != roleRead {
+		t.Fatalf("convidado em só leitura: %q", got)
 	}
 	if got := memRole(ChatRequest{Memory: MemoryRead}, "bypassPermissions"); got != roleRead {
 		t.Fatalf("só leitura: %q", got)

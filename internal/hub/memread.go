@@ -238,10 +238,15 @@ func (h *Hub) applyExtraction(job extractJob, ex extraction) error {
 		return err
 	}
 	auto := 0
+	guest := h.hadGuest(job.Inst, job.Session)
 	for _, c := range ex.Candidates {
 		p, cur, err := h.proposalFor(job, c)
 		if err != nil {
 			return err
+		}
+		if guest {
+			// Um convidado escreveu nesta conversa: nada grava sozinho.
+			p.Flags = append(p.Flags, memory.FlagGuest)
 		}
 		if cur != nil && sameNote(*cur, p.Note) {
 			continue // a memória já diz isto

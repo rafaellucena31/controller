@@ -60,6 +60,43 @@ func (h *Hub) baseline(inst string) (int, error) {
 	return n, nil
 }
 
+// guestWrote regista que um convidado escreveu na conversa: a memória
+// automática não grava sozinha nada que tire dela.
+func (h *Hub) guestWrote(inst, session string) {
+	if h.cfg.Memory == nil || inst == "" || session == "" {
+		return
+	}
+	if err := h.cfg.Memory.MarkGuest(inst, session); err != nil {
+		h.cfg.Log.Printf("memória: marcar o convidado em %s: %v", session, err)
+	}
+}
+
+// forgetGuest esquece a marca de uma conversa apagada.
+func (h *Hub) forgetGuest(inst, session string) {
+	if h.cfg.Memory != nil && inst != "" {
+		h.cfg.Memory.ForgetGuest(inst, session)
+	}
+}
+
+// hadGuest diz se um convidado escreveu na conversa ou numa de onde ela
+// nasceu por fork.
+func (h *Hub) hadGuest(inst string, s Session) bool {
+	for i := 0; i < 20; i++ {
+		if h.cfg.Memory.HasGuest(inst, s.ID) {
+			return true
+		}
+		if s.ForkOf == "" {
+			return false
+		}
+		next, ok := h.cfg.Store.Session(s.ForkOf)
+		if !ok {
+			return false
+		}
+		s = next
+	}
+	return true
+}
+
 // forgetReading apaga o estado de leitura de uma conversa que foi apagada.
 func (h *Hub) forgetReading(inst, session string) {
 	if h.cfg.Memory == nil || inst == "" {

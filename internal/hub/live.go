@@ -704,7 +704,8 @@ func (h *Hub) liveChat(ctx context.Context, lc *link.Conn, inst string, lv *live
 		return nil, err
 	}
 	if req.by != "" {
-		lv.tools.mem.taint(guestMark{by: req.by}, uuid)
+		lv.tools.mem.taint(guestOf(req), uuid)
+		h.guestWrote(inst, lv.id)
 	}
 	first, _ := json.Marshal(map[string]any{"type": "compilot_session", "session_id": lv.id, "remote_tools": lv.toolCount(), "live": true})
 	stream(first)

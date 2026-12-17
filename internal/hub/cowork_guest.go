@@ -406,9 +406,9 @@ func (g *guest) send(data []byte) ([]byte, error) {
 	case "", "bypassPermissions":
 		req.Scope = give.Scope
 	case "readonly":
-		req.Scope = give.ReadScope
+		req.Scope, req.guestRO = give.ReadScope, true
 	case "plan":
-		req.Scope, req.Mode = give.ReadScope, "plan"
+		req.Scope, req.Mode, req.guestRO = give.ReadScope, "plan", true
 	default:
 		return nil, errors.New("modo inválido")
 	}

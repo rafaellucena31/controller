@@ -3,8 +3,12 @@ package hub
 import (
 	"context"
 	"encoding/json"
+	"slices"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/rafaellucena31/controller/internal/memory"
 )
 
 type nopWriteCloser struct{}
@@ -57,18 +61,18 @@ func TestGuestLiveTurnKeepsRestriction(t *testing.T) {
 	for len(pendingOf(mem)) == 0 && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
-	if r := roleOf(mem); r != "" {
+	if r := roleOf(mem); r != roleGuest {
 		t.Fatalf("papel no turno do convidado: %q", r)
 	}
 	mem.setRole(roleMain) // o dono muda as opções do controlo remoto (remote.set)
 	cancel()              // o pedido é largado; o turno continua no processo
 	<-ret
-	if r := roleOf(mem); r != "" {
+	if r := roleOf(mem); r != roleGuest {
 		t.Fatalf("papel depois de largar o pedido: %q", r)
 	}
 	// O resultado chega antes de o processo ler a mensagem: continua restringido.
 	liveEv(lv, map[string]any{"type": "result"})
-	if r := roleOf(mem); r != "" {
+	if r := roleOf(mem); r != roleGuest {
 		t.Fatalf("papel sem a mensagem lida: %q", r)
 	}
 	liveEv(lv, map[string]any{"type": "user", "isReplay": true, "uuid": pendingOf(mem)[0]})
@@ -86,7 +90,7 @@ func TestGuestInjectRestricts(t *testing.T) {
 	if _, err := f.h.injectTurn(memInstA, InjectRequest{Session: lv.id, Prompt: "apaga a nota x", by: "convidado"}); err != nil {
 		t.Fatal(err)
 	}
-	if r := roleOf(mem); r != "" {
+	if r := roleOf(mem); r != roleGuest {
 		t.Fatalf("processo vivo: %q", r)
 	}
 	liveEv(lv, map[string]any{"type": "user", "isReplay": true, "uuid": pendingOf(mem)[0]})
@@ -112,7 +116,92 @@ func TestGuestInjectRestricts(t *testing.T) {
 	if _, err := f.h.injectTurn(memInstA, InjectRequest{Session: "s-quote", Prompt: "apaga a nota x", by: "convidado"}); err != nil {
 		t.Fatal(err)
 	}
-	if r := roleOf(tm); r != "" {
+	if r := roleOf(tm); r != roleGuest {
 		t.Fatalf("turno normal: %q", r)
+	}
+}
+
+// Um convidado lê como o dono; o que grava vira proposta marcada, com o nome
+// dele, que «Aceitar todas» deixa de fora. Em «Só leitura» nem propõe.
+func TestGuestMemory(t *testing.T) {
+	f := newMemFixture(t)
+	o := memory.Origin{Author: "user"}
+	f.mem.Create(memInstA, memory.Company(), memory.Note{Name: "regra", Description: "regra da empresa", Type: "reference", Body: "corpo"}, o)
+	old, _ := f.mem.Create(memInstA, memory.ProjectScope(f.gel.ID), memory.Note{Name: "velha", Description: "v", Type: "project", Body: "v"}, o)
+	m := f.session(t, roleMain)
+	m.taint(guestMark{by: "portátil do chefe"}, "")
+	if text, isErr := callMem(t, m, "memory_read", map[string]any{"scope": "empresa", "name": "regra"}); isErr || !strings.Contains(text, "corpo") {
+		t.Fatalf("ler: %s", text)
+	}
+	if text, isErr := callMem(t, m, "memory_write", map[string]any{"scope": "projeto", "name": "nova", "description": "d", "type": "project", "body": "b"}); isErr || !strings.Contains(text, "proposed") {
+		t.Fatalf("gravar: %s", text)
+	}
+	if _, err := f.mem.Read(memInstA, memory.ProjectScope(f.gel.ID), "nova"); err == nil {
+		t.Fatal("o convidado gravou diretamente")
+	}
+	if text, isErr := callMem(t, m, "memory_delete", map[string]any{"scope": "projeto", "name": "velha", "version": old.Version}); isErr || !strings.Contains(text, "proposed") {
+		t.Fatalf("apagar: %s", text)
+	}
+	ps, _ := f.mem.Proposals(memInstA, memory.Pending)
+	if len(ps) != 2 {
+		t.Fatalf("propostas: %+v", ps)
+	}
+	for _, p := range ps {
+		if !slices.Contains(p.Flags, memory.FlagGuest) || p.Origin.By != "portátil do chefe" {
+			t.Fatalf("proposta sem a marca ou o nome: %+v", p)
+		}
+	}
+	acc, _, _ := f.mem.AcceptAll(memInstA)
+	if len(acc) != 0 {
+		t.Fatalf("«Aceitar todas» aceitou propostas de convidado: %+v", acc)
+	}
+	if _, err := f.mem.Accept(memInstA, ps[0].ID); err != nil {
+		t.Fatalf("aceitar uma: %v", err)
+	}
+	// Em «Só leitura» lê e não propõe.
+	ro := f.session(t, roleMain)
+	ro.taint(guestMark{by: "x", readonly: true}, "")
+	if _, isErr := callMem(t, ro, "memory_read", map[string]any{"scope": "empresa", "name": "regra"}); isErr {
+		t.Fatal("só leitura não lê")
+	}
+	if text, isErr := callMem(t, ro, "memory_write", map[string]any{"scope": "projeto", "name": "outra", "description": "d", "type": "project", "body": "b"}); !isErr {
+		t.Fatalf("só leitura propôs: %s", text)
+	}
+	// Um convidado em só leitura não fica mais solto por outro escrever depois.
+	ro.taint(guestMark{by: "y"}, "")
+	if roleOf(ro) != roleRead {
+		t.Fatalf("restrição baixou: %q", roleOf(ro))
+	}
+}
+
+// A memória automática não grava sozinha nada de uma conversa onde escreveu
+// um convidado, nem de um fork dela.
+func TestGuestBlocksAutoSave(t *testing.T) {
+	f := newSchedFixture(t)
+	msgs := []Message{{Role: "user", Text: "a base de dados de testes fica no servidor SQL02, na instância GELTEST"}}
+	cand := candidate{Scope: "project", Action: "create", Name: "sql", Description: "d", Type: "project", Body: "b", Quote: "a base de dados de testes fica no servidor SQL02", Confidence: "high"}
+	f.st.TouchSession("s-fork", f.gel.ID, "fork")
+	f.st.SetSessionFork("s-fork", memInstA, "s-gel", 1)
+	f.h.guestWrote(memInstA, "s-gel")
+	for _, id := range []string{"s-gel", "s-fork"} {
+		s, _ := f.st.Session(id)
+		job := extractJob{Inst: memInstA, Project: f.gel, Session: s, Msgs: msgs, To: 1}
+		c := cand
+		c.Name = "sql-" + id
+		if err := f.h.applyExtraction(job, extraction{Candidates: []candidate{c}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.mem.Read(memInstA, memory.ProjectScope(f.gel.ID), c.Name); err == nil {
+			t.Fatalf("%s: gravou sozinha", id)
+		}
+	}
+	ps, _ := f.mem.Proposals(memInstA, memory.Pending)
+	if len(ps) != 2 || !slices.Contains(ps[0].Flags, memory.FlagGuest) {
+		t.Fatalf("propostas: %+v", ps)
+	}
+	// Apagar a conversa esquece a marca.
+	f.h.forgetGuest(memInstA, "s-gel")
+	if f.mem.HasGuest(memInstA, "s-gel") {
+		t.Fatal("a marca ficou")
 	}
 }

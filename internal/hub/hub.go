@@ -621,6 +621,7 @@ func (h *Hub) sessionDelete(inst string, data []byte) ([]byte, error) {
 		h.codexForget(s)
 	}
 	h.forgetReading(inst, s.ID)
+	h.forgetGuest(inst, s.ID)
 	h.cfg.Log.Printf("conversa removida: projeto=%s sessão=%s", p.Name, s.ID)
 	return reply(map[string]bool{"deleted": true})
 }
@@ -672,6 +673,7 @@ func (h *Hub) projectDelete(inst string, data []byte) ([]byte, error) {
 			h.codexForget(s)
 		}
 		h.forgetReading(inst, s.ID)
+		h.forgetGuest(inst, s.ID)
 	}
 	if managed {
 		os.RemoveAll(p.Dir)
@@ -733,6 +735,8 @@ type ChatRequest struct {
 	// dispositivo que o fez e quanto as ferramentas esperam pela máquina.
 	by   string
 	wait time.Duration
+	// guestRO: o convidado pediu em «Só leitura» ou «Plan mode».
+	guestRO bool
 }
 
 // maxPrefix é o tamanho máximo do prefixo dos títulos, em caracteres.
@@ -919,6 +923,10 @@ func (h *Hub) chat(ctx context.Context, lc *link.Conn, inst string, req ChatRequ
 		}
 	}
 	sess.mem = h.newMemSession(p, memID, "claude", memRole(req, t.PermissionMode), initial)
+	if req.by != "" {
+		sess.mem.taint(guestOf(req), "")
+		h.guestWrote(p.Instance, req.Session)
+	}
 	run.mem.Store(sess.mem)
 	args, cleanup, names, err := h.turnArgs(tctx, lc, req.Scope, p.Dir, sess, run.emit, t.PermissionMode)
 	if err != nil {
@@ -1081,6 +1089,7 @@ func (h *Hub) injectTurn(inst string, req InjectRequest) ([]byte, error) {
 		uuid := NewSessionID()
 		if req.by != "" {
 			lv.tools.mem.taint(guestMark{by: req.by}, uuid)
+			h.guestWrote(inst, req.Session)
 		}
 		if err := lv.send(req.Prompt, req.Attachments, uuid); err != nil {
 			lv.tools.mem.unsent(uuid)
@@ -1099,6 +1108,7 @@ func (h *Hub) injectTurn(inst string, req InjectRequest) ([]byte, error) {
 		// A mensagem do convidado entra no turno do dono: a memória fica
 		// restringida até esse turno acabar.
 		rt.run.mem.Load().taint(guestMark{by: req.by}, "")
+		h.guestWrote(inst, req.Session)
 	}
 	if err := rt.inbox.Send(req.Prompt, req.Attachments); err != nil {
 		if errors.Is(err, ErrInboxClosed) {

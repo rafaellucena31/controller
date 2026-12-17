@@ -18,6 +18,7 @@ const FLAGS: Record<string, string> = {
   'no-quote': 'A citação não foi encontrada tal e qual na conversa: confirma antes de aceitar.',
   reread: 'De uma conversa que foi reescrita e relida: pode repetir o que já foi lido.',
   past: 'De uma conversa anterior à memória automática («Processar conversas anteriores»).',
+  guest: 'Pedida por um convidado de coworking, ou de uma conversa onde um convidado escreveu: aceita-se uma a uma (fica fora de «Aceitar todas»).',
 };
 
 type Who = (o: MemOrigin) => string;
@@ -165,7 +166,7 @@ export function MemoryView(props: {
   const projectName = useCallback((id?: string) => (id ? (projects.find((p) => p.id === id)?.name ?? `projeto ${id}`) : 'Empresa'), [projects]);
   const scopeLabel = (s: MemScope) => projectName(s.project);
   const who: Who = (o) => {
-    const author = AUTHORS[o.author] ?? o.author;
+    const author = (AUTHORS[o.author] ?? o.author) + (o.by ? ` (pedido pelo convidado ${o.by})` : '');
     if (!o.session) return author;
     return `${author} · «${titles[o.session] ?? (o.session.startsWith('fork-') ? 'fork' : o.session.slice(0, 8))}»`;
   };
@@ -529,7 +530,7 @@ function Review(props: {
           <h2>Por rever</h2>
           <p className="muted">O que os modelos propuseram para a memória da empresa, o que a memória automática não gravou sozinha e o que foi importado. Nada disto entra sem a tua aprovação.</p>
         </div>
-        {props.pending.length > 1 && (
+        {props.pending.filter((p) => !p.flags?.includes('guest')).length > 1 && (
           <button
             disabled={props.busy}
             onClick={() => {
@@ -541,7 +542,7 @@ function Review(props: {
               });
             }}
           >
-            Aceitar todas ({props.pending.length})
+            Aceitar todas ({props.pending.filter((p) => !p.flags?.includes('guest')).length})
           </button>
         )}
       </div>

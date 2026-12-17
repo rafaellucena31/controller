@@ -171,6 +171,8 @@ export interface MemOrigin {
   author: string;
   /** Na memória automática: o porquê e a citação. */
   why?: string;
+  /** O convidado de coworking em nome de quem o modelo mexeu na memória. */
+  by?: string;
 }
 
 /** Definições da memória automática de uma instância (no hub). */

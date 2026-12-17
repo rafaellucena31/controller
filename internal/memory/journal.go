@@ -35,6 +35,8 @@ type Origin struct {
 	Session string `json:"session,omitempty"`
 	Author  string `json:"author"`
 	Why     string `json:"why,omitempty"`
+	// By é o convidado de coworking em nome de quem o modelo mexeu na memória.
+	By string `json:"by,omitempty"`
 }
 
 // Entry é uma linha do diário. Guarda a nota como estava antes (Prev), por

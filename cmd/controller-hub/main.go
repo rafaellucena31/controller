@@ -45,6 +45,7 @@ func main() {
 	instance := flag.String("instance", "", "com --add-project, --import-session e --import-memory: código da instância do COMPILOT dona do projeto")
 	importSession := flag.String("import-session", "", "copia uma conversa local do Claude Code (ficheiro .jsonl ou id da sessão) para um projeto e sai; precisa de --project e --instance")
 	importProject := flag.String("project", "", "com --import-session e --import-memory: projeto de destino (id ou nome)")
+	memoryOn := flag.Bool("memory", false, "memória entre conversas: notas da empresa (instância) e dos projetos, guardadas no hub e dadas ao Claude e ao Codex")
 	importMemory := flag.String("import-memory", "", "propõe as notas de uma pasta de memória (por exemplo a do Claude Code) para \"Por rever\" e sai; precisa de --instance; com --project vão para esse projeto, senão para a empresa. Pode correr com o hub ligado e ser repetido")
 	importTitle := flag.String("title", "", "com --import-session: título da conversa (omissão: o primeiro pedido)")
 	assignLegacy := flag.String("assign-legacy", "", "entrega a esta instância os projetos sem instância (anteriores às instâncias) e sai; correr com o hub parado")
@@ -192,6 +193,14 @@ func main() {
 		be.ExtraArgs = append(be.ExtraArgs, "--model", *model)
 	}
 	cfg := hub.Config{PSK: secure.DeriveKey(password), Store: store, Backend: be, Log: logger, Artifacts: *artifacts, Connectors: *connectors, LocalTools: open}
+	if *memoryOn {
+		mem, err := memory.Open(filepath.Join(*stateDir, "memory"))
+		if err != nil {
+			logger.Fatal(err)
+		}
+		cfg.Memory = mem
+		logger.Printf("memória entre conversas ligada (%s)", filepath.Join(*stateDir, "memory"))
+	}
 	if *tunnelOn {
 		pol := tunnel.DefaultPolicy()
 		cfg.Tunnel = &pol

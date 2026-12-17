@@ -95,6 +95,7 @@ func (h *Hub) startLive(lc *link.Conn, scope string, p Project, sessionID, title
 		h: h, id: sessionID, project: p, conf: conf, tools: &mcpSession{}, stop: stop,
 		done: make(chan struct{}), watchers: map[*link.Conn]*watcher{}, ctl: map[string]chan ctlReply{},
 	}
+	lv.tools.mem = h.newMemSession(p, sessionID, "claude", liveMemRole(conf), nil)
 	targs, cleanup, names, err := h.turnArgs(ctx, lc, scope, p.Dir, lv.tools, lv.event, mode)
 	if err != nil {
 		stop()
@@ -535,6 +536,7 @@ type RemoteRequest struct {
 	Effort  string `json:"effort,omitempty"`
 	Mode    string `json:"mode,omitempty"`
 	Scope   string `json:"scope,omitempty"` // bilhete do agent para as ferramentas, válido enquanto estiver ligado
+	Memory  string `json:"memory,omitempty"` // "read": a conversa só lê a memória
 }
 
 // remoteSet liga ou desliga o controlo remoto de uma conversa. Ligar uma que
@@ -572,7 +574,10 @@ func (h *Hub) remoteSet(lc *link.Conn, inst string, data []byte) ([]byte, error)
 	if err := (ChatRequest{Session: s.ID, Model: req.Model, Effort: req.Effort, Mode: req.Mode, Scope: req.Scope}).options(&Turn{}); err != nil {
 		return nil, err
 	}
-	conf := RemoteConf{Model: req.Model, Effort: req.Effort, Mode: req.Mode}
+	if req.Memory != "" && req.Memory != MemoryRead {
+		return nil, errors.New("memory inválido: use \"read\" ou nada")
+	}
+	conf := RemoteConf{Model: req.Model, Effort: req.Effort, Mode: req.Mode, Memory: req.Memory}
 
 	h.mu.Lock()
 	rt, running := h.running[s.ID]
@@ -588,9 +593,17 @@ func (h *Hub) remoteSet(lc *link.Conn, inst string, data []byte) ([]byte, error)
 			// O mesmo processo (a meio de um turno não se relança): só muda a
 			// ligação por onde vão as ferramentas.
 			lv.tools.retarget(lc, req.Scope)
+			// O papel na memória muda sem relançar: é conferido em cada chamada.
+			lv.tools.mem.setRole(liveMemRole(conf))
 			lv.mu.Lock()
 			url := lv.url
+			changed := lv.conf.Memory != conf.Memory
+			lv.conf.Memory = conf.Memory
+			saved := lv.conf
 			lv.mu.Unlock()
+			if changed {
+				h.cfg.Store.SetRemote(s.ID, &saved)
+			}
 			return reply(map[string]any{"enabled": true, "url": url})
 		}
 		h.dropLive(lv)
@@ -663,6 +676,22 @@ func (h *Hub) liveChat(ctx context.Context, lc *link.Conn, inst string, lv *live
 		delete(h.running, lv.id)
 		h.mu.Unlock()
 	}()
+
+	// O papel na memória é o deste pedido (um convidado não tem memória). Um
+	// pedido do dono também atualiza o papel guardado, que vale para o que
+	// chegar pelo claude.ai e para quando o hub voltar a ligar o processo.
+	lv.mu.Lock()
+	if req.by == "" && lv.conf.Memory != req.Memory {
+		lv.conf.Memory = req.Memory
+		saved := lv.conf
+		lv.mu.Unlock()
+		h.cfg.Store.SetRemote(lv.id, &saved)
+		lv.mu.Lock()
+	}
+	conf := lv.conf
+	lv.mu.Unlock()
+	lv.tools.mem.setRole(memRole(req, modes[conf.Mode]))
+	defer lv.tools.mem.setRole(liveMemRole(conf))
 
 	uuid := NewSessionID()
 	o, err := lv.own(lc, uuid, stream)

@@ -1,0 +1,542 @@
+package hub
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+
+	"github.com/rafaellucena31/controller/internal/memory"
+)
+
+// MemoryServerName é o servidor MCP da memória: as ferramentas aparecem como
+// mcp__memory__<nome>. É servido pelo próprio hub, que é o único que escreve.
+const MemoryServerName = "memory"
+
+// Papéis de quem usa a memória num turno. São conferidos em cada chamada (a
+// lista de ferramentas é sempre a mesma: num processo vivo fica fixa no
+// arranque, e o papel pode mudar de turno para turno).
+const (
+	roleMain  = "principal" // lê; escreve no projeto; propõe para a empresa
+	roleRead  = "leitura"   // só lê (Plan, Só leitura, orquestrador)
+	roleAgent = "agente"    // só lê (agentes do Codex lançados pelo Claude)
+)
+
+// memRole é o papel de um pedido. Vazio = sem memória (pedidos feitos por um
+// link de coworking).
+func memRole(req ChatRequest, mode string) string {
+	switch {
+	case req.by != "":
+		return ""
+	case req.Memory == MemoryRead || mode == "plan":
+		return roleRead
+	default:
+		return roleMain
+	}
+}
+
+// liveMemRole é o papel de um processo vivo, pelas opções com que foi ligado.
+func liveMemRole(conf RemoteConf) string {
+	if conf.Memory == MemoryRead || modes[conf.Mode] == "plan" {
+		return roleRead
+	}
+	return roleMain
+}
+
+// memSession é a identidade de um turno perante a memória: de que instância,
+// projeto e conversa é, com que motor, e o que pode fazer.
+type memSession struct {
+	h       *Hub
+	inst    string
+	project string
+	engine  string // claude ou codex: o autor das alterações
+
+	mu      sync.Mutex
+	session string
+	initial *[]string // memórias ligadas pedidas numa conversa nova, até ela entrar no índice
+	role    string
+	closed  bool
+}
+
+// newMemSession prepara a memória de um turno, ou devolve nil se não houver:
+// hub sem --memory, projeto sem instância, ou pedido sem papel.
+func (h *Hub) newMemSession(p Project, session, engine, role string, initial *[]string) *memSession {
+	if h.cfg.Memory == nil || p.Instance == "" || role == "" {
+		return nil
+	}
+	return &memSession{h: h, inst: p.Instance, project: p.ID, engine: engine, session: session, initial: initial, role: role}
+}
+
+func (m *memSession) state() (session, role string, closed bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.session, m.role, m.closed
+}
+
+func (m *memSession) setRole(role string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.role = role
+	m.mu.Unlock()
+}
+
+func (m *memSession) close() {
+	m.mu.Lock()
+	m.closed = true
+	m.mu.Unlock()
+}
+
+func (m *memSession) origin() memory.Origin {
+	session, _, _ := m.state()
+	return memory.Origin{Session: session, Author: m.engine}
+}
+
+// linked devolve os projetos ligados desta conversa, lidos a cada chamada
+// (a lista pode mudar a meio de uma conversa).
+func (m *memSession) linked() []Project {
+	st := m.h.cfg.Store
+	session, _, _ := m.state()
+	var ids []string
+	if s, p, ok := st.SessionIn(session, m.inst); ok {
+		ids = st.MemoryLinks(&s, p)
+	} else if p, ok := st.Project(m.project, m.inst); ok {
+		ids = st.MemoryLinks(&Session{MemoryFrom: m.initial}, p)
+	}
+	var out []Project
+	for _, id := range ids {
+		if p, ok := st.Project(id, m.inst); ok {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// scopeArg traduz o scope pedido pelo modelo: "empresa", "projeto" ou
+// "ligado:<projeto>" (id ou nome de um projeto ligado).
+func (m *memSession) scopeArg(arg string) (sc memory.Scope, label string, linked bool, err error) {
+	a := strings.TrimSpace(arg)
+	switch strings.ToLower(a) {
+	case "empresa", "company":
+		return memory.Company(), "empresa", false, nil
+	case "", "projeto", "project":
+		return memory.ProjectScope(m.project), "projeto", false, nil
+	}
+	ref, ok := strings.CutPrefix(a, "ligado:")
+	if !ok {
+		ref, _ = strings.CutPrefix(a, "linked:")
+	}
+	ref = strings.TrimSpace(ref)
+	for _, p := range m.linked() {
+		if p.ID == ref || strings.EqualFold(p.Name, ref) {
+			return memory.ProjectScope(p.ID), "ligado:" + p.Name, true, nil
+		}
+	}
+	return sc, "", false, fmt.Errorf("unknown scope %q: use \"empresa\", \"projeto\" or \"ligado:<project>\" with one of the linked projects", arg)
+}
+
+// call trata uma chamada a uma ferramenta da memória.
+func (m *memSession) call(ctx context.Context, name string, raw json.RawMessage) (string, bool) {
+	_, role, closed := m.state()
+	if closed {
+		return "error: this request has ended", true
+	}
+	if role == "" {
+		return "error: memory is not available in this request", true
+	}
+	var a struct {
+		Scope       string `json:"scope"`
+		Name        string `json:"name"`
+		Description string `json:"description"`
+		Type        string `json:"type"`
+		Body        string `json:"body"`
+		Version     string `json:"version"`
+		Query       string `json:"query"`
+		Session     string `json:"session"`
+		Offset      int    `json:"offset"`
+		Limit       int    `json:"limit"`
+	}
+	if len(raw) > 0 && json.Unmarshal(raw, &a) != nil {
+		return "error: invalid arguments", true
+	}
+	var text string
+	var err error
+	switch name {
+	case "memory_list":
+		text, err = m.list(a.Scope)
+	case "memory_read":
+		text, err = m.read(a.Scope, a.Name)
+	case "memory_write", "memory_delete":
+		if role != roleMain {
+			return "error: memory is read-only in this request (" + role + "); tell the user what you would save instead", true
+		}
+		if name == "memory_write" {
+			text, err = m.write(a.Scope, memory.Note{Name: a.Name, Description: a.Description, Type: a.Type, Body: a.Body}, a.Version)
+		} else {
+			text, err = m.remove(a.Scope, a.Name, a.Version)
+		}
+	case "search":
+		text, err = m.search(a.Query)
+	case "sessions_list":
+		text, err = m.sessions()
+	case "session_read":
+		text, err = m.readSession(a.Session, a.Offset, a.Limit)
+	default:
+		return fmt.Sprintf("error: unknown tool %q", name), true
+	}
+	if err != nil {
+		return "error: " + memErrText(err), true
+	}
+	return text, false
+}
+
+func memErrText(err error) string {
+	switch {
+	case errors.Is(err, memory.ErrConflict):
+		return "the note changed since you read it: read it again (memory_read) and retry with the new version"
+	case errors.Is(err, memory.ErrExists):
+		return "a note with that name already exists: read it (memory_read) and pass its version to update it, or choose another name"
+	case errors.Is(err, memory.ErrNotFound):
+		return "that note does not exist"
+	}
+	return err.Error()
+}
+
+type scopeView struct {
+	sc    memory.Scope
+	label string
+}
+
+// views são todas as memórias que este turno lê, pela ordem do índice.
+func (m *memSession) views() []scopeView {
+	out := []scopeView{{memory.Company(), "empresa"}, {memory.ProjectScope(m.project), "projeto"}}
+	for _, p := range m.linked() {
+		out = append(out, scopeView{memory.ProjectScope(p.ID), "ligado:" + p.Name})
+	}
+	return out
+}
+
+func (m *memSession) list(scope string) (string, error) {
+	views := m.views()
+	if strings.TrimSpace(scope) != "" {
+		sc, label, _, err := m.scopeArg(scope)
+		if err != nil {
+			return "", err
+		}
+		views = []scopeView{{sc, label}}
+	}
+	var b strings.Builder
+	for _, v := range views {
+		notes, err := m.h.cfg.Memory.List(m.inst, v.sc)
+		if err != nil {
+			return "", err
+		}
+		fmt.Fprintf(&b, "## %s (%d)\n", v.label, len(notes))
+		for _, n := range notes {
+			fmt.Fprintf(&b, "- %s [%s, version %s] — %s\n", n.Name, n.Type, n.Version, n.Description)
+		}
+	}
+	return b.String(), nil
+}
+
+func (m *memSession) read(scope, name string) (string, error) {
+	sc, label, _, err := m.scopeArg(scope)
+	if err != nil {
+		return "", err
+	}
+	n, err := m.h.cfg.Memory.Read(m.inst, sc, name)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("scope: %s\nname: %s\ndescription: %s\ntype: %s\nversion: %s\n\n%s", label, n.Name, n.Description, n.Type, n.Version, n.Body), nil
+}
+
+func (m *memSession) write(scope string, n memory.Note, version string) (string, error) {
+	sc, _, linked, err := m.scopeArg(scope)
+	if err != nil {
+		return "", err
+	}
+	if linked {
+		return "", errors.New("linked projects are read-only: save it in \"projeto\" or propose it for \"empresa\"")
+	}
+	st, o := m.h.cfg.Memory, m.origin()
+	if sc.IsCompany() {
+		p := memory.Proposal{Scope: sc, Action: memory.ActCreate, Note: n, Origin: o}
+		cur, err := st.Read(m.inst, sc, n.Name)
+		switch {
+		case err == nil && version == "":
+			return "", memory.ErrExists
+		case err == nil && cur.Version != version:
+			return "", memory.ErrConflict
+		case err == nil:
+			p.Action, p.Base = memory.ActUpdate, version
+		case !errors.Is(err, memory.ErrNotFound):
+			return "", err
+		}
+		p, err = st.Propose(m.inst, p)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("proposed for the company memory (proposal %s): it only takes effect after the user approves it in \"Por rever\". Tell the user.", p.ID), nil
+	}
+	var out memory.Note
+	if version == "" {
+		out, err = st.Create(m.inst, sc, n, o)
+	} else {
+		out, err = st.Update(m.inst, sc, n, version, o)
+	}
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("saved in the project memory: %s (version %s)", out.Name, out.Version), nil
+}
+
+func (m *memSession) remove(scope, name, version string) (string, error) {
+	sc, _, linked, err := m.scopeArg(scope)
+	if err != nil {
+		return "", err
+	}
+	if linked {
+		return "", errors.New("linked projects are read-only")
+	}
+	st, o := m.h.cfg.Memory, m.origin()
+	if sc.IsCompany() {
+		p, err := st.Propose(m.inst, memory.Proposal{Scope: sc, Action: memory.ActDelete, Note: memory.Note{Name: name}, Base: version, Origin: o})
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("proposed removing it from the company memory (proposal %s): the user has to approve it in \"Por rever\".", p.ID), nil
+	}
+	if _, err := st.Delete(m.inst, sc, name, version, o); err != nil {
+		return "", err
+	}
+	return "deleted (the user can restore it from the memory panel)", nil
+}
+
+// search procura palavras (todas têm de aparecer) nas notas e nos títulos das
+// conversas da empresa, do projeto e dos ligados.
+func (m *memSession) search(query string) (string, error) {
+	words := strings.Fields(strings.ToLower(query))
+	if len(words) == 0 {
+		return "", errors.New("empty query")
+	}
+	has := func(text string) bool {
+		text = strings.ToLower(text)
+		for _, w := range words {
+			if !strings.Contains(text, w) {
+				return false
+			}
+		}
+		return true
+	}
+	var b strings.Builder
+	found := 0
+	for _, v := range m.views() {
+		notes, err := m.h.cfg.Memory.List(m.inst, v.sc)
+		if err != nil {
+			return "", err
+		}
+		for _, meta := range notes {
+			n, err := m.h.cfg.Memory.Read(m.inst, v.sc, meta.Name)
+			if err != nil || !has(n.Name+"\n"+n.Description+"\n"+n.Body) {
+				continue
+			}
+			found++
+			fmt.Fprintf(&b, "- note %s / %s — %s\n  %s\n", v.label, n.Name, n.Description, snippet(n.Body, words[0]))
+		}
+	}
+	for _, s := range m.sessionRefs() {
+		if has(s.Title) {
+			found++
+			fmt.Fprintf(&b, "- conversation %s [%s] %s (%s)\n", s.ID, s.project, s.Title, s.Updated.Format("2006-01-02"))
+		}
+	}
+	if found == 0 {
+		return "no matches", nil
+	}
+	return b.String(), nil
+}
+
+func snippet(text, word string) string {
+	flat := strings.Join(strings.Fields(text), " ")
+	i := strings.Index(strings.ToLower(flat), word)
+	if i < 0 {
+		i = 0
+	}
+	start := max(0, i-60)
+	end := min(len(flat), i+100)
+	for start > 0 && !utf8Start(flat[start]) {
+		start--
+	}
+	for end < len(flat) && !utf8Start(flat[end]) {
+		end++
+	}
+	return flat[start:end]
+}
+
+func utf8Start(b byte) bool { return b&0xC0 != 0x80 }
+
+type sessionRef struct {
+	Session
+	project string
+	dir     string
+}
+
+// sessionRefs são as conversas do projeto e dos ligados, das mais recentes
+// para as mais antigas.
+func (m *memSession) sessionRefs() []sessionRef {
+	st := m.h.cfg.Store
+	projects := m.linked()
+	if p, ok := st.Project(m.project, m.inst); ok {
+		projects = append([]Project{p}, projects...)
+	}
+	var out []sessionRef
+	for _, p := range projects {
+		for _, s := range st.Sessions(p.ID) {
+			out = append(out, sessionRef{s, p.Name, p.Dir})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Updated.After(out[j].Updated) })
+	return out
+}
+
+func (m *memSession) sessions() (string, error) {
+	refs := m.sessionRefs()
+	if len(refs) == 0 {
+		return "no conversations yet", nil
+	}
+	var b strings.Builder
+	for i, s := range refs {
+		if i == 50 {
+			fmt.Fprintf(&b, "(%d more not shown)\n", len(refs)-50)
+			break
+		}
+		engine := "claude"
+		if s.Engine == EngineCodex {
+			engine = "codex"
+		}
+		fmt.Fprintf(&b, "- %s [%s, %s] %s (updated %s)\n", s.ID, s.project, engine, s.Title, s.Updated.Local().Format("2006-01-02 15:04"))
+	}
+	return b.String(), nil
+}
+
+const (
+	sessionReadDefault = 16 << 10
+	sessionReadMax     = 32 << 10
+)
+
+// readSession lê o texto de uma conversa do projeto ou de um ligado, por
+// partes: offset é o número da primeira mensagem, limit os bytes de texto.
+func (m *memSession) readSession(id string, offset, limit int) (string, error) {
+	var ref *sessionRef
+	for _, s := range m.sessionRefs() {
+		if s.ID == id {
+			ref = &s
+			break
+		}
+	}
+	if ref == nil {
+		return "", errors.New("unknown conversation: use sessions_list")
+	}
+	var msgs []Message
+	var err error
+	if ref.Engine == EngineCodex {
+		msgs, err = m.h.codexHistory(ref.ID)
+	} else {
+		msgs, err = History(ref.dir, ref.ID)
+	}
+	if err != nil {
+		return "", err
+	}
+	if limit <= 0 {
+		limit = sessionReadDefault
+	}
+	limit = min(limit, sessionReadMax)
+	offset = max(offset, 0)
+	if offset >= len(msgs) {
+		return fmt.Sprintf("the conversation has %d messages", len(msgs)), nil
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "conversation %s [%s] %s — %d messages\n\n", ref.ID, ref.project, ref.Title, len(msgs))
+	i := offset
+	for ; i < len(msgs); i++ {
+		line := fmt.Sprintf("[%d] %s: %s\n\n", i, msgs[i].Role, msgs[i].Text)
+		if b.Len()+len(line) > limit && i > offset {
+			break
+		}
+		if len(line) > limit {
+			line = line[:limit] + "…\n\n"
+		}
+		b.WriteString(line)
+	}
+	if i < len(msgs) {
+		fmt.Fprintf(&b, "(more: call session_read with offset %d)\n", i)
+	}
+	return b.String(), nil
+}
+
+// memoryInstructions são as regras de uso, dadas no initialize do servidor:
+// o Claude Code relê-as quando uma conversa é retomada depois de compactada,
+// ao contrário das descrições das ferramentas, que ficam congeladas.
+const memoryInstructions = `Memory that persists across conversations of this company (one COMPILOT instance). Scopes:
+- "empresa": company-wide, read by every project of the company. Writing there creates a proposal that only takes effect after the user approves it.
+- "projeto": this project. Writes take effect immediately.
+- "ligado:<project>": linked projects of the same company. Read-only.
+Rules:
+- Save durable, non-obvious facts: decisions, user preferences, where things live (docs, credentials' location, environments), pitfalls and how they were solved. Not what is already in the code or git history.
+- Always save when the user says "lembra-te disto" or "remember this", in the scope they say (project if they do not say).
+- Prefer updating an existing note to creating a duplicate: memory_list / memory_read first, then memory_write with its version.
+- When a note turns out to be wrong or outdated, fix it (or propose the fix for "empresa").
+- Never store passwords, tokens or other secrets: store where they are kept instead.
+- After an agent (Codex or a subagent) finishes, you save what is durable from its result. Agents and subagents never call memory_write or memory_delete.
+- Use search, sessions_list and session_read to look things up in earlier conversations before asking the user.`
+
+func memorySpecs() json.RawMessage {
+	str := func(desc string) map[string]any { return map[string]any{"type": "string", "description": desc} }
+	scope := str(`"empresa", "projeto" (default) or "ligado:<project>"`)
+	tool := func(name, desc string, props map[string]any, required ...string) map[string]any {
+		schema := map[string]any{"type": "object", "properties": props}
+		if len(required) > 0 {
+			schema["required"] = required
+		}
+		return map[string]any{"name": name, "description": desc, "inputSchema": schema}
+	}
+	specs := []map[string]any{
+		tool("memory_list", "List the memory notes (name, type, version, description). Without scope: company, project and linked projects.", map[string]any{"scope": scope}),
+		tool("memory_read", "Read a memory note, with its body and version.", map[string]any{"scope": scope, "name": str("note name")}, "name"),
+		tool("memory_write", `Create a note (no version) or update one (pass the version you read). In "empresa" it becomes a proposal the user approves. Agents and subagents must not call this.`, map[string]any{
+			"scope": scope, "name": str("lowercase letters, digits and hyphens, up to 64"),
+			"description": str("one line, up to 150 characters: what the note is about, used to decide when to read it"),
+			"type":        map[string]any{"type": "string", "enum": memory.Types},
+			"body":        str("the note (markdown, up to 16 KB)"), "version": str("the version you read, to update an existing note"),
+		}, "name", "description", "type", "body"),
+		tool("memory_delete", `Delete a note (it can be restored by the user). In "empresa" it becomes a proposal. Agents and subagents must not call this.`, map[string]any{"scope": scope, "name": str("note name"), "version": str("the version you read")}, "name", "version"),
+		tool("search", "Search words in the memory notes and in the titles of earlier conversations (this project and linked ones). All words must match.", map[string]any{"query": str("words to search")}, "query"),
+		tool("sessions_list", "List earlier conversations of this project and of linked projects.", map[string]any{}),
+		tool("session_read", "Read the text of an earlier conversation, in parts.", map[string]any{"session": str("conversation id from sessions_list"), "offset": map[string]any{"type": "integer", "description": "first message (default 0)"}, "limit": map[string]any{"type": "integer", "description": "bytes of text (default 16384, max 32768)"}}, "session"),
+	}
+	b, _ := json.Marshal(specs)
+	return b
+}
+
+// memoryToolNames são os nomes das ferramentas, para --allowedTools.
+var memoryToolNames = []string{"memory_list", "memory_read", "memory_write", "memory_delete", "search", "sessions_list", "session_read"}
+
+// settleMemory, no fim do primeiro turno de uma conversa nova, grava as
+// memórias ligadas que ela pediu e liga o id provisório (fork) ao definitivo.
+func (h *Hub) settleMemory(inst, provisional, real string, initial *[]string) {
+	if initial != nil {
+		if err := h.cfg.Store.SetSessionMemory(real, inst, initial); err != nil {
+			h.cfg.Log.Printf("memória ligada da conversa %s: %v", real, err)
+		}
+	}
+	if h.cfg.Memory != nil && inst != "" {
+		if err := h.cfg.Memory.AliasSession(inst, provisional, real); err != nil {
+			h.cfg.Log.Printf("memória: %v", err)
+		}
+	}
+}

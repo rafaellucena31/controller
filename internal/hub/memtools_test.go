@@ -1,0 +1,288 @@
+package hub
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/rafaellucena31/controller/internal/memory"
+)
+
+const memInstA, memInstB = "aaaaaaaa-0000-4000-8000-000000000001", "bbbbbbbb-0000-4000-8000-000000000002"
+
+type memFixture struct {
+	h                  *Hub
+	st                 *Store
+	mem                *memory.Store
+	gel, quote, outro  Project
+	alheio             Project
+	gelSess, quoteSess Session
+}
+
+func newMemFixture(t *testing.T) *memFixture {
+	t.Helper()
+	st, err := OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mem, err := memory.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &memFixture{st: st, mem: mem}
+	f.h = New(Config{PSK: testPSK, Store: st, Backend: &fakeBackend{}, Memory: mem})
+	f.gel, _ = st.CreateProject("GelCore", "", memInstA)
+	f.quote, _ = st.CreateProject("QUOTE", "", memInstA)
+	f.outro, _ = st.CreateProject("Outro", "", memInstA)
+	f.alheio, _ = st.CreateProject("ArchiPAD", "", memInstB)
+	st.SetProjectMemory(f.gel.ID, memInstA, []string{f.quote.ID})
+	f.gel, _ = st.Project(f.gel.ID, memInstA)
+	st.TouchSession("s-gel", f.gel.ID, "build do gel")
+	st.TouchSession("s-quote", f.quote.ID, "cotações em lote")
+	st.TouchSession("s-outro", f.outro.ID, "segredo do outro")
+	st.TouchSession("s-alheio", f.alheio.ID, "coisa da WS")
+	return f
+}
+
+func (f *memFixture) session(t *testing.T, role string) *memSession {
+	t.Helper()
+	m := f.h.newMemSession(f.gel, "s-gel", "claude", role, nil)
+	if m == nil {
+		t.Fatal("sem memória")
+	}
+	return m
+}
+
+func callMem(t *testing.T, m *memSession, name string, args map[string]any) (string, bool) {
+	t.Helper()
+	raw, _ := json.Marshal(args)
+	return m.call(context.Background(), name, raw)
+}
+
+func TestMemoryToolsScopes(t *testing.T) {
+	f := newMemFixture(t)
+	m := f.session(t, roleMain)
+	note := map[string]any{"name": "build", "description": "como correr o build", "type": "project", "body": "msbuild GEL.sln"}
+
+	// Projeto: grava logo.
+	if text, isErr := callMem(t, m, "memory_write", note); isErr || !strings.Contains(text, "saved") {
+		t.Fatalf("%s", text)
+	}
+	if n, err := f.mem.Read(memInstA, memory.ProjectScope(f.gel.ID), "build"); err != nil || n.Body != "msbuild GEL.sln" {
+		t.Fatalf("%+v %v", n, err)
+	}
+	// Criar de novo sem versão: erro que manda ler.
+	if text, isErr := callMem(t, m, "memory_write", note); !isErr || !strings.Contains(text, "already exists") {
+		t.Fatalf("%s", text)
+	}
+	// O diário regista a conversa e o motor.
+	j, _ := f.mem.Journal(memInstA, memory.Filter{Session: "s-gel"})
+	if len(j) != 1 || j[0].Origin.Author != "claude" {
+		t.Fatalf("%+v", j)
+	}
+
+	// Empresa: vira proposta, a nota não existe até ser aprovada.
+	comp := map[string]any{"scope": "empresa", "name": "commits", "description": "commits sem #nº", "type": "feedback", "body": "x"}
+	if text, isErr := callMem(t, m, "memory_write", comp); isErr || !strings.Contains(text, "proposed") {
+		t.Fatalf("%s", text)
+	}
+	if _, err := f.mem.Read(memInstA, memory.Company(), "commits"); err == nil {
+		t.Fatal("a empresa foi escrita sem aprovação")
+	}
+	if p, _ := f.mem.Proposals(memInstA, memory.Pending); len(p) != 1 {
+		t.Fatalf("%+v", p)
+	}
+
+	// Ligado: lê-se, não se escreve.
+	f.mem.Create(memInstA, memory.ProjectScope(f.quote.ID), memory.Note{Name: "lote", Description: "cotações em lote", Type: "project", Body: "QUOTE lote"}, memory.Origin{Author: "user"})
+	if text, isErr := callMem(t, m, "memory_read", map[string]any{"scope": "ligado:QUOTE", "name": "lote"}); isErr || !strings.Contains(text, "QUOTE lote") {
+		t.Fatalf("%s", text)
+	}
+	if text, isErr := callMem(t, m, "memory_write", map[string]any{"scope": "ligado:" + f.quote.ID, "name": "x", "description": "d", "type": "project", "body": "b"}); !isErr || !strings.Contains(text, "read-only") {
+		t.Fatalf("%s", text)
+	}
+	// Um projeto não ligado, ou de outra instância, não é um scope.
+	for _, sc := range []string{"ligado:Outro", "ligado:" + f.alheio.ID, "ligado:ArchiPAD"} {
+		if text, isErr := callMem(t, m, "memory_list", map[string]any{"scope": sc}); !isErr {
+			t.Fatalf("%s: %s", sc, text)
+		}
+	}
+
+	// memory_list sem scope mostra as três memórias.
+	text, _ := callMem(t, m, "memory_list", nil)
+	for _, want := range []string{"## empresa (0)", "## projeto (1)", "## ligado:QUOTE (1)", "build ["} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("falta %q em:\n%s", want, text)
+		}
+	}
+}
+
+func TestMemoryToolsRoles(t *testing.T) {
+	f := newMemFixture(t)
+	f.mem.Create(memInstA, memory.ProjectScope(f.gel.ID), memory.Note{Name: "x", Description: "d", Type: "project", Body: "b"}, memory.Origin{Author: "user"})
+	n, _ := f.mem.Read(memInstA, memory.ProjectScope(f.gel.ID), "x")
+	for _, role := range []string{roleRead, roleAgent} {
+		m := f.session(t, role)
+		if _, isErr := callMem(t, m, "memory_read", map[string]any{"name": "x"}); isErr {
+			t.Fatalf("%s não lê", role)
+		}
+		if text, isErr := callMem(t, m, "memory_write", map[string]any{"name": "y", "description": "d", "type": "project", "body": "b"}); !isErr || !strings.Contains(text, "read-only") {
+			t.Fatalf("%s escreveu: %s", role, text)
+		}
+		if _, isErr := callMem(t, m, "memory_delete", map[string]any{"name": "x", "version": n.Version}); !isErr {
+			t.Fatalf("%s apagou", role)
+		}
+	}
+	// Sem papel (convidado) nem lê.
+	m := f.session(t, roleMain)
+	m.setRole("")
+	if _, isErr := callMem(t, m, "memory_read", map[string]any{"name": "x"}); !isErr {
+		t.Fatal("convidado leu")
+	}
+	// Depois de o turno acabar, nada funciona (a ligação pode ter ficado aberta).
+	m = f.session(t, roleMain)
+	m.close()
+	if text, isErr := callMem(t, m, "memory_list", nil); !isErr || !strings.Contains(text, "ended") {
+		t.Fatalf("%s", text)
+	}
+	// O papel muda a meio (processo vivo): passa a valer na chamada seguinte.
+	m = f.session(t, roleRead)
+	m.setRole(roleMain)
+	if _, isErr := callMem(t, m, "memory_delete", map[string]any{"name": "x", "version": n.Version}); isErr {
+		t.Fatal("o papel novo não valeu")
+	}
+	if got := memRole(ChatRequest{by: "convidado"}, "bypassPermissions"); got != "" {
+		t.Fatalf("convidado: %q", got)
+	}
+	if got := memRole(ChatRequest{Memory: MemoryRead}, "bypassPermissions"); got != roleRead {
+		t.Fatalf("só leitura: %q", got)
+	}
+	if got := memRole(ChatRequest{}, "plan"); got != roleRead {
+		t.Fatalf("plan: %q", got)
+	}
+	if got := memRole(ChatRequest{}, "bypassPermissions"); got != roleMain {
+		t.Fatalf("normal: %q", got)
+	}
+}
+
+func TestMemoryToolsSessions(t *testing.T) {
+	f := newMemFixture(t)
+	m := f.session(t, roleMain)
+	text, _ := callMem(t, m, "sessions_list", nil)
+	if !strings.Contains(text, "s-gel") || !strings.Contains(text, "s-quote") || strings.Contains(text, "s-outro") || strings.Contains(text, "s-alheio") {
+		t.Fatalf("%s", text)
+	}
+	// Ler uma conversa de outra instância ou de um projeto não ligado: recusado.
+	for _, id := range []string{"s-alheio", "s-outro", "nao-existe"} {
+		if text, isErr := callMem(t, m, "session_read", map[string]any{"session": id}); !isErr {
+			t.Fatalf("%s: %s", id, text)
+		}
+	}
+	// Procura nas notas e nos títulos das conversas.
+	f.mem.Create(memInstA, memory.Company(), memory.Note{Name: "docs", Description: "onde está a documentação", Type: "reference", Body: "Em C:\\git\\controller\\docs\\gel-119"}, memory.Origin{Author: "user"})
+	text, _ = callMem(t, m, "search", map[string]any{"query": "GEL-119 docs"})
+	if !strings.Contains(text, "note empresa / docs") {
+		t.Fatalf("%s", text)
+	}
+	text, _ = callMem(t, m, "search", map[string]any{"query": "lote"})
+	if !strings.Contains(text, "conversation s-quote") {
+		t.Fatalf("%s", text)
+	}
+	if text, _ := callMem(t, m, "search", map[string]any{"query": "WS"}); text != "no matches" {
+		t.Fatalf("encontrou outra instância: %s", text)
+	}
+}
+
+func TestMemorySessionLinksFollowStore(t *testing.T) {
+	f := newMemFixture(t)
+	m := f.session(t, roleMain)
+	if len(m.linked()) != 1 {
+		t.Fatal("ligação do projeto")
+	}
+	// A conversa passa a não ter ligadas: a chamada seguinte já não vê o QUOTE.
+	none := []string{}
+	f.st.SetSessionMemory("s-gel", memInstA, &none)
+	if text, isErr := callMem(t, m, "memory_list", map[string]any{"scope": "ligado:QUOTE"}); !isErr {
+		t.Fatalf("%s", text)
+	}
+	// Uma conversa nova usa a lista que pediu até entrar no índice.
+	nm := f.h.newMemSession(f.gel, "s-nova", "codex", roleMain, &[]string{f.outro.ID})
+	if l := nm.linked(); len(l) != 1 || l[0].ID != f.outro.ID {
+		t.Fatalf("%+v", l)
+	}
+	// Sem --memory, ou sem instância, ou sem papel: não há memória.
+	if New(Config{Store: f.st}).newMemSession(f.gel, "x", "claude", roleMain, nil) != nil {
+		t.Fatal("sem --memory")
+	}
+	if f.h.newMemSession(Project{ID: "p"}, "x", "claude", roleMain, nil) != nil {
+		t.Fatal("sem instância")
+	}
+	if f.h.newMemSession(f.gel, "x", "claude", "", nil) != nil {
+		t.Fatal("sem papel")
+	}
+}
+
+// O servidor da memória entra na configuração MCP com alwaysLoad e as
+// ferramentas em --allowedTools; sem memória no turno, não entra.
+func TestMemoryMCPArgs(t *testing.T) {
+	f := newMemFixture(t)
+	srv, err := newMCPServer(t.Logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := func(args []string) (map[string]map[string]any, string) {
+		var cfg struct {
+			MCPServers map[string]map[string]any `json:"mcpServers"`
+		}
+		i := slices.Index(args, "--mcp-config")
+		b, _ := os.ReadFile(args[i+1])
+		json.Unmarshal(b, &cfg)
+		allowed := ""
+		if j := slices.Index(args, "--allowedTools"); j >= 0 {
+			allowed = args[j+1]
+		}
+		return cfg.MCPServers, allowed
+	}
+	args, cleanup, err := srv.mcpArgs(turnTools{session: &mcpSession{mem: f.session(t, roleMain)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	servers, allowed := read(args)
+	cleanup()
+	if servers[MemoryServerName]["alwaysLoad"] != true || !strings.Contains(allowed, "mcp__memory__memory_write") || !strings.Contains(allowed, "mcp__memory__session_read") {
+		t.Fatalf("%+v %s", servers, allowed)
+	}
+	args, cleanup, _ = srv.mcpArgs(turnTools{session: &mcpSession{}})
+	servers, allowed = read(args)
+	cleanup()
+	if _, ok := servers[MemoryServerName]; ok || strings.Contains(allowed, "memory") {
+		t.Fatalf("memória sem papel: %+v %s", servers, allowed)
+	}
+}
+
+// Um fork só sabe o id no fim: o que escreveu com o provisório fica nele.
+func TestMemoryForkAlias(t *testing.T) {
+	be := &fakeBackend{}
+	st, _ := OpenStore(t.TempDir())
+	mem, _ := memory.Open(t.TempDir())
+	h := New(Config{PSK: testPSK, Store: st, Backend: be, Memory: mem})
+	lc := dialHub(t, h, memInstA)
+	var p Project
+	call(t, lc, "project.create", map[string]string{"name": "P"}, &p, nil)
+	var r1 TurnResult
+	call(t, lc, "chat.send", ChatRequest{Project: p.ID, Prompt: "ola", MemoryFrom: &[]string{}}, &r1, nil)
+	if s, _, _ := st.SessionIn(r1.SessionID, memInstA); s.MemoryFrom == nil || len(*s.MemoryFrom) != 0 {
+		t.Fatalf("memory_from da conversa nova: %+v", s.MemoryFrom)
+	}
+	mem.Create(memInstA, memory.ProjectScope(p.ID), memory.Note{Name: "a", Description: "d", Type: "project", Body: "b"}, memory.Origin{Session: "fork-x", Author: "claude"})
+	h.settleMemory(memInstA, "fork-x", "real-1", nil)
+	if j, _ := mem.Journal(memInstA, memory.Filter{Session: "real-1"}); len(j) != 1 {
+		t.Fatalf("%+v", j)
+	}
+	if err := call(t, lc, "chat.send", ChatRequest{Project: p.ID, Prompt: "x", Memory: "write"}, nil, nil); err == nil {
+		t.Fatal("memory inválido aceite")
+	}
+}

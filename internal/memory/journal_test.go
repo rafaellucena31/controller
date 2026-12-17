@@ -200,3 +200,23 @@ func TestDeleteScopeAndRestore(t *testing.T) {
 		t.Fatalf("%+v", list)
 	}
 }
+
+func TestAliasSession(t *testing.T) {
+	s := open(t)
+	s.Create(instA, Company(), note("a"), Origin{Session: "fork-1", Author: "claude"})
+	if err := s.AliasSession(instA, "fork-1", "sess-real"); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := s.Journal(instA, Filter{Session: "sess-real"})
+	if len(got) != 1 || got[0].Origin.Session != "sess-real" {
+		t.Fatalf("%+v", got)
+	}
+	if all, _ := s.Journal(instA, Filter{}); len(all) != 1 {
+		t.Fatalf("o alias apareceu no diário: %+v", all)
+	}
+	// Reabrir não acha que o alias é uma nota mudada por fora.
+	s2 := reopen(t, s)
+	if all, _ := s2.Journal(instA, Filter{}); len(all) != 1 {
+		t.Fatalf("%+v", all)
+	}
+}

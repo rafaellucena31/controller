@@ -22,6 +22,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/rafaellucena31/controller/internal/link"
+	"github.com/rafaellucena31/controller/internal/memory"
 	"github.com/rafaellucena31/controller/internal/protocol"
 	"github.com/rafaellucena31/controller/internal/secure"
 	"github.com/rafaellucena31/controller/internal/tunnel"
@@ -59,6 +60,9 @@ type Config struct {
 	// cowork.go). nil = não se podem criar links.
 	ShareListen func(id string) (net.Listener, error)
 	ShareURL    string
+	// Memory é a memória entre conversas (notas da empresa e dos projetos).
+	// nil = desligada (o hub sem --memory).
+	Memory *memory.Store
 }
 
 // Hub serve ligações de agents.
@@ -375,7 +379,7 @@ func (h *Hub) sessionList(inst string, data []byte) ([]byte, error) {
 		if lv := h.live[list[i].ID]; lv != nil {
 			lv.mu.Lock()
 			if lv.url != "" {
-				list[i].Remote = &RemoteConf{URL: lv.url, Model: lv.conf.Model, Effort: lv.conf.Effort, Mode: lv.conf.Mode}
+				list[i].Remote = &RemoteConf{URL: lv.url, Model: lv.conf.Model, Effort: lv.conf.Effort, Mode: lv.conf.Mode, Memory: lv.conf.Memory}
 			}
 			lv.mu.Unlock()
 		}
@@ -802,6 +806,9 @@ func (h *Hub) chat(ctx context.Context, lc *link.Conn, inst string, req ChatRequ
 	if strings.TrimSpace(req.Prompt) == "" {
 		return nil, errors.New("pedido vazio")
 	}
+	if req.Memory != "" && req.Memory != MemoryRead {
+		return nil, errors.New("memory inválido: use \"read\" ou nada")
+	}
 	p, ok := h.cfg.Store.Project(req.Project, inst)
 	if !ok {
 		return nil, errors.New("projeto desconhecido")
@@ -855,6 +862,17 @@ func (h *Hub) chat(ctx context.Context, lc *link.Conn, inst string, req ChatRequ
 		}
 	}
 	sess := &mcpSession{patient: req.Detach, wait: req.wait}
+	// A memória do turno. Um fork só sabe o seu id no fim: até lá usa um
+	// provisório, que depois fica ligado ao definitivo no diário.
+	newSession := existing == nil || req.Fork
+	memID, initial := t.SessionID, req.MemoryFrom
+	if req.Fork {
+		memID = "fork-" + run.id
+		if initial == nil {
+			initial = existing.MemoryFrom
+		}
+	}
+	sess.mem = h.newMemSession(p, memID, "claude", memRole(req, t.PermissionMode), initial)
 	args, cleanup, names, err := h.turnArgs(tctx, lc, req.Scope, p.Dir, sess, run.emit, t.PermissionMode)
 	if err != nil {
 		cancel()
@@ -891,6 +909,9 @@ func (h *Hub) chat(ctx context.Context, lc *link.Conn, inst string, req ChatRequ
 		}
 		if err := h.cfg.Store.TouchSessionPrefixed(res.SessionID, p.ID, req.Prompt, req.TitlePrefix); err != nil {
 			h.cfg.Log.Printf("gravar índice: %v", err)
+		}
+		if newSession {
+			h.settleMemory(inst, memID, res.SessionID, initial)
 		}
 		h.cfg.Log.Printf("turno: projeto=%s sessão=%s modelo=%s esforço=%s modo=%s anexos=%d fork=%v dur=%s erro=%v", p.Name, res.SessionID, orDefault(t.Model), orDefault(t.Effort), t.PermissionMode, len(t.Attachments), t.Fork, time.Since(start).Round(time.Millisecond), res.IsError)
 		out, err := reply(res)

@@ -22,6 +22,9 @@ const (
 	ActDelete   = "delete"
 	ActRestore  = "restore"
 	ActExternal = "external" // a nota mudou por fora do hub (à mão, ou uma falha a meio)
+	// ActAlias liga o id provisório de uma conversa (Origin.Session) ao
+	// definitivo (Version): um fork só sabe o seu id no fim do primeiro turno.
+	ActAlias = "alias"
 )
 
 // Origin diz quem fez uma alteração: a conversa (se houver) e o autor
@@ -144,7 +147,9 @@ func (s *Store) reconcileLocked(key string) error {
 	}
 	known := map[id]string{}
 	for _, e := range entries {
-		known[id{e.Scope, e.Name}] = e.Version
+		if e.Action != ActAlias {
+			known[id{e.Scope, e.Name}] = e.Version
+		}
 	}
 	scopes := []Scope{Company()}
 	if projects, err := os.ReadDir(filepath.Join(s.instDir(key), "projects")); err == nil {
@@ -202,13 +207,40 @@ func (s *Store) Journal(inst string, f Filter) ([]Entry, error) {
 	if err != nil {
 		return nil, err
 	}
+	alias := map[string]string{}
+	for _, e := range entries {
+		if e.Action == ActAlias {
+			alias[e.Origin.Session] = e.Version
+		}
+	}
 	var out []Entry
 	for i := len(entries) - 1; i >= 0; i-- {
-		if f.match(entries[i]) {
-			out = append(out, entries[i])
+		e := entries[i]
+		if e.Action == ActAlias {
+			continue
+		}
+		if real, ok := alias[e.Origin.Session]; ok {
+			e.Origin.Session = real
+		}
+		if f.match(e) {
+			out = append(out, e)
 		}
 	}
 	return out, nil
+}
+
+// AliasSession diz que as alterações feitas com o id provisório de uma
+// conversa são da conversa real (um fork só sabe o seu id no fim do turno).
+func (s *Store) AliasSession(inst, provisional, real string) error {
+	if provisional == "" || real == "" || provisional == real {
+		return nil
+	}
+	key, unlock, err := s.lock(inst)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return s.appendLocked(key, Entry{Action: ActAlias, Origin: Origin{Session: provisional}, Version: real})
 }
 
 // Trash devolve as notas apagadas que se podem recuperar: a entrada que as
@@ -229,7 +261,9 @@ func (s *Store) Trash(inst string) ([]Entry, error) {
 	}
 	last := map[id]Entry{}
 	for _, e := range entries {
-		last[id{e.Scope, e.Name}] = e
+		if e.Action != ActAlias {
+			last[id{e.Scope, e.Name}] = e
+		}
 	}
 	var out []Entry
 	for _, e := range last {

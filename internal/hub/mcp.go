@@ -80,6 +80,9 @@ type mcpSession struct {
 	tools json.RawMessage // lista de ferramentas tal como o agent a devolveu
 	local *tools.Set      // ferramentas servidas pelo próprio hub (sem agent)
 	codex *codexRunner    // a ferramenta que lança agentes do Codex (ver codex.go)
+	// mem, no servidor da memória, é quem a usa neste turno (ver memtools.go).
+	// No servidor das ferramentas do agent leva a memória do turno até mcpArgs.
+	mem *memSession
 	files *tools.Set      // ficheiros do hub que upload_file e download_file alcançam; nil = nenhuns
 
 	// A ligação e o bilhete mudam num processo vivo (controlo remoto) quando o
@@ -349,11 +352,16 @@ func (m *mcpServer) handle(ctx context.Context, sess *mcpSession, req rpcRequest
 		if p.ProtocolVersion == "" {
 			p.ProtocolVersion = "2024-11-05"
 		}
-		send(rpcResponse{ID: req.ID, Result: map[string]any{
+		result := map[string]any{
 			"protocolVersion": p.ProtocolVersion,
 			"capabilities":    map[string]any{"tools": map[string]any{}},
 			"serverInfo":      map[string]string{"name": "compilot-remote", "version": protocol.Version},
-		}})
+		}
+		if sess.mem != nil {
+			result["serverInfo"] = map[string]string{"name": "compilot-memory", "version": protocol.Version}
+			result["instructions"] = memoryInstructions
+		}
+		send(rpcResponse{ID: req.ID, Result: result})
 	case "ping":
 		send(rpcResponse{ID: req.ID, Result: map[string]any{}})
 	case "tools/list":
@@ -374,6 +382,8 @@ func (m *mcpServer) handle(ctx context.Context, sess *mcpSession, req rpcRequest
 		var text string
 		var isErr bool
 		switch {
+		case sess.mem != nil:
+			text, isErr = sess.mem.call(ctx, p.Name, p.Arguments)
 		case sess.codex != nil:
 			if p.Name != CodexToolName {
 				text, isErr = fmt.Sprintf("error: unknown tool %q", p.Name), true
@@ -585,6 +595,18 @@ func (m *mcpServer) mcpArgs(tt turnTools) (args []string, cleanup func(), err er
 			"When you read an artifact, pass out_dir " + tt.artifacts + " so any saved file can be opened with mcp__" + HubServerName + "__read_file. " +
 			move +
 			"Always give the user the artifact's link."
+	}
+
+	if tt.session != nil && tt.session.mem != nil {
+		mem := tt.session.mem
+		bridge(MemoryServerName, &mcpSession{tools: memorySpecs(), mem: mem})
+		releases = append(releases, mem.close)
+		// Sem isto, com as ferramentas embutidas e os conectores ligados, o
+		// Claude Code adia as ferramentas do servidor: o modelo só vê os nomes.
+		servers[MemoryServerName].(map[string]any)["alwaysLoad"] = true
+		for _, n := range memoryToolNames {
+			allowed = append(allowed, "mcp__"+MemoryServerName+"__"+n)
+		}
 	}
 
 	if tt.codex != nil {

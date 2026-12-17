@@ -238,6 +238,7 @@ func (h *Hub) ServeConn(c net.Conn) {
 	lc.Handle("project.delete", with(h.projectDelete))
 	lc.Handle("project.setMemory", with(h.projectSetMemory))
 	lc.Handle("session.setMemory", with(h.sessionSetMemory))
+	h.registerMemory(lc, with)
 	lc.Handle("chat.send", func(ctx context.Context, data []byte, stream func([]byte) error) ([]byte, error) {
 		return h.chatSend(ctx, lc, pr.Instance(), data, stream)
 	})

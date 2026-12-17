@@ -163,6 +163,21 @@ func (m *memSession) seen(uuid string) {
 // unsent esquece uma mensagem que não chegou a ser entregue.
 func (m *memSession) unsent(uuid string) { m.seen(uuid) }
 
+// pinned é o papel e a origem de uma chamada, fixados quando o hub a recebe.
+type pinned struct {
+	role   string
+	o      memory.Origin
+	closed bool
+}
+
+type pinKey struct{}
+
+// pin fixa no contexto da chamada o papel e a origem de agora (ver who).
+func (m *memSession) pin(ctx context.Context) context.Context {
+	role, o, closed := m.who()
+	return context.WithValue(ctx, pinKey{}, pinned{role, o, closed})
+}
+
 // who fixa o papel e a origem de uma chamada quando ela começa: o fim do
 // turno (endTurn) a meio da chamada não a promove. A opção «pode corrigir a
 // memória» é conferida agora nos links, porque o dono pode tê-la tirado.
@@ -300,6 +315,9 @@ func (m *memSession) scopeArg(arg string) (sc memory.Scope, label string, linked
 // call trata uma chamada a uma ferramenta da memória.
 func (m *memSession) call(ctx context.Context, name string, raw json.RawMessage) (string, bool) {
 	role, o, closed := m.who()
+	if p, ok := ctx.Value(pinKey{}).(pinned); ok {
+		role, o, closed = p.role, p.o, closed || p.closed
+	}
 	if closed {
 		return "error: this request has ended", true
 	}

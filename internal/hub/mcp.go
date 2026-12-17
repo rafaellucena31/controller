@@ -91,7 +91,7 @@ type mcpSession struct {
 	// sessão das ferramentas do agent, que leva a memória até mcpArgs, mandava
 	// read_file e companhia para a memória («unknown tool»).
 	memServer bool
-	files *tools.Set      // ficheiros do hub que upload_file e download_file alcançam; nil = nenhuns
+	files     *tools.Set // ficheiros do hub que upload_file e download_file alcançam; nil = nenhuns
 
 	// A ligação e o bilhete mudam num processo vivo (controlo remoto) quando o
 	// COMPILOT volta a ligar-se; num turno normal ficam como estão.
@@ -327,6 +327,11 @@ func (m *mcpServer) serve(c net.Conn) {
 					}
 				case req.Method == "tools/call" && len(req.ID) > 0:
 					cctx, ccancel := context.WithCancel(ctx)
+					if sess.memServer && sess.mem != nil {
+						// O papel da chamada fica fixo já, antes de ela esperar
+						// pela sua vez: o fim do turno entretanto não a promove.
+						cctx = sess.mem.pin(cctx)
+					}
 					key := string(req.ID)
 					cmu.Lock()
 					calls[key] = ccancel

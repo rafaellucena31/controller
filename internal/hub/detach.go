@@ -53,6 +53,11 @@ type RunInfo struct {
 // turnRun é um pedido a correr (ou acabado há pouco) e os seus eventos.
 type turnRun struct {
 	mem      atomic.Pointer[memSession] // a memória do turno, para as mensagens a meio
+	// early são as marcas de convidados que chegaram antes de a memória do
+	// turno existir: aplicam-se quando ela chega (setMem).
+	gmu    sync.Mutex
+	memSet bool
+	early  []guestMark
 	id       string                     // distingue este pedido do seguinte na mesma conversa
 	session  string
 	instance string
@@ -314,4 +319,28 @@ func (h *Hub) chatAttach(ctx context.Context, lc *link.Conn, inst string, data [
 		return reply(AttachResult{State: "failed", Error: err.Error()})
 	}
 	return reply(AttachResult{State: "done", Result: res})
+}
+
+// setMem dá ao pedido a sua memória e aplica-lhe as marcas de convidados que
+// chegaram antes dela.
+func (r *turnRun) setMem(m *memSession) {
+	r.gmu.Lock()
+	defer r.gmu.Unlock()
+	for _, g := range r.early {
+		m.taint(g, "")
+	}
+	r.early, r.memSet = nil, true
+	r.mem.Store(m)
+}
+
+// taintGuest restringe a memória do pedido por uma mensagem de convidado a
+// meio; se ela ainda não existe, a marca espera por ela.
+func (r *turnRun) taintGuest(g guestMark) {
+	r.gmu.Lock()
+	defer r.gmu.Unlock()
+	if !r.memSet {
+		r.early = append(r.early, g)
+		return
+	}
+	r.mem.Load().taint(g, "")
 }

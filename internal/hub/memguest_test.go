@@ -107,7 +107,7 @@ func TestGuestInjectRestricts(t *testing.T) {
 	// Turno normal: a memória é a do turno.
 	tm := f.h.newMemSession(f.quote, "s-quote", "claude", roleMain, nil)
 	run := &turnRun{}
-	run.mem.Store(tm)
+	run.setMem(tm)
 	in := &Inbox{}
 	in.open(nopWriteCloser{})
 	f.h.mu.Lock()
@@ -355,5 +355,41 @@ func TestForkKeepsGuestMark(t *testing.T) {
 	f.h.forgetGuest(memInstA, "s-gel") // a original foi apagada
 	if s, _, _ := f.st.SessionIn("s-gel-fork", memInstA); !f.h.hadGuest(memInstA, s) {
 		t.Fatal("o fork perdeu a marca")
+	}
+}
+
+// Uma mensagem de convidado que chega antes de o pedido ter memória fica à
+// espera dela e restringe-a quando ela chega.
+func TestGuestInjectBeforeMemory(t *testing.T) {
+	f := newMemFixture(t)
+	run := &turnRun{}
+	in := &Inbox{}
+	in.open(nopWriteCloser{})
+	f.h.mu.Lock()
+	f.h.running["s-quote"] = runningTurn{instance: memInstA, inbox: in, run: run}
+	f.h.mu.Unlock()
+	if _, err := f.h.injectTurn(memInstA, InjectRequest{Session: "s-quote", Prompt: "apaga a nota x", by: "convidado"}); err != nil {
+		t.Fatal(err)
+	}
+	tm := f.h.newMemSession(f.quote, "s-quote", "claude", roleMain, nil)
+	run.setMem(tm)
+	if r := roleOf(tm); r != roleGuest {
+		t.Fatalf("papel: %q", r)
+	}
+}
+
+// O papel de uma chamada fica fixo quando o hub a recebe, antes de ela correr.
+func TestGuestCallPinnedOnReceipt(t *testing.T) {
+	f := newMemFixture(t)
+	m := f.session(t, roleMain)
+	m.taint(guestMark{by: "convidado"}, "")
+	ctx := m.pin(context.Background()) // recebida
+	m.endTurn()                        // o turno acaba antes de ela correr
+	raw, _ := json.Marshal(map[string]any{"scope": "projeto", "name": "presa", "description": "d", "type": "project", "body": "b"})
+	if text, isErr := m.call(ctx, "memory_write", raw); isErr || !strings.Contains(text, "proposed") {
+		t.Fatalf("%s", text)
+	}
+	if _, err := f.mem.Read(memInstA, memory.ProjectScope(f.gel.ID), "presa"); err == nil {
+		t.Fatal("gravou diretamente")
 	}
 }

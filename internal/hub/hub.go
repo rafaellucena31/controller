@@ -932,7 +932,7 @@ func (h *Hub) chat(ctx context.Context, lc *link.Conn, inst string, req ChatRequ
 		sess.mem.taint(guestOf(req), "")
 		h.guestWrote(p.Instance, req.Session, req.guestTrusted)
 	}
-	run.mem.Store(sess.mem)
+	run.setMem(sess.mem)
 	args, cleanup, names, err := h.turnArgs(tctx, lc, req.Scope, p.Dir, sess, run.emit, t.PermissionMode)
 	if err != nil {
 		cancel()
@@ -968,6 +968,12 @@ func (h *Hub) chat(ctx context.Context, lc *link.Conn, inst string, req ChatRequ
 			h.endRun(run, nil, err)
 			return
 		}
+		// O fork leva a marca de convidado da original antes de entrar no
+		// índice: não a perde se a original for apagada nem se o hub cair a
+		// meio destes passos.
+		if req.Fork && res.SessionID != existing.ID && h.cfg.Memory != nil && h.hadGuest(inst, *existing) {
+			h.guestWrote(inst, res.SessionID, false)
+		}
 		if err := h.cfg.Store.TouchSessionPrefixed(res.SessionID, p.ID, req.Prompt, req.TitlePrefix); err != nil {
 			h.cfg.Log.Printf("gravar índice: %v", err)
 		}
@@ -977,11 +983,6 @@ func (h *Hub) chat(ctx context.Context, lc *link.Conn, inst string, req ChatRequ
 		if req.Fork && res.SessionID != existing.ID {
 			if err := h.cfg.Store.SetSessionFork(res.SessionID, inst, existing.ID, forkAt); err != nil {
 				h.cfg.Log.Printf("gravar o fork: %v", err)
-			}
-			// O fork leva a marca de convidado da original: não a perde se a
-			// original for apagada.
-			if h.cfg.Memory != nil && h.hadGuest(inst, *existing) {
-				h.guestWrote(inst, res.SessionID, false)
 			}
 		}
 		h.cfg.Log.Printf("turno: projeto=%s sessão=%s modelo=%s esforço=%s modo=%s anexos=%d fork=%v dur=%s erro=%v", p.Name, res.SessionID, orDefault(t.Model), orDefault(t.Effort), t.PermissionMode, len(t.Attachments), t.Fork, time.Since(start).Round(time.Millisecond), res.IsError)
@@ -1129,7 +1130,7 @@ func (h *Hub) injectTurn(inst string, req InjectRequest) ([]byte, error) {
 	if req.by != "" && rt.run != nil {
 		// A mensagem do convidado entra no turno do dono: a memória fica
 		// restringida até esse turno acabar.
-		rt.run.mem.Load().taint(req.guestMark(), "")
+		rt.run.taintGuest(req.guestMark())
 		h.guestWrote(inst, req.Session, req.trusted)
 	}
 	if err := rt.inbox.Send(req.Prompt, req.Attachments); err != nil {

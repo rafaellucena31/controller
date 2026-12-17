@@ -20,9 +20,11 @@ const (
 	extractIdle    = 20 * time.Minute // há quanto tempo a conversa tem de estar parada
 	extractMinNew  = 2                // mensagens novas, no mínimo
 	extractMaxWait = 6 * time.Hour    // espera máxima depois de falhas seguidas
+	extractChunk   = 60 << 10         // texto lido de cada vez (cerca de 15 mil tokens)
 )
 
-// extractJob é uma conversa a ler, das mensagens From a To (exclusive).
+// extractJob é um bocado de uma conversa a ler: as mensagens From a To
+// (exclusive). State.Summary é o resumo do que está antes de From.
 type extractJob struct {
 	Inst    string
 	Project Project
@@ -30,8 +32,9 @@ type extractJob struct {
 	State   memory.SessionState
 	Msgs    []Message // a conversa inteira (texto)
 	From    int
+	To      int
 	// Reread: a conversa foi reescrita (o hash do cursor já não bate) e é lida
-	// de novo desde o início; o que daí sair vai todo para «Por rever».
+	// de novo; o que daí sair vai todo para «Por rever».
 	Reread bool
 }
 
@@ -40,7 +43,8 @@ type extractor struct {
 	mu      sync.Mutex
 	running bool // há uma leitura em curso (só uma de cada vez)
 	now     func() time.Time
-	// run lê a conversa e grava o resultado (notas, propostas, estado).
+	// run lê um bocado da conversa e grava o resultado: notas, propostas e o
+	// estado (resumo e cursor em To).
 	run func(ctx context.Context, job extractJob) error
 }
 
@@ -119,7 +123,7 @@ func (h *Hub) pickJob(now time.Time) (extractJob, bool) {
 		if err != nil || !c.Enabled {
 			continue
 		}
-		if u, err := h.cfg.Memory.UsageToday(inst); err != nil || u.Runs >= c.Daily {
+		if !h.underDailyLimit(inst) {
 			continue
 		}
 		for _, p := range h.cfg.Store.Projects(inst) {
@@ -159,7 +163,13 @@ func (h *Hub) jobFor(inst string, p Project, s Session, now time.Time) (extractJ
 		job.State = memory.SessionState{Session: s.ID, Project: p.ID}
 		job.From = h.forkStart(p, s, msgs)
 	case cursorAt(msgs, st.Cursor.Messages).Hash != st.Cursor.Hash || st.Cursor.Messages > len(msgs):
-		job.From, job.Reread = 0, true
+		// Reescrita: lê de novo desde a linha de base, se ela ainda bater (o
+		// que está antes é passado, só o botão o lê), ou desde o início. O
+		// resumo antigo já não descreve esta conversa.
+		job.Reread, job.State.Summary = true, ""
+		if b := st.Baseline; b != nil && b.Messages <= len(msgs) && cursorAt(msgs, b.Messages).Hash == b.Hash {
+			job.From = b.Messages
+		}
 	default:
 		job.From = st.Cursor.Messages
 	}
@@ -224,21 +234,61 @@ func (h *Hub) extractTick(ctx context.Context) {
 	h.runJob(ctx, job, now)
 }
 
-// runJob lê a conversa e conta a execução no uso de hoje. Uma falha deixa o
+// chunkEnd é o fim do bocado que começa em from: mensagens até somar
+// extractChunk de texto, pelo menos uma.
+func chunkEnd(msgs []Message, from int) int {
+	size := 0
+	for i := from; i < len(msgs); i++ {
+		size += len(msgs[i].Text) + 32
+		if size > extractChunk && i > from {
+			return i
+		}
+	}
+	return len(msgs)
+}
+
+// runJob lê a conversa bocado a bocado. Cada bocado é uma execução e conta no
+// uso de hoje; pára no limite diário ou se o hub ficar ocupado (o cursor fica
+// no último bocado lido e o resto vem numa volta seguinte). Uma falha deixa o
 // cursor onde estava e afasta a próxima tentativa (5 min, 10, 20, ... até 6 h).
 func (h *Hub) runJob(ctx context.Context, job extractJob, now time.Time) {
-	kb := 0
-	for _, m := range job.Msgs[job.From:] {
-		kb += len(m.Text)
+	for from := job.From; from < len(job.Msgs); {
+		if from > job.From {
+			if h.hubBusy() || !h.underDailyLimit(job.Inst) || ctx.Err() != nil {
+				return
+			}
+		}
+		job.From, job.To = from, chunkEnd(job.Msgs, from)
+		kb := 0
+		for _, m := range job.Msgs[job.From:job.To] {
+			kb += len(m.Text)
+		}
+		if _, err := h.cfg.Memory.AddUsage(job.Inst, 1, (kb+1023)/1024); err != nil {
+			h.cfg.Log.Printf("memória automática: contar o uso: %v", err)
+		}
+		if err := h.extract.run(ctx, job); err != nil {
+			h.extractFailed(job, now, err)
+			return
+		}
+		st, ok, err := h.cfg.Memory.SessionState(job.Inst, job.Session.ID)
+		if err != nil || !ok || st.Cursor.Messages != job.To {
+			return // o leitor não avançou o cursor: não insiste agora
+		}
+		job.State, from = st, job.To
 	}
-	kb = (kb + 1023) / 1024
-	if _, err := h.cfg.Memory.AddUsage(job.Inst, 1, kb); err != nil {
-		h.cfg.Log.Printf("memória automática: contar o uso: %v", err)
+}
+
+// underDailyLimit diz se a instância ainda pode correr leituras hoje.
+func (h *Hub) underDailyLimit(inst string) bool {
+	c, err := h.cfg.Memory.ExtractConfig(inst)
+	if err != nil || !c.Enabled {
+		return false
 	}
-	err := h.extract.run(ctx, job)
-	if err == nil {
-		return
-	}
+	u, err := h.cfg.Memory.UsageToday(inst)
+	return err == nil && u.Runs < c.Daily
+}
+
+func (h *Hub) extractFailed(job extractJob, now time.Time, err error) {
 	st, ok, rerr := h.cfg.Memory.SessionState(job.Inst, job.Session.ID)
 	if rerr != nil {
 		return
@@ -259,9 +309,13 @@ func (h *Hub) runJob(ctx context.Context, job extractJob, now time.Time) {
 // StartExtractor arranca o ciclo da memória automática (só com --memory e
 // --memory-extract). Acaba com ctx.
 func (h *Hub) StartExtractor(ctx context.Context) {
-	if h.cfg.Memory == nil || !h.cfg.MemoryExtract || h.extract.run == nil {
+	if h.cfg.Memory == nil || !h.cfg.MemoryExtract {
 		return
 	}
+	if h.extract.run == nil {
+		h.extract.run = h.readChunk
+	}
+	h.cfg.Log.Printf("memória automática: à procura de conversas paradas de %s em %s", extractIdle, extractEvery)
 	go func() {
 		t := time.NewTicker(extractEvery)
 		defer t.Stop()

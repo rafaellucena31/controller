@@ -3,8 +3,10 @@ package hub
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -34,9 +36,10 @@ func newSchedFixture(t *testing.T) *schedFixture {
 		if f.fail != nil {
 			return f.fail
 		}
-		// Como o leitor verdadeiro: o cursor passa para o fim.
+		// Como o leitor verdadeiro: resumo novo e o cursor no fim do bocado.
 		st := job.State
-		st.Cursor = cursorAt(job.Msgs, len(job.Msgs))
+		st.Summary = fmt.Sprintf("resumo até %d", job.To)
+		st.Cursor = cursorAt(job.Msgs, job.To)
 		return f.mem.PutSessionState(job.Inst, st)
 	}
 	c := memory.DefaultExtractConfig()
@@ -260,4 +263,85 @@ func TestExtractOneAtATime(t *testing.T) {
 
 func chtimes(home, dir, id string, at time.Time) error {
 	return os.Chtimes(filepath.Join(home, ".claude", "projects", encodeDir(dir), id+".jsonl"), at, at)
+}
+
+// Uma conversa grande lê-se em bocados de 60 KB, cada um com o resumo do
+// anterior; cada bocado conta como uma execução.
+func TestExtractChunks(t *testing.T) {
+	f := newSchedFixture(t)
+	big := strings.Repeat("x", 25<<10)
+	msgs := make([]string, 8) // 200 KB: 4 bocados de 2 mensagens
+	for i := range msgs {
+		msgs[i] = big
+	}
+	writeTranscript(t, f.home, f.gel.Dir, "s-gel", msgs...)
+	f.tick()
+	if len(f.jobs) != 4 {
+		t.Fatalf("%d bocados", len(f.jobs))
+	}
+	for i, j := range f.jobs {
+		if j.From != 2*i || j.To != 2*i+2 {
+			t.Fatalf("bocado %d: %d–%d", i, j.From, j.To)
+		}
+		want := ""
+		if i > 0 {
+			want = fmt.Sprintf("resumo até %d", 2*i)
+		}
+		if j.State.Summary != want {
+			t.Fatalf("bocado %d: resumo %q", i, j.State.Summary)
+		}
+	}
+	if u, _ := f.mem.UsageToday(memInstA); u.Runs != 4 || u.KB != 200 {
+		t.Fatalf("uso: %+v", u)
+	}
+
+	// O limite diário pára a meio; o cursor fica no último bocado lido.
+	g := newSchedFixture(t)
+	writeTranscript(t, g.home, g.gel.Dir, "s-gel", msgs...)
+	c, _ := g.mem.ExtractConfig(memInstA)
+	c.Daily = 3
+	g.mem.SetExtractConfig(memInstA, c)
+	g.tick()
+	if st, _, _ := g.mem.SessionState(memInstA, "s-gel"); len(g.jobs) != 3 || st.Cursor.Messages != 6 {
+		t.Fatalf("limite: %d bocados, cursor %d", len(g.jobs), st.Cursor.Messages)
+	}
+
+	// O hub fica ocupado a meio: pára e continua numa volta seguinte.
+	k := newSchedFixture(t)
+	writeTranscript(t, k.home, k.gel.Dir, "s-gel", msgs...)
+	run := k.h.extract.run
+	k.h.extract.run = func(ctx context.Context, job extractJob) error {
+		if job.From == 2 {
+			k.h.mu.Lock()
+			k.h.running["outra"] = runningTurn{}
+			k.h.mu.Unlock()
+		}
+		return run(ctx, job)
+	}
+	k.tick()
+	if len(k.jobs) != 2 {
+		t.Fatalf("ocupado: %d bocados", len(k.jobs))
+	}
+	k.h.mu.Lock()
+	delete(k.h.running, "outra")
+	k.h.mu.Unlock()
+	k.tick()
+	if len(k.jobs) != 4 || k.jobs[2].From != 4 || k.jobs[2].State.Summary != "resumo até 4" {
+		t.Fatalf("retoma: %+v", k.jobs[len(k.jobs)-1])
+	}
+}
+
+// Uma conversa reescrita depois da linha de base relê-se desde a linha de
+// base, sem o resumo antigo.
+func TestExtractRereadFromBaseline(t *testing.T) {
+	f := newSchedFixture(t)
+	writeTranscript(t, f.home, f.gel.Dir, "s-gel", "a", "b", "c", "d")
+	msgs, _ := History(f.gel.Dir, "s-gel")
+	b := cursorAt(msgs, 2)
+	f.mem.PutSessionState(memInstA, memory.SessionState{Session: "s-gel", Project: f.gel.ID, Baseline: &b, Cursor: cursorAt(msgs, 4), Summary: "velho"})
+	writeTranscript(t, f.home, f.gel.Dir, "s-gel", "a", "b", "C", "D", "e")
+	job, ok := f.tick()
+	if !ok || !job.Reread || job.From != 2 || job.State.Summary != "" {
+		t.Fatalf("%+v %v", job, ok)
+	}
 }

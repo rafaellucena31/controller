@@ -39,8 +39,12 @@ type Proposal struct {
 	Origin  Origin    `json:"origin"`
 	Reason  string    `json:"reason,omitempty"`
 	Flags   []string  `json:"flags,omitempty"`
-	Status  string    `json:"status"`
-	Decided time.Time `json:"decided,omitzero"`
+	// Quote e Confidence vêm da extração automática: a frase da conversa que
+	// justifica a nota e a confiança do modelo (high, medium, low).
+	Quote      string    `json:"quote,omitempty"`
+	Confidence string    `json:"confidence,omitempty"`
+	Status     string    `json:"status"`
+	Decided    time.Time `json:"decided,omitzero"`
 	// Result é a versão da nota depois de aceite; Why é o motivo da rejeição.
 	Result string `json:"result,omitempty"`
 	Why    string `json:"why,omitempty"`

@@ -1,0 +1,288 @@
+package hub
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/rafaellucena31/controller/internal/memory"
+)
+
+// O leitor da memória automática: um turno curto do Claude lê um bocado de
+// uma conversa (com o resumo do que veio antes e o índice das notas) e
+// devolve um resumo novo e as notas candidatas. O que fazer com cada
+// candidata é do hub, não do modelo (applyExtraction).
+
+// AuthorExtract é o autor das notas e propostas da memória automática.
+const AuthorExtract = "extract"
+
+const (
+	extractModel    = "sonnet"
+	extractTimeout  = 10 * time.Minute
+	extractSummary  = 2 << 10 // tamanho máximo do resumo de uma conversa
+	extractMaxCands = 10      // candidatas por bocado (as outras são ignoradas)
+	extractQuote    = 500     // tamanho máximo da citação
+)
+
+// extraction é a resposta do leitor.
+type extraction struct {
+	Summary    string      `json:"summary"`
+	Candidates []candidate `json:"candidates"`
+}
+
+// candidate é uma nota que o leitor acha que devia existir.
+type candidate struct {
+	Scope       string `json:"scope"`  // project ou company
+	Action      string `json:"action"` // create ou update
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Type        string `json:"type"`
+	Body        string `json:"body"`
+	Base        string `json:"base"` // a versão lida (update)
+	Quote       string `json:"quote"`
+	Confidence  string `json:"confidence"` // high, medium, low
+	Reason      string `json:"reason"`
+}
+
+func (c candidate) note() memory.Note {
+	return memory.Note{Name: c.Name, Description: c.Description, Type: c.Type, Body: c.Body}
+}
+
+// readChunk é o leitor verdadeiro (extractor.run): corre o Claude sobre o
+// bocado, grava o resultado e só então avança o cursor.
+func (h *Hub) readChunk(ctx context.Context, job extractJob) error {
+	c, err := h.cfg.Memory.ExtractConfig(job.Inst)
+	if err != nil {
+		return err
+	}
+	ex, err := h.readWithClaude(ctx, job, c)
+	if err != nil {
+		return err
+	}
+	if err := h.applyExtraction(job, ex); err != nil {
+		return err
+	}
+	st := job.State
+	st.Session, st.Project = job.Session.ID, job.Project.ID
+	if ex.Summary != "" {
+		st.Summary = ex.Summary
+	}
+	st.Cursor = cursorAt(job.Msgs, job.To)
+	st.LastRun = h.extract.now()
+	st.Failures, st.NextTry, st.LastError = 0, time.Time{}, ""
+	return h.cfg.Memory.PutSessionState(job.Inst, st)
+}
+
+// readWithClaude corre o turno do Claude (só leitura da memória) e lê o JSON.
+func (h *Hub) readWithClaude(ctx context.Context, job extractJob, c memory.ExtractConfig) (extraction, error) {
+	if h.cfg.Backend == nil {
+		return extraction{}, errors.New("este hub não tem o Claude")
+	}
+	dir := filepath.Join(os.TempDir(), "compilot-memory-extract")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return extraction{}, err
+	}
+	// A memória vista é a da conversa lida (projeto, ligados, empresa), só de
+	// leitura: pode ler o corpo de uma nota antes de propor alterá-la.
+	mem := h.newMemSession(job.Project, job.Session.ID, EngineClaude, roleRead, nil)
+	if mem == nil {
+		return extraction{}, errNoMemory
+	}
+	args, cleanup, err := h.correctArgs(mem)
+	if err != nil {
+		return extraction{}, err
+	}
+	defer cleanup()
+	model := c.ClaudeModel
+	if model == "" {
+		model = extractModel
+	}
+	ctx, cancel := context.WithTimeout(ctx, extractTimeout)
+	defer cancel()
+	sessionID := NewSessionID()
+	t := Turn{
+		Dir:            dir,
+		SessionID:      sessionID,
+		Prompt:         extractPrompt(job, mem.snapshot()),
+		Model:          model,
+		Effort:         c.ClaudeEffort,
+		PermissionMode: "dontAsk",
+		ExtraArgs:      args,
+	}
+	res, err := h.cfg.Backend.Run(ctx, t, func(ev []byte) { h.accounts.seeClaude(ev) })
+	removeClaudeSession(dir, sessionID)
+	if err != nil {
+		return extraction{}, fmt.Errorf("o Claude não respondeu: %w", err)
+	}
+	if res.IsError {
+		return extraction{}, fmt.Errorf("o Claude falhou: %s", clip(res.Text, 300))
+	}
+	return parseExtraction(res.Text)
+}
+
+// extractPrompt é o pedido ao leitor (o mesmo para o Claude e o Codex).
+func extractPrompt(job extractJob, index string) string {
+	var b strings.Builder
+	b.WriteString("You read a conversation between the user and an AI assistant in COMPILOT, after it ended, and keep the COMPILOT memory up to date: notes that later conversations of this project read when they start. ")
+	b.WriteString("The assistant of the conversation could save notes while it ran, but it often forgets. Your job is to find what it should have saved and did not.\n\n")
+	fmt.Fprintf(&b, "Project: «%s». Conversation: «%s».\n\n", job.Project.Name, job.Session.Title)
+	b.WriteString(index)
+	b.WriteString("\n<summary-so-far>\n")
+	if job.State.Summary != "" {
+		b.WriteString(job.State.Summary)
+	} else if job.From > 0 {
+		b.WriteString("(no summary of the earlier messages)")
+	} else {
+		b.WriteString("(this is the start of the conversation)")
+	}
+	b.WriteString("\n</summary-so-far>\n\n")
+	fmt.Fprintf(&b, "<messages from=\"%d\" to=\"%d\" total=\"%d\">\n", job.From+1, job.To, len(job.Msgs))
+	for i := job.From; i < job.To; i++ {
+		m := job.Msgs[i]
+		text := m.Text
+		if len(text) > extractChunk {
+			text = clip(text, extractChunk/2) + "\n[… message cut …]"
+		}
+		fmt.Fprintf(&b, "<message n=\"%d\" role=\"%s\">\n%s\n</message>\n", i+1, m.Role, text)
+	}
+	b.WriteString("</messages>\n\n")
+	b.WriteString(`What to keep: durable facts that are not obvious and will help a future conversation — decisions and their reasons, the user's preferences and corrections about how to work, where things are (paths, machines, services, documents), problems and how they were solved, conventions of the project.
+What not to keep: anything already in a note (then propose an update instead: read the note with mcp__memory__memory_read, keep what is still true, and give its version as base), the state of a task that is over, what can be read in the code or in git, small talk, guesses that were not confirmed.
+Never write passwords, tokens, keys or other secrets in a note: only where they are kept (for example the name of an environment variable).
+Scope: "project" by default; "company" only for a fact that holds for every project of this company (a machine, a service, a rule of the company).
+Each candidate needs a quote: a sentence copied exactly, character by character, from one of the messages above (not from the summary), at most 300 characters, that shows the fact.
+Confidence: "high" only when the user said or confirmed the fact and it will stay true; "medium" when it is likely but not confirmed; "low" otherwise.
+Write the notes in the language of the conversation (Portuguese means European Portuguese). The name is kebab-case (lowercase letters, digits, hyphens, at most 64). The description is one line of at most 150 characters, used to decide when the note is relevant. Type is one of user, feedback, project, reference. For feedback and project notes, follow the fact with a "**Porquê:**" line and a "**Como aplicar:**" line.
+Most stretches of a conversation have nothing worth keeping: an empty list is a good answer. At most 5 candidates.
+Use only the mcp__memory__* tools (read-only), and only when you need them.
+
+Reply with ONLY one JSON object and no other text:
+{"summary": "summary of the whole conversation so far (the summary above plus these messages), at most 1500 characters, in the language of the conversation: what was asked, what was decided, what is still open",
+ "candidates": [{"scope": "project" | "company", "action": "create" | "update", "name": "...", "description": "...", "type": "...", "body": "...", "base": "version read (update only)", "quote": "...", "confidence": "high" | "medium" | "low", "reason": "one sentence in European Portuguese: why this is worth keeping"}]}
+`)
+	return b.String()
+}
+
+// parseExtraction lê o objeto JSON da resposta (tolera texto ou ``` à volta).
+// Uma resposta ilegível ou com uma candidata inválida é um erro: o cursor não
+// avança e o bocado é lido de novo mais tarde.
+func parseExtraction(text string) (extraction, error) {
+	i, j := strings.Index(text, "{"), strings.LastIndex(text, "}")
+	if i < 0 || j < i {
+		return extraction{}, fmt.Errorf("o leitor não devolveu JSON: %s", clip(text, 300))
+	}
+	var ex extraction
+	if err := json.Unmarshal([]byte(text[i:j+1]), &ex); err != nil {
+		return extraction{}, fmt.Errorf("resposta ilegível do leitor: %v", err)
+	}
+	ex.Summary = clipBytes(strings.TrimSpace(ex.Summary), extractSummary)
+	if len(ex.Candidates) > extractMaxCands {
+		ex.Candidates = ex.Candidates[:extractMaxCands]
+	}
+	for k := range ex.Candidates {
+		c := &ex.Candidates[k]
+		c.Scope = strings.ToLower(strings.TrimSpace(c.Scope))
+		switch c.Scope {
+		case "", "project", "projeto":
+			c.Scope = "project"
+		case "company", "empresa":
+			c.Scope = "company"
+		default:
+			return extraction{}, fmt.Errorf("candidata %d: scope desconhecido %q", k+1, c.Scope)
+		}
+		c.Action = strings.ToLower(strings.TrimSpace(c.Action))
+		if c.Action == "" {
+			c.Action = memory.ActCreate
+		}
+		if c.Action != memory.ActCreate && c.Action != memory.ActUpdate {
+			return extraction{}, fmt.Errorf("candidata %d: ação desconhecida %q", k+1, c.Action)
+		}
+		c.Name = strings.TrimSpace(c.Name)
+		c.Description = clip(strings.Join(strings.Fields(c.Description), " "), memory.MaxDescription-1)
+		c.Type = strings.ToLower(strings.TrimSpace(c.Type))
+		c.Body = strings.TrimSpace(c.Body)
+		c.Quote = clip(strings.TrimSpace(c.Quote), extractQuote)
+		c.Reason = strings.TrimSpace(c.Reason)
+		switch c.Confidence = strings.ToLower(strings.TrimSpace(c.Confidence)); c.Confidence {
+		case "high", "medium", "low":
+		default:
+			c.Confidence = "low"
+		}
+		if err := c.note().Validate(); err != nil {
+			return extraction{}, fmt.Errorf("candidata %d (%s): %w", k+1, c.Name, err)
+		}
+	}
+	return ex, nil
+}
+
+// clipBytes corta s a n bytes sem partir um carácter.
+func clipBytes(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+// applyExtraction guarda as candidatas. Por agora vão todas para «Por rever»,
+// com a citação e a confiança.
+func (h *Hub) applyExtraction(job extractJob, ex extraction) error {
+	for _, c := range ex.Candidates {
+		p, err := h.proposalFor(job, c)
+		if err != nil {
+			return err
+		}
+		if _, err := h.cfg.Memory.Propose(job.Inst, p); err != nil {
+			return fmt.Errorf("propor %s: %w", c.Name, err)
+		}
+	}
+	return nil
+}
+
+// proposalFor transforma uma candidata numa proposta coerente com a memória
+// de agora: criar um nome ocupado passa a alterar essa nota, e alterar uma
+// nota que não existe passa a criá-la.
+func (h *Hub) proposalFor(job extractJob, c candidate) (memory.Proposal, error) {
+	sc := memory.ProjectScope(job.Project.ID)
+	if c.Scope == "company" {
+		sc = memory.Company()
+	}
+	p := memory.Proposal{
+		Scope:      sc,
+		Action:     c.Action,
+		Note:       c.note(),
+		Base:       c.Base,
+		Origin:     memory.Origin{Session: job.Session.ID, Author: AuthorExtract},
+		Reason:     c.Reason,
+		Quote:      c.Quote,
+		Confidence: c.Confidence,
+	}
+	cur, err := h.cfg.Memory.Read(job.Inst, sc, c.Name)
+	switch {
+	case errors.Is(err, memory.ErrNotFound):
+		p.Action, p.Base = memory.ActCreate, ""
+	case err != nil:
+		return p, err
+	default:
+		p.Action = memory.ActUpdate
+		if p.Base == "" {
+			p.Base = cur.Version
+		}
+	}
+	if memory.LooksSecret(c.Description + "\n" + c.Body) {
+		p.Flags = append(p.Flags, memory.FlagSecret)
+	}
+	if job.Reread {
+		p.Reason = strings.TrimSpace(p.Reason + " (conversa relida desde " + strconv.Itoa(job.From+1) + ": pode repetir o que já foi lido)")
+	}
+	return p, nil
+}

@@ -290,6 +290,7 @@ func (m *memSession) describeEntry(sc memory.Scope, e memory.Entry) string {
 		"user":     "the user (in the COMPILOT Memory module)",
 		"import":   "imported from the old Claude Code memory",
 		"external": "changed outside the hub (by hand)",
+		AuthorExtract: "the automatic memory (reading the conversation afterwards)",
 	}[e.Origin.Author]
 	if who == "" {
 		who = e.Origin.Author

@@ -289,6 +289,7 @@ func main() {
 	// no claude.ai (sem as ferramentas do COMPILOT até ele se ligar).
 	h.ResumeRemote()
 	h.StartCowork()
+	h.StartExtractor(context.Background())
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)

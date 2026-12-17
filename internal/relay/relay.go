@@ -81,12 +81,18 @@ func (o Options) Validate() error {
 	if o.Token == "" {
 		return errors.New("token do relay não definido")
 	}
-	if o.Pin != "" {
-		if b, err := hex.DecodeString(normalizePin(o.Pin)); err != nil || len(b) != sha256.Size {
-			return errors.New("pin do relay inválido: tem de ser o SHA-256 do certificado em hexadecimal")
-		}
+	if o.Pin != "" && !validPin(o.Pin) {
+		return errPin
 	}
 	return nil
+}
+
+var errPin = errors.New("pin do relay inválido: tem de ser o SHA-256 do certificado em hexadecimal")
+
+// validPin diz se p (não vazio) é um SHA-256 em hex, com ou sem ':' e espaços.
+func validPin(p string) bool {
+	b, err := hex.DecodeString(normalizePin(p))
+	return err == nil && len(b) == sha256.Size
 }
 
 // LoadToken lê o token de um ficheiro ou, se file for vazio, de CONTROLLER_RELAY_TOKEN.
@@ -127,9 +133,16 @@ func (o Options) endpoint(role string) string {
 }
 
 func (o Options) httpClient() *http.Client {
+	return &http.Client{Transport: pinnedTransport(o.Pin)}
+}
+
+// pinnedTransport é o transporte HTTP para um relay. Com pin, o certificado
+// tem de ter esse SHA-256 (substitui a validação normal: serve para
+// certificados autoassinados); sem pin, a validação é a normal.
+func pinnedTransport(pin string) *http.Transport {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
-	if o.Pin != "" {
-		want := normalizePin(o.Pin)
+	if pin != "" {
+		want := normalizePin(pin)
 		tr.TLSClientConfig = &tls.Config{
 			MinVersion:         tls.VersionTLS12,
 			InsecureSkipVerify: true, // a verificação é feita abaixo, contra o pin
@@ -146,7 +159,7 @@ func (o Options) httpClient() *http.Client {
 			},
 		}
 	}
-	return &http.Client{Transport: tr}
+	return tr
 }
 
 // Dial liga-se à sala como iniciador e espera pelo emparelhamento.

@@ -119,11 +119,6 @@ textarea:focus {
   background: var(--panel);
   border-bottom: 1px solid var(--line);
 }
-.brand {
-  font-weight: 700;
-  letter-spacing: 0.12em;
-  margin-right: 8px;
-}
 .status {
   display: flex;
   align-items: center;

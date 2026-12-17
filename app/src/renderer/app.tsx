@@ -7,7 +7,7 @@ import { AgentsBadge, AgentsCtx } from './agents-ui';
 import { EFFORTS, EngineCtx, MAX_ATTACHMENTS, MAX_ATTACH_BYTES, MODELS, MessageView, appendText, applyClaudeEvent, closeReply, fmtSize, fromPhone, replayText, splitForInject, textMsg, tidyPrompt, toBase64, upsertTool, type Att, type Engine, type Msg } from './chat';
 import { CoworkDialog, IconPeople, type Share, type ShareList } from './coworking';
 import { IconLock, LockScreen, lockBackgroundStyle, lockImageUrl } from './lock';
-import { MemoryView } from './memory';
+import { MemoryLinks, MemoryView } from './memory';
 import { PlansView } from './plans';
 import { playNotifySound } from './sound';
 import './styles.css';
@@ -1293,7 +1293,6 @@ function App() {
   const [showPlans, setShowPlans] = useState(false);
   const [showMemory, setShowMemory] = useState(false);
   const [memPending, setMemPending] = useState(0); // propostas da memória à espera em «Por rever»
-  const [memAt, setMemAt] = useState<{ left: number; top: number } | null>(null); // menu «Ler memória de…»
   const [newProjectLinks, setNewProjectLinks] = useState<string[]>([]);
   const [memEnabled, setMemEnabled] = useState(false); // o hub tem a memória ligada (--memory)
   const [folders, setFolders] = useState<Record<string, string>>(() => {
@@ -2373,21 +2372,6 @@ function App() {
     };
   }, [moveAt]);
 
-  // O menu «Ler memória de…» também.
-  useEffect(() => {
-    if (!memAt) return;
-    const down = (e: MouseEvent) => {
-      if (!(e.target instanceof Element && e.target.closest('.mem-wrap'))) setMemAt(null);
-    };
-    const key = (e: globalThis.KeyboardEvent) => e.key === 'Escape' && setMemAt(null);
-    window.addEventListener('mousedown', down);
-    window.addEventListener('keydown', key);
-    return () => {
-      window.removeEventListener('mousedown', down);
-      window.removeEventListener('keydown', key);
-    };
-  }, [memAt]);
-
   // Ao trocar de conversa, a edição do nome e o menu de mover são abandonados.
   useEffect(() => {
     setMoveAt(null);
@@ -2604,7 +2588,7 @@ function App() {
             <div className="new-project">
               <RenameInput className="" initial="" maxLength={80} label="Nome do projeto novo" placeholder="Nome do projeto" onDone={(name) => void createProject(name)} onCancel={() => (setNewProject(null), setNewProjectLinks([]))} />
               {projects.length > 0 && (
-                <div className="mem-pick" onMouseDown={(e) => e.preventDefault() /* o nome não perde o foco (gravava ao sair) */} title="As conversas do projeto novo também leem a memória destes projetos (da mesma empresa). Muda-se depois em Memória, ou em cada conversa.">
+                <div className="mem-pick" onMouseDown={(e) => e.preventDefault() /* o nome não perde o foco (gravava ao sair) */}>
                   <span className="muted">Ler memória de:</span>
                   {projects.map((p) => (
                     <label key={p.id}>
@@ -2814,46 +2798,7 @@ function App() {
                   </span>
                 )}
                 {memEnabled && !forkOf && projects.length > 1 && (
-                  <span className="mem-wrap">
-                    <button
-                      className={'link mem-chip' + (memAt ? ' on' : '')}
-                      onClick={(e) => {
-                        const r = e.currentTarget.getBoundingClientRect();
-                        setMemAt((m) => (m ? null : { left: r.left, top: r.bottom + 4 }));
-                      }}
-                      disabled={!!session && !connected}
-                      title={
-                        'Memória: esta conversa lê a da empresa, a deste projeto' +
-                        (memLinks.length ? ` e a de ${memLinks.map((id) => projects.find((p) => p.id === id)?.name ?? id).join(', ')}` : '') +
-                        (memOwn ? ' (escolha só desta conversa)' : ' (a escolha do projeto)')
-                      }
-                      aria-expanded={!!memAt}
-                    >
-                      memória{memLinks.length ? ` +${memLinks.length}` : ''}
-                      {memOwn ? '*' : ''}
-                    </button>
-                    {memAt && (
-                      <div className="menu" role="menu" style={memAt}>
-                        <div className="menu-title">Ler memória de</div>
-                        {projects
-                          .filter((p) => p.id !== projectId)
-                          .map((p) => (
-                            <label key={p.id} className="menu-item mem-check">
-                              <input
-                                type="checkbox"
-                                checked={memLinks.includes(p.id)}
-                                onChange={(e) => void setChatMemory(e.target.checked ? [...memLinks, p.id] : memLinks.filter((x) => x !== p.id))}
-                              />
-                              {p.name}
-                            </label>
-                          ))}
-                        <button role="menuitem" className="menu-item" disabled={!memOwn} onClick={() => void setChatMemory(null)} title="Volta a seguir a escolha do projeto">
-                          Repor (a do projeto)
-                        </button>
-                        <div className="menu-hint muted">A memória da empresa e a do projeto leem-se sempre. Uma conversa já começada vê a mudança no próximo pedido.</div>
-                      </div>
-                    )}
-                  </span>
+                  <MemoryLinks projects={projects} projectId={projectId} links={memLinks} own={memOwn} disabled={!!session && !connected} onChange={(l) => void setChatMemory(l)} />
                 )}
                 {engine === 'codex' && (
                   <span className="engine-tag" title="Esta conversa é com o Codex CLI do hub. Não tem controlo remoto, bifurcação nem mensagens a meio do pedido.">

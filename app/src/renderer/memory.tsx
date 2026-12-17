@@ -863,3 +863,72 @@ function ScopeView(props: {
     </>
   );
 }
+
+/**
+ * Botão «Memória» do cabeçalho da conversa: mostra e muda de que outros
+ * projetos (da mesma empresa) a conversa lê memória. own = a conversa tem a
+ * sua própria escolha; senão segue a do projeto.
+ */
+export function MemoryLinks(props: {
+  projects: Project[];
+  projectId: string | null;
+  links: string[];
+  own: boolean;
+  disabled?: boolean;
+  onChange: (links: string[] | null) => void;
+}) {
+  const [at, setAt] = useState<{ left: number; top: number } | null>(null);
+  // Fecha com um clique fora ou com Esc.
+  useEffect(() => {
+    if (!at) return;
+    const down = (e: MouseEvent) => {
+      if (!(e.target instanceof Element && e.target.closest('.mem-wrap'))) setAt(null);
+    };
+    const key = (e: KeyboardEvent) => e.key === 'Escape' && setAt(null);
+    window.addEventListener('mousedown', down);
+    window.addEventListener('keydown', key);
+    return () => {
+      window.removeEventListener('mousedown', down);
+      window.removeEventListener('keydown', key);
+    };
+  }, [at]);
+  const others = props.projects.filter((p) => p.id !== props.projectId);
+  return (
+    <span className="mem-wrap">
+      <button
+        className={'mem-chip' + (at ? ' on' : '') + (props.links.length ? ' linked' : '')}
+        disabled={props.disabled}
+        aria-expanded={!!at}
+        onClick={(e) => {
+          const r = e.currentTarget.getBoundingClientRect();
+          setAt((m) => (m ? null : { left: r.left, top: r.bottom + 4 }));
+        }}
+      >
+        Memória{props.links.length > 0 && <span className="mem-count">+{props.links.length}</span>}
+      </button>
+      {at && (
+        <div className="menu mem-menu" role="menu" style={at}>
+          <div className="menu-title">Ler também a memória de</div>
+          {others.map((p) => (
+            <label key={p.id} className="mem-row">
+              <input
+                type="checkbox"
+                checked={props.links.includes(p.id)}
+                onChange={(e) => props.onChange(e.target.checked ? [...props.links, p.id] : props.links.filter((x) => x !== p.id))}
+              />
+              <span>{p.name}</span>
+            </label>
+          ))}
+          <div className="mem-menu-foot">
+            <span className="muted">{props.own ? 'Escolha só desta conversa' : 'Escolha do projeto'}</span>
+            {props.own && (
+              <button className="link" onClick={() => props.onChange(null)}>
+                Repor
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+    </span>
+  );
+}

@@ -1939,23 +1939,68 @@ button.lock-btn {
   padding: 6px 2px 0;
   font-size: 12px;
 }
-.mem-wrap {
+.chat-head > span.mem-wrap {
   display: inline-flex;
   flex-shrink: 0;
+  overflow: visible;
 }
-.mem-chip {
-  font-size: 12px;
+button.mem-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  background: transparent;
+  border: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 500;
 }
-.mem-chip.on {
+button.mem-chip:hover:not(:disabled),
+button.mem-chip.on {
   color: var(--text);
+  border-color: var(--accent);
 }
-label.menu-item.mem-check {
+.mem-count {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: rgba(91, 156, 245, 0.18);
+  color: var(--accent);
+}
+.menu.mem-menu {
+  min-width: 230px;
+}
+/* As caixas de seleção não herdam o estilo das caixas de texto (largura 100%, padding). */
+.mem-row input[type='checkbox'],
+.mem-pick input[type='checkbox'],
+.mem-links input[type='checkbox'] {
+  width: auto;
+  padding: 0;
+  margin: 0;
+  flex: none;
+  accent-color: var(--accent);
+}
+label.mem-row {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: 6px;
   cursor: pointer;
+  font-weight: 500;
 }
-.menu-hint {
-  padding: 6px 10px 4px;
-  font-size: 11px;
+label.mem-row:hover {
+  background: rgba(91, 156, 245, 0.16);
+}
+.mem-menu-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 4px;
+  padding: 7px 10px 4px;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
 }

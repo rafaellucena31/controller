@@ -120,7 +120,7 @@ export function MemoryRelayForm({ client, initial }: { client: AgentClient; init
       <label>
         Token do relay
         <input type="password" autoComplete="new-password" value={token} onChange={(e) => setToken(e.target.value)} disabled={busy}
-          placeholder={info.hasToken ? 'Deixa vazio para manter se o endereço for o mesmo' : 'Por definir'} />
+          placeholder={info.hasToken ? 'Deixa vazio para manter o token atual' : 'Por definir'} />
       </label>
       <label>
         Pin do certificado (SHA-256, opcional)

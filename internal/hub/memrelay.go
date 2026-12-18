@@ -225,6 +225,7 @@ func (h *Hub) memRelaySet(inst string, data []byte) ([]byte, error) {
 	cs, revoking := h.splitConnectors(all)
 	cfg := memoryRelays{Revoking: revoking, Cleanup: slices.Clone(h.memRelays.Cleanup)}
 	target := h.cfg.MemRelay
+	inherited := false // sem token no pedido: vale o do relay em uso
 	req.URL = strings.TrimSpace(req.URL)
 	if req.URL != "" {
 		req.Pin = strings.TrimSpace(req.Pin)
@@ -233,11 +234,14 @@ func (h *Hub) memRelaySet(inst string, data []byte) ([]byte, error) {
 		}
 		req.Pin = normPin(req.Pin)
 		req.Token = strings.TrimSpace(req.Token)
-		if req.Token == "" && old != nil && relay.SameRelay(req.URL, "", old.URL, "") {
-			req.Token = old.Token
+		if req.Token == "" && old != nil {
+			// Sem token novo vale o do relay em uso, também noutro endereço.
+			// O token é a chave do túnel e nunca é enviado: um relay que não
+			// o tenha só consegue recusar, e a confirmação abaixo diz-o.
+			req.Token, inherited = old.Token, true
 		}
 		if req.Token == "" && !req.Preview {
-			return nil, errors.New("indica o token do novo relay das memórias")
+			return nil, errors.New("indica o token do relay das memórias")
 		}
 		target = &req.MemRelay
 		cfg.Own = target
@@ -270,6 +274,9 @@ func (h *Hub) memRelaySet(inst string, data []byte) ([]byte, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 		caps, err := client.Caps(ctx)
+		if inherited && errors.Is(err, relay.ErrTunnelAuth) {
+			return nil, errors.New("esse relay não aceita o token guardado: indica o token desse relay")
+		}
 		if err != nil {
 			return nil, fmt.Errorf("não foi possível confirmar o relay das memórias (%s). Verifica o endereço, o pin e a ligação direta do hub, sem proxy", connErrText(err))
 		}

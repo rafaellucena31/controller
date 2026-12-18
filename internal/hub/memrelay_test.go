@@ -136,7 +136,6 @@ func TestMemoryRelayRefused(t *testing.T) {
 	}{
 		{bad, "token"},
 		{MemRelay{URL: down, Token: memRelayToken}, "relay"},
-		{MemRelay{URL: bad.URL, Pin: bad.Pin}, "indica o token"},
 		{MemRelay{URL: cur.URL + "/caminho", Pin: cur.Pin}, "endereço"},
 		{MemRelay{URL: cur.URL, Pin: "errado"}, "pin"},
 		{*memRelayTLS(t, false, nil), "memória externa"},
@@ -152,6 +151,53 @@ func TestMemoryRelayRefused(t *testing.T) {
 	}
 	if upgradesOf(bad.URL) != 1 {
 		t.Fatal("não testou o token pelo túnel")
+	}
+}
+
+// Mudar só o endereço: sem token novo, vale o do relay em uso. Um relay com
+// outro token recusa, e a recusa pede o token dele sem mexer em nada.
+func TestMemoryRelayKeepsToken(t *testing.T) {
+	r := newSyncRig(t)
+	first := setRelay(t, r.lc, memRelayTLS(t, true, nil))
+	same := memRelayTLS(t, true, nil)
+	v := setRelay(t, r.lc, MemRelay{URL: same.URL, Pin: same.Pin})
+	if v.URL != same.URL || v.URL == first.URL || !v.HasToken || !v.Own || upgradesOf(same.URL) == 0 {
+		t.Fatalf("não mudou só o endereço: %+v", v)
+	}
+	out := r.create(map[string]any{"name": "A", "company": true})
+	r.tick(0)
+	published(t, out.Link, out.Password)
+	if !strings.HasPrefix(out.Link, strings.Replace(same.URL, "wss://", "https://", 1)) {
+		t.Fatal("o conector não ficou no relay novo")
+	}
+
+	store, err := relay.OpenMem(relay.MemConfig{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ts := httptest.NewUnstartedServer(relay.NewHub(relay.HubConfig{Token: "outro-token-para-o-relay-das-memorias", Mem: store}))
+	ts.Config = relay.HTTPServer(ts.Config.Handler)
+	ts.StartTLS()
+	defer ts.Close()
+	sum := sha256.Sum256(ts.Certificate().Raw)
+	cur := readRelay(t, r.lc)
+	before, err := os.ReadFile(r.f.h.relayPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = changeRelay(t, r.lc, MemRelay{URL: ts.URL, Pin: hex.EncodeToString(sum[:])})
+	if err == nil || !strings.Contains(err.Error(), "indica o token desse relay") {
+		t.Fatalf("esperava o pedido do token do outro relay: %v", err)
+	}
+	raw, err := os.ReadFile(r.f.h.relayPath())
+	if err != nil || !bytes.Equal(before, raw) || readRelay(t, r.lc) != cur {
+		t.Fatal("uma recusa alterou a configuração")
+	}
+	// Com o mesmo endereço, um token errado continua a dar o erro geral.
+	err = changeRelay(t, r.lc, MemRelay{URL: same.URL, Pin: same.Pin, Token: "token-incorreto-de-teste-com-32-caracteres"})
+	if err == nil || strings.Contains(err.Error(), "desse relay") {
+		t.Fatalf("erro errado para um token dado à mão: %v", err)
 	}
 }
 
@@ -634,6 +680,10 @@ func TestMemoryRelayRepair(t *testing.T) {
 	lc := dialHub(t, r.f.h, memInstA)
 	if v := readRelay(t, lc); !v.Unreadable || v.URL != "" || v.HasToken || r.conn(out.Connector.ID).State == memory.ConnPublished || r.total.Load() != 0 {
 		t.Fatal("assumiu configuração após erro")
+	}
+	// Sem configuração legível não há token para herdar.
+	if err := changeRelay(t, lc, MemRelay{URL: own.URL, Pin: own.Pin}); err == nil || !strings.Contains(err.Error(), "indica o token") {
+		t.Fatal("reparou sem token")
 	}
 	if v := setRelay(t, lc, own); v.Unreadable || !v.Own {
 		t.Fatal("reparação falhou")

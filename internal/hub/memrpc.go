@@ -256,17 +256,22 @@ func (h *Hub) memRestore(inst string, data []byte) ([]byte, error) {
 // memHit é um resultado da procura: uma nota (com o projeto, "" = empresa)
 // ou, com sessions, uma conversa (pelo título ou pelo resumo).
 type memHit struct {
-	Project string           `json:"project"`
-	Note    memory.Note      `json:"note"`
-	Session *memSessionState `json:"session,omitempty"`
+	Project           string           `json:"project"`
+	Note              memory.Note      `json:"note"`
+	Session           *memSessionState `json:"session,omitempty"`
+	External          *extNoteSource   `json:"external,omitempty"`
+	ExternalTruncated bool             `json:"external_truncated,omitempty"` // no último resultado externo
 }
 
+const maxExternalHits = 50
+
 // memSearch procura palavras (todas) nas notas da empresa e de todos os
-// projetos da instância.
+// projetos da instância. Só a app que sabe abrir notas externas pede o espelho.
 func (h *Hub) memSearch(inst string, data []byte) ([]byte, error) {
 	var req struct {
 		Query    string `json:"query"`
 		Sessions bool   `json:"sessions"` // procurar também nas conversas
+		External bool   `json:"external"`
 	}
 	if err := decode(data, &req); err != nil {
 		return nil, err
@@ -278,6 +283,18 @@ func (h *Hub) memSearch(inst string, data []byte) ([]byte, error) {
 	out := []memHit{}
 	if len(words) == 0 {
 		return reply(out)
+	}
+	matches := func(text string) bool {
+		text = strings.ToLower(text)
+		for _, w := range words {
+			if !strings.Contains(text, w) {
+				return false
+			}
+		}
+		return true
+	}
+	matchesNote := func(n memory.Note) bool {
+		return matches(n.Name + "\n" + n.Description + "\n" + n.Body)
 	}
 	scopes := []string{""}
 	for _, p := range h.cfg.Store.Projects(inst) {
@@ -294,12 +311,7 @@ func (h *Hub) memSearch(inst string, data []byte) ([]byte, error) {
 			if err != nil {
 				continue
 			}
-			text := strings.ToLower(n.Name + "\n" + n.Description + "\n" + n.Body)
-			all := true
-			for _, w := range words {
-				all = all && strings.Contains(text, w)
-			}
-			if all {
+			if matchesNote(n) {
 				out = append(out, memHit{Project: project, Note: n})
 			}
 		}
@@ -310,13 +322,40 @@ func (h *Hub) memSearch(inst string, data []byte) ([]byte, error) {
 			return nil, err
 		}
 		for _, st := range states {
-			text := strings.ToLower(st.Title + "\n" + st.Summary)
-			all := true
-			for _, w := range words {
-				all = all && strings.Contains(text, w)
-			}
-			if all {
+			if matches(st.Title + "\n" + st.Summary) {
 				out = append(out, memHit{Project: st.Project, Session: &st})
+			}
+		}
+	}
+	if !req.External {
+		return reply(out)
+	}
+	// O painel consulta toda a cópia local, sem passar por uma conversa.
+	conns, err := h.cfg.Memory.Externals(inst)
+	if err != nil {
+		return nil, err
+	}
+	local := len(out)
+	for _, e := range conns {
+		for _, p := range e.Mirror {
+			// Uma cópia a ser trocada neste instante fica de fora desta
+			// procura: não estraga os resultados das notas próprias.
+			notes, err := h.cfg.Memory.ExternalViewNotes(e, p.ID)
+			if err != nil {
+				continue
+			}
+			source := extSourceOf(e, p.ID)
+			for _, n := range notes {
+				if !matchesNote(n) {
+					continue
+				}
+				if len(out)-local == maxExternalHits {
+					out[len(out)-1].ExternalTruncated = true
+					return reply(out)
+				}
+				// O corpo só segue quando o utilizador abre a nota.
+				n.Body = ""
+				out = append(out, memHit{Project: p.ID, Note: n, External: &source})
 			}
 		}
 	}

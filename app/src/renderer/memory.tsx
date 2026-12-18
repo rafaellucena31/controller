@@ -5,7 +5,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { AgentClient, ExtractInfo, MemEntry, MemNote, MemOrigin, MemProposal, MemScope, MemSessionState, Project, Session } from './agent';
 import { AccountsBar, BackfillPanel, engineName } from './memauto';
-import { ExternalMemory, Sharing } from './memconnectors';
+import { ExternalMemory, ExternalNote, type ExternalSource, Sharing, useRequest } from './memconnectors';
 import { Markdown } from './md';
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -24,6 +24,19 @@ const FLAGS: Record<string, string> = {
 
 type Who = (o: MemOrigin) => string;
 type View = { k: 'today' | 'review' | 'search' | 'trash' | 'sharing' | 'external' } | { k: 'scope'; project: string; open?: string; tab?: 'notes' | 'sessions' };
+
+// SourceText guarda id/alias/projeto, com cada componente escapado, ou «fonte desconhecida».
+function sourceLabels(sources: string): string {
+  return sources.split(',').map(source => {
+    const parts = source.trim().split('/');
+    if (parts.length !== 3) return 'fonte desconhecida';
+    try {
+      return decodeURIComponent(parts[1]) + '/' + decodeURIComponent(parts[2]);
+    } catch {
+      return 'fonte desconhecida';
+    }
+  }).join(', ');
+}
 
 function fmtTime(ts: string): string {
   const d = new Date(ts);
@@ -334,10 +347,10 @@ export function MemoryView(props: {
           {view.k === 'search' && (
             <Search
               client={client}
+              external={!!info?.external}
               scopeLabel={scopeLabel}
               open={(project, name) => setView({ k: 'scope', project, open: name })}
               openSessions={(project) => setView({ k: 'scope', project, tab: 'sessions' })}
-              fail={fail}
             />
           )}
           {view.k === 'trash' && <Trash key={tick} client={client} busy={busy} act={act} scopeLabel={scopeLabel} who={who} fail={fail} />}
@@ -435,6 +448,7 @@ function EntryList(props: {
                 </button>
               )}
             </div>
+            {e.origin.sources && <div className="task-note muted">depois de ler {sourceLabels(e.origin.sources)}</div>}
             {e.origin.why && <div className="task-meta mem-why">{e.origin.why}</div>}
             {open === e.id && (afterNote === undefined && !(e.id in current) ? <p className="muted">A carregar…</p> : <NoteDiff before={e.prev} after={afterNote} />)}
             {open === e.id && a === undefined && current[e.id] && current[e.id]!.version !== e.version && <p className="muted">A nota voltou a mudar depois disto: as diferenças são até à versão atual.</p>}
@@ -532,7 +546,8 @@ function Review(props: {
   const [showDiff, setShowDiff] = useState<string | null>(null);
   const [current, setCurrent] = useState<Record<string, MemNote | null>>({});
   const scopes = [{ value: '', label: 'Empresa' }, ...props.projects.map((p) => ({ value: p.id, label: p.name }))];
-  const secrets = props.pending.filter((p) => p.flags?.includes('secret')).length;
+  const batch = props.pending.filter(p => !p.flags?.includes('guest') && !p.flags?.includes('connector'));
+  const secrets = batch.filter(p => p.flags?.includes('secret')).length;
 
   function diff(p: MemProposal) {
     if (showDiff === p.id) return setShowDiff(null);
@@ -550,9 +565,10 @@ function Review(props: {
       <div className="plan-head">
         <div>
           <h2>Por rever</h2>
-          <p className="muted">O que os modelos propuseram para a memória da empresa, o que a memória automática não gravou sozinha e o que foi importado. Nada disto entra sem a tua aprovação.</p>
+          <p className="muted">Revê as propostas para a empresa, as importações, o que a memória automática deixou por gravar e as propostas de conversas que leram memória externa. Nada disto entra sem a tua aprovação.</p>
+          {batch.length < props.pending.length && <p className="hint">«Aceitar todas» deixa de fora as propostas de convidados e de conversas que leram memória externa. Aceita-as uma a uma.</p>}
         </div>
-        {props.pending.filter((p) => !p.flags?.includes('guest')).length > 1 && (
+        {batch.length > 1 && (
           <button
             disabled={props.busy}
             onClick={() => {
@@ -564,7 +580,7 @@ function Review(props: {
               });
             }}
           >
-            Aceitar todas ({props.pending.filter((p) => !p.flags?.includes('guest')).length})
+            Aceitar todas ({batch.length})
           </button>
         )}
       </div>
@@ -581,6 +597,10 @@ function Review(props: {
                 {fmtTime(p.created)} · {props.who(p.origin)}
               </span>
             </div>
+            {p.flags?.includes('connector') && <>
+              <div className="task-note"><span className="state pausado">Leu memória externa</span> {sourceLabels(p.origin.sources ?? '')}</div>
+              <div className="task-note warn-note">Esta conversa leu memória externa antes de escrever. Confirma o conteúdo antes de aceitar.</div>
+            </>}
             {p.flags?.includes('secret') && <div className="task-note warn-note">Parece ter um segredo (password, chave ou token). Guarda só onde ele está.</div>}
             {p.flags
               ?.filter((f) => FLAGS[f])
@@ -659,36 +679,41 @@ function Review(props: {
   );
 }
 
-type Hit = { project: string; note: MemNote; session?: MemSessionState };
+type Hit = { project: string; note: MemNote; session?: MemSessionState; external?: ExternalSource; external_truncated?: boolean };
 
-function Search(props: { client: AgentClient; scopeLabel: (s: MemScope) => string; open: (project: string, name: string) => void; openSessions: (project: string) => void; fail: (e: unknown) => void }) {
+function Search(props: { client: AgentClient; external: boolean; scopeLabel: (s: MemScope) => string; open: (project: string, name: string) => void; openSessions: (project: string) => void }) {
   const [q, setQ] = useState('');
   const [hits, setHits] = useState<Hit[] | null>(null);
+  const { busy, run: request, status } = useRequest();
   function run() {
-    if (!q.trim()) return;
-    props.client
-      .call<Hit[]>('memory.search', { query: q, sessions: true })
-      .then((h) => setHits(h ?? []))
-      .catch(props.fail);
+    if (!q.trim() || busy) return;
+    setHits(null);
+    void request(async () => {
+      setHits(await props.client.call<Hit[]>('memory.search', { query: q, sessions: true, external: props.external }) ?? []);
+    });
   }
   return (
     <>
       <div className="plan-head">
         <div>
           <h2>Procurar</h2>
-          <p className="muted">Em todas as notas desta instância (empresa e projetos) e nos títulos e resumos das conversas. Todas as palavras têm de aparecer.</p>
+          <p className="muted">Nas notas da empresa e dos projetos{props.external && ', nas cópias locais das memórias externas'} e nos títulos e resumos das conversas. Todas as palavras têm de aparecer.</p>
         </div>
       </div>
       <div className="plan-bar">
         <input className="mem-search" autoFocus value={q} placeholder="ex.: documentação 119" onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && run()} />
-        <button onClick={run} disabled={!q.trim()}>
+        <button onClick={run} disabled={!q.trim() || busy}>
           Procurar
         </button>
       </div>
+      {status}
+      {hits?.some(h => h.external_truncated) && <p className="hint" role="status">São apresentados apenas os primeiros {hits.filter(h => h.external).length} resultados externos. Afina a procura para ver os restantes.</p>}
       {hits && hits.length === 0 && <p className="muted">Nada encontrado.</p>}
       <div className="tasks">
         {hits?.map((h) =>
-          h.session ? (
+          h.external ? (
+            <ExternalNote key={h.external.id + '/' + h.project + '/' + h.note.name} client={props.client} source={h.external} project={h.project} note={h.note} />
+          ) : h.session ? (
             <button key={'s/' + h.session.session} className="task mem-hit" onClick={() => props.openSessions(h.project)}>
               <div className="task-head">
                 <span className="task-id">{h.session.title || 'Conversa'}</span>

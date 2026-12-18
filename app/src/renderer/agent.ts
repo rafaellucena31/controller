@@ -157,7 +157,7 @@ export interface MemProposal {
   base?: string;
   origin: MemOrigin;
   reason?: string;
-  /** secret, no-quote (citação não encontrada), reread (conversa relida), past (conversa anterior). */
+  /** secret, no-quote, reread, past, guest ou connector (leu memória externa). */
   flags?: string[];
   /** Da memória automática: a frase da conversa que justifica a nota, e a confiança. */
   quote?: string;
@@ -173,6 +173,8 @@ export interface MemOrigin {
   why?: string;
   /** O convidado de coworking em nome de quem o modelo mexeu na memória. */
   by?: string;
+  /** Fontes externas consultadas pela conversa (ConnectorMark.SourceText). */
+  sources?: string;
 }
 
 /** Definições da memória automática de uma instância (no hub). */

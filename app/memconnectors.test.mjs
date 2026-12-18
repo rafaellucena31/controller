@@ -18,7 +18,7 @@ registerHooks({
     if (specifier === 'react' && context.parentURL.endsWith('/memconnectors.tsx')) {
       return { shortCircuit: true, url: import.meta.url + '?react' };
     }
-    // A página Hoje não tem notas nem memória automática neste hub falso.
+    // O hub falso não tem memória automática. O leitor externo usa texto simples.
     if (specifier === './md' || specifier === './memauto') {
       return { shortCircuit: true, url: 'data:text/javascript,export const Markdown=null,AccountsBar=null,BackfillPanel=null,engineName=null' };
     }
@@ -59,6 +59,7 @@ class Element {
     this.tagName = this.nodeName = name.toUpperCase();
   }
   addEventListener() {}
+  focus() {}
   setAttribute(name, value) { this.attrs[name] = String(value); }
   removeAttribute(name) { delete this.attrs[name]; }
   appendChild(child) { this.insertBefore(child, null); }
@@ -405,4 +406,136 @@ test('cópia congelada só permite ligar a cópia e desligar, mantendo o erro do
   assert.match(dom.textContent, /o projeto externo a não está nesta memória/);
   await click(dom, 'Guardar ligações');
   assert.match(dom.textContent, /Todos os meus projetos → Remoto · fixo/);
+});
+
+const note = { name: 'guia', description: 'Manual de instalação', type: 'reference' };
+const mirrored = { ...remote, mirrored: true, local: 'fixo' };
+const sources = 'id-privado/equipa/fixo, outro-id/sul/empresa, fonte desconhecida';
+
+function assertReadOnly(dom) {
+  for (const action of ['Editar', 'Apagar', 'Pedir correção']) assert.ok(!dom.button(action), action);
+  assert.match(dom.textContent, /Só de leitura/);
+}
+
+test('lista só do espelho, mesmo desligado, e leitura de texto simples numa cópia congelada', async t => {
+  const body = '<b>texto literal</b>\nsegunda linha';
+  const job = Promise.withResolvers();
+  const { dom, calls } = await mount(t, {
+    'memory.ext.list': [{ ...frozen, projects: [mirrored, { ...company, local: 'empresa', pending: true }], links: { p: ['empresa'] } }],
+    'memory.ext.notes': params => {
+      assert.deepEqual(params, { id: 'x', project: 'a' });
+      return [note];
+    },
+    'memory.ext.read': params => {
+      assert.deepEqual(params, { id: 'x', project: 'a', name: 'guia' });
+      return job.promise;
+    },
+  });
+  await click(dom, 'Memória externa');
+  assert.match(dom.textContent, /empresa · por descarregar/);
+  assert.ok(!dom.button('Ver notas de equipa/empresa'));
+  assert.ok(!calls.includes('memory.ext.notes'));
+  await click(dom, 'Ver notas de equipa/fixo');
+  assert.match(dom.textContent, /Manual de instalação/);
+  assert.ok(!calls.includes('memory.ext.read'));
+  await click(dom, 'abrir');
+  assert.match(dom.textContent, /A comunicar com o hub…/);
+  await act(async () => job.resolve({ ...note, body }));
+  const card = dom.find('DIV').find(n => n.attrs.class === 'task' && n.button('fechar'));
+  assert.match(card.textContent, /guia.*equipa\/fixo.*Sem acesso desde .*cópia congelada/);
+  assert.ok(card.textContent.includes(body));
+  assert.equal(card.find('B').length, 0);
+  assertReadOnly(card);
+  await click(card, 'fechar');
+  assert.ok(!dom.textContent.includes(body));
+  await click(dom, 'Fechar notas de equipa/fixo');
+  assert.ok(!dom.button('abrir'));
+});
+
+test('uma atualização pendente conserva a cópia anterior e os erros do hub ficam visíveis', async t => {
+  const { dom } = await mount(t, {
+    'memory.ext.list': [{ ...ext, projects: [{ ...mirrored, pending: true }], links: { p: ['a'] } }],
+    'memory.ext.notes': [note],
+    'memory.ext.read': () => { throw new Error('a memória externa mudou entretanto'); },
+  });
+  await click(dom, 'Memória externa');
+  assert.match(dom.textContent, /atualização por descarregar/);
+  await click(dom, 'Ver notas de equipa/fixo');
+  await click(dom, 'abrir');
+  assert.match(dom.textContent, /a memória externa mudou entretanto/);
+  assert.ok(dom.button('abrir'));
+});
+
+test('Por rever distingue as propostas com fontes e só conta as elegíveis para Aceitar todas', async t => {
+  const normal = { action: 'create', scope: {}, origin: { author: 'claude' }, created: ext.checked, note };
+  const { dom, calls } = await mount(t, {
+    'memory.review.list': [
+      { ...normal, id: '1', flags: ['connector', 'secret'], origin: { author: 'claude', sources } },
+      { ...normal, id: '2' }, { ...normal, id: '3', flags: ['guest'] }, { ...normal, id: '4' },
+    ],
+    'memory.review.acceptAll': { accepted: 2, failed: {} },
+  });
+  await click(dom, 'Ver «Por rever»');
+  assert.match(dom.textContent, /«Aceitar todas» deixa de fora .*conversas que leram memória externa.*uma a uma/);
+  const [marked, plain] = dom.find('DIV').filter(n => n.attrs.class === 'task');
+  assert.match(marked.textContent, /Leu memória externa.*equipa\/fixo, sul\/empresa, fonte desconhecida/);
+  assert.match(marked.textContent, /Confirma o conteúdo antes de aceitar/);
+  assert.doesNotMatch(dom.textContent, /id-privado|outro-id/);
+  assert.doesNotMatch(plain.textContent, /Leu memória externa|equipa\/fixo|fonte desconhecida/);
+  assert.ok(marked.button('Aceitar'));
+  await click(dom, 'Aceitar todas (2)');
+  assert.ok(calls.includes('memory.review.acceptAll'));
+});
+
+test('Hoje e histórico mostram as fontes da alteração, sem atribuir as da versão anterior', async t => {
+  const entry = { ts: ext.checked, scope: {}, name: note.name };
+  const requests = [];
+  const { dom } = await mount(t, {
+    'memory.list': [note],
+    'memory.journal': params => {
+      requests.push(params);
+      return [
+        { ...entry, id: 'd', action: 'delete', origin: { author: 'user' }, prev_sources: sources },
+        { ...entry, id: 'c', action: 'create', origin: { author: 'claude', sources } },
+      ];
+    },
+  });
+  function check() {
+    assert.match(dom.textContent, /depois de ler equipa\/fixo, sul\/empresa, fonte desconhecida/);
+    assert.equal(dom.textContent.match(/depois de ler/g).length, 1);
+    assert.doesNotMatch(dom.textContent, /id-privado|outro-id/);
+  }
+  assert.ok(requests[0].since);
+  check();
+  await click(dom, 'Empresa');
+  await click(dom, 'histórico');
+  assert.deepEqual(requests[1], { project: '', name: 'guia' });
+  check();
+});
+
+test('Procurar distingue notas homónimas, indica o corte e abre a externa com o estado atualizado', async t => {
+  const external = { id: 'x', alias: 'equipa', local: 'fixo', state: 'stale', stale_at: ext.checked, reason: 'network' };
+  const { dom, calls } = await mount(t, {
+    'memory.search': params => {
+      assert.deepEqual(params, { query: 'manual', sessions: true, external: true });
+      return [{ project: 'p', note }, ...Array.from({ length: 50 }, (_, i) => ({
+        project: 'p', external, note: i ? { ...note, name: 'guia-' + i } : note, external_truncated: i === 49,
+      }))];
+    },
+    'memory.ext.read': params => {
+      assert.deepEqual(params, { id: 'x', project: 'p', name: 'guia' });
+      return { ...note, body: 'texto da cópia', external: { ...external, state: 'frozen', reason: 'revoked', frozen_at: ext.checked } };
+    },
+  });
+  await click(dom, 'Procurar');
+  const input = dom.find('INPUT')[0];
+  act(() => { input.value = 'manual'; Simulate.change(input); });
+  await act(async () => { Simulate.keyDown(input, { key: 'Enter' }); });
+  assert.match(dom.textContent, /primeiros 50 resultados externos/);
+  assert.match(dom.textContent, /guiaLocal.*guiaequipa\/fixo.*Desatualizada desde/);
+  await click(dom, 'abrir');
+  const card = dom.find('DIV').find(n => n.attrs.class === 'task' && n.button('fechar'));
+  assert.match(card.textContent, /equipa\/fixo.*Revogada em .*cópia congelada.*texto da cópia/);
+  assertReadOnly(card);
+  assert.ok(!calls.includes('memory.read') && !calls.includes('memory.ext.notes'));
 });

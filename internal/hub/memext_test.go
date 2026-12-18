@@ -95,6 +95,103 @@ func noKeys(t *testing.T, what string, raw []byte, e memory.External) {
 	}
 }
 
+func TestMemSearchExternal(t *testing.T) {
+	r := newExtRig(t)
+	r.f.h.exts.now = r.f.h.conns.now
+	q, gel := r.f.quote.ID, r.f.gel.ID
+	v, err := r.add(map[string][]string{"*": {q}}, map[string]string{q: "local"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// O de-para mudou antes da descarga. O projeto desligado ainda está no espelho.
+	e, err := r.f.mem.UpdateExternal(memInstB, v.ID, func(e *memory.External) error {
+		e.Links["*"] = []string{gel}
+		e.Names[gel] = "gel"
+		e.Rev++
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	search := func(lc *link.Conn, query string, external bool) []memHit {
+		t.Helper()
+		before := r.total.Load()
+		var raw json.RawMessage
+		if err := call(t, lc, "memory.search", map[string]any{"query": query, "external": external, "sessions": true}, &raw, nil); err != nil {
+			t.Fatal(err)
+		}
+		noKeys(t, "memory.search", raw, e)
+		var hits []memHit
+		if err := json.Unmarshal(raw, &hits); err != nil || r.total.Load() != before {
+			t.Fatalf("procura local: %s, %v", raw, err)
+		}
+		return hits
+	}
+	const query = "COTAÇÕES lotes"
+	if len(search(r.ws, query, false)) != 0 || len(search(r.ws, "cotações ausente", true)) != 0 || len(search(r.ws, "docs", true)) != 0 {
+		t.Fatal("resultado sem todas as palavras, sem espelho ou para uma app antiga")
+	}
+	if hits := search(r.lc, query, true); len(hits) != 1 || hits[0].External != nil {
+		t.Fatalf("a ALS só devia ver a nota própria: %+v", hits)
+	}
+	hits := search(r.ws, query, true)
+	if len(hits) != 1 || hits[0].Project != q || hits[0].Note.Name != "lotes" || hits[0].Note.Body != "" || hits[0].External == nil {
+		t.Fatalf("espelho: %+v", hits)
+	}
+	if s := hits[0].External; s.ID != v.ID || s.Alias != "als" || s.Local != "local" || s.State != memory.ExtCurrent || !s.Checked.Equal(e.Checked) {
+		t.Fatalf("origem: %+v", s)
+	}
+	if err := call(t, r.lc, "memory.conn.revoke", map[string]string{"id": v.ID}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	r.visit(1)
+	var read struct {
+		memory.Note
+		External extNoteSource
+	}
+	if err := call(t, r.ws, "memory.ext.read", map[string]string{"id": v.ID, "project": q, "name": "lotes"}, &read, nil); err != nil {
+		t.Fatal(err)
+	}
+	s := read.External
+	if s.State != memory.ExtFrozen || s.Reason != memory.ExtFrozenRevoked || !s.FrozenAt.Equal(r.clock) || read.Body != "cotações em lote" {
+		t.Fatalf("leitura após revogação: %+v", read)
+	}
+	if hits := search(r.ws, query, true); len(hits) != 1 || hits[0].External == nil || *hits[0].External != s {
+		t.Fatalf("procura congelada: %+v", hits)
+	}
+	r.checkSources("s-alheio")
+}
+
+func TestMemSearchExternalLimit(t *testing.T) {
+	r := newExtRig(t)
+	for i := range 50 {
+		r.note(memory.Company(), fmt.Sprintf("nota-%02d", i), "comum cinquenta")
+	}
+	r.note(memory.ProjectScope(r.f.gel.ID), "extra", "comum")
+	r.tick(5 * time.Minute)
+	gel := r.f.gel.ID
+	if _, err := r.add(map[string][]string{"*": {"empresa", gel}}, map[string]string{gel: "gel"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.f.mem.Create(memInstB, memory.Company(), memory.Note{Name: "minha", Type: "reference", Description: "minha", Body: "comum cinquenta"}, memUser); err != nil {
+		t.Fatal(err)
+	}
+	for query, cut := range map[string]bool{"comum": true, "cinquenta": false} {
+		var hits []memHit
+		if err := call(t, r.ws, "memory.search", map[string]any{"query": query, "external": true}, &hits, nil); err != nil {
+			t.Fatal(err)
+		}
+		if len(hits) != 51 || hits[0].Note.Name != "minha" || hits[0].External != nil {
+			t.Fatalf("%s: esperava uma nota própria e 50 externas, recebi %d", query, len(hits))
+		}
+		for i, hit := range hits {
+			if (hit.External != nil) != (i > 0) || hit.ExternalTruncated != (cut && i == 50) {
+				t.Fatalf("%s, resultado %d: %+v", query, i, hit)
+			}
+		}
+	}
+}
+
 func TestExtProbe(t *testing.T) {
 	r := newExtRig(t)
 	var p struct {

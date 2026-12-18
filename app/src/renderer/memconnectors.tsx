@@ -2,7 +2,7 @@
 // segredos devolvidos uma única vez por memory.conn.create.
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { MemoryRelayInfo } from '../shared';
-import type { AgentClient, Project } from './agent';
+import type { AgentClient, MemNote, Project } from './agent';
 
 type Props = { client: AgentClient; projects: Project[] };
 type Named = { id: string; name: string };
@@ -54,7 +54,7 @@ function useSecret() {
   };
 }
 
-function useRequest() {
+export function useRequest() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
@@ -306,17 +306,18 @@ type ExternalProject = Named & {
 };
 type Probe = Named & { relay: string; projects: ExternalProject[]; own?: boolean; added?: string };
 type Links = Record<string, string[]>;
-type External = Probe & {
+type ExternalState =
+  | { state: 'current'; checked?: string }
+  | { state: 'stale'; stale_at: string; reason: string }
+  | { state: 'frozen'; frozen_at: string; reason: 'revoked' | 'bad_token' };
+type External = Probe & ExternalState & {
   alias: string;
   links: Links;
   error?: string;
-} & (
-  | { state: 'current'; checked?: string }
-  | { state: 'stale'; stale_at: string; reason: string }
-  | { state: 'frozen'; frozen_at: string; reason: 'revoked' | 'bad_token' }
-);
+};
+export type ExternalSource = ExternalState & { id: string; alias: string; local: string };
 
-function externalState(e: External) {
+function externalState(e: ExternalState) {
   if (e.state === 'frozen') {
     const label = e.reason === 'revoked' ? 'Revogada em ' : 'Sem acesso desde ';
     return label + date(e.frozen_at) + ' · cópia congelada';
@@ -328,7 +329,60 @@ function externalState(e: External) {
 const allProjects = { id: '*', name: 'Todos os meus projetos' };
 
 function projectLabel(p: ExternalProject) {
-  return [p.name || p.id, p.local, p.pending && 'por descarregar', p.gone && 'já não é partilhado'].filter(Boolean).join(' · ');
+  return [p.name || p.id, p.local, p.pending && (p.mirrored ? 'atualização por descarregar' : 'por descarregar'), p.gone && 'já não é partilhado'].filter(Boolean).join(' · ');
+}
+
+// O mesmo leitor na lista e na procura. O texto de terceiros fica em texto simples.
+export function ExternalNote({ client, source, project, note }: {
+  client: AgentClient; source: ExternalSource; project: string; note: MemNote;
+}) {
+  const [open, setOpen] = useState<MemNote & { external?: ExternalSource }>();
+  const { busy, run, status } = useRequest();
+  const origin = open?.external ?? source;
+  const label = origin.alias + '/' + origin.local;
+  function toggleNote() {
+    if (open) return setOpen(undefined);
+    void run(async () => {
+      setOpen(await client.call<MemNote & { external?: ExternalSource }>('memory.ext.read', { id: source.id, project, name: note.name }));
+    });
+  }
+  return <div className="task">
+    <div className="task-meta">
+      <span className="task-id">{note.name}</span>
+      <span className="state">{label}</span>
+      <span className="muted">{externalState(origin)} · Só de leitura</span>
+      <span className="spacer" />
+      <button className="link" disabled={busy} aria-expanded={!!open}
+        aria-label={`${open ? 'Fechar' : 'Abrir'} ${note.name} de ${label}`} onClick={toggleNote}>
+        {open ? 'fechar' : 'abrir'}
+      </button>
+    </div>
+    <div className="task-note">{open?.description ?? note.description}</div>
+    {status}
+    {open && <div className="mem-body task-note">{open.body}</div>}
+  </div>;
+}
+
+function ExternalNotes({ client, memory, project }: { client: AgentClient; memory: External; project: ExternalProject }) {
+  const [notes, setNotes] = useState<MemNote[]>();
+  const { busy, run, status } = useRequest();
+  const source = { ...memory, local: project.local ?? project.id };
+  function toggleList() {
+    if (notes) return setNotes(undefined);
+    void run(async () => {
+      setNotes(await client.call<MemNote[]>('memory.ext.notes', { id: memory.id, project: project.id }));
+    });
+  }
+  return <div>
+    <button className="link" disabled={busy} aria-expanded={!!notes} onClick={toggleList}>
+      {notes ? 'Fechar notas' : 'Ver notas'} de {source.alias}/{source.local}
+    </button>
+    {status}
+    {notes?.length === 0 && <p className="hint">Ainda não há notas aqui.</p>}
+    {notes && <div className="tasks">
+      {notes.map(note => <ExternalNote key={note.name} client={client} source={source} project={project.id} note={note} />)}
+    </div>}
+  </div>;
 }
 
 export function ExternalMemory({ client, projects }: Props) {
@@ -365,7 +419,7 @@ export function ExternalMemory({ client, projects }: Props) {
         <button disabled={busy} onClick={() => setEditing('new')}>Adicionar memória</button>
       </div>}
     </div>
-    <div className="hint">As conversas dos projetos ligados leem estas notas. Depois de as ler, o que a conversa quiser gravar vai para «Por rever».</div>
+    <div className="hint">As conversas dos projetos ligados leem estas notas. Depois de as ler, o que a conversa quiser gravar vai para «Por rever». Consultar ou procurar notas no painel não marca nenhuma conversa.</div>
     {editing ? <ExternalForm client={client} projects={mine} initial={editing === 'new' ? undefined : editing}
       cancel={() => setEditing(undefined)} save={update} /> : <>
       {status}
@@ -390,6 +444,9 @@ export function ExternalMemory({ client, projects }: Props) {
           <button className="secondary" disabled={busy} onClick={() => setEditing(e)}>Mudar ligações</button>
           <button className="danger" disabled={busy} onClick={() => remove(e)}>Remover</button>
         </div>
+        {!busy && e.projects.filter(p => p.mirrored).map(p =>
+          <ExternalNotes key={p.id} client={client} memory={e} project={p} />
+        )}
       </section>)}
     </>}
   </>;

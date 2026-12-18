@@ -979,6 +979,23 @@ func (h *Hub) memExtSetLinks(inst string, data []byte) ([]byte, error) {
 }
 
 // Consulta local do dono, independente das conversas e do estado do relay.
+// Só a identificação e o estado da cópia, sem as chaves nem o de-para.
+type extNoteSource struct {
+	ID       string    `json:"id"`
+	Alias    string    `json:"alias"`
+	Local    string    `json:"local"`
+	State    string    `json:"state"`
+	Checked  time.Time `json:"checked,omitzero"`
+	StaleAt  time.Time `json:"stale_at,omitzero"`
+	Reason   string    `json:"reason,omitempty"`
+	FrozenAt time.Time `json:"frozen_at,omitzero"`
+}
+
+func extSourceOf(e memory.External, project string) extNoteSource {
+	return extNoteSource{ID: e.ID, Alias: e.Alias, Local: e.Names[project], State: e.State,
+		Checked: e.Checked, StaleAt: e.StaleAt, Reason: e.Reason, FrozenAt: e.FrozenAt}
+}
+
 func (h *Hub) memExtNotes(inst string, data []byte) ([]byte, error) {
 	return h.extNotes(inst, data, false)
 }
@@ -999,7 +1016,11 @@ func (h *Hub) extNotes(inst string, data []byte, read bool) ([]byte, error) {
 	if err := decode(data, &req); err != nil {
 		return nil, err
 	}
-	notes, _, err := h.cfg.Memory.ExternalNotes(inst, req.ID, req.Project)
+	e, err := h.cfg.Memory.External(inst, req.ID)
+	if err != nil {
+		return nil, err
+	}
+	notes, err := h.cfg.Memory.ExternalViewNotes(e, req.Project)
 	if err != nil {
 		return nil, err
 	}
@@ -1008,7 +1029,11 @@ func (h *Hub) extNotes(inst string, data []byte, read bool) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		return reply(n)
+		// O estado pode ter mudado desde a listagem ou a procura.
+		return reply(struct {
+			memory.Note
+			External extNoteSource `json:"external"`
+		}{n, extSourceOf(e, req.Project)})
 	}
 	out := make([]memory.Note, 0, len(notes))
 	for _, n := range notes {

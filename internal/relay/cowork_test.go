@@ -577,12 +577,16 @@ func TestRelayUI(t *testing.T) {
 	if check.Run() != nil {
 		t.Skip("sem dependências da app")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, node, "relay.test.mjs")
-	cmd.Dir = check.Dir
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("%v: %s", err, out)
+	for _, file := range []string{"relay.test.mjs", "memconnectors.test.mjs"} {
+		t.Run(file, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, node, file)
+			cmd.Dir = check.Dir
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("%v: %s", err, out)
+			}
+		})
 	}
 }
 

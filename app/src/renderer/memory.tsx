@@ -5,6 +5,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { AgentClient, ExtractInfo, MemEntry, MemNote, MemOrigin, MemProposal, MemScope, MemSessionState, Project, Session } from './agent';
 import { AccountsBar, BackfillPanel, engineName } from './memauto';
+import { ExternalMemory, Sharing } from './memconnectors';
 import { Markdown } from './md';
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -22,7 +23,7 @@ const FLAGS: Record<string, string> = {
 };
 
 type Who = (o: MemOrigin) => string;
-type View = { k: 'today' } | { k: 'review' } | { k: 'search' } | { k: 'trash' } | { k: 'scope'; project: string; open?: string; tab?: 'notes' | 'sessions' };
+type View = { k: 'today' | 'review' | 'search' | 'trash' | 'sharing' | 'external' } | { k: 'scope'; project: string; open?: string; tab?: 'notes' | 'sessions' };
 
 function fmtTime(ts: string): string {
   const d = new Date(ts);
@@ -151,7 +152,8 @@ export function MemoryView(props: {
   fail: (e: unknown) => void;
 }) {
   const { client, connected, projects, onPending, fail } = props;
-  const [enabled, setEnabled] = useState<boolean | null>(null);
+  const [info, setInfo] = useState<{ client: AgentClient; enabled: boolean; external?: boolean }>();
+  const enabled = info?.client === client ? info.enabled : null;
   const [view, setView] = useState<View>({ k: 'today' });
   const [pending, setPending] = useState<MemProposal[]>([]);
   const [titles, setTitles] = useState<Record<string, string>>({});
@@ -189,11 +191,20 @@ export function MemoryView(props: {
 
   // Ao abrir: se o hub tem memória, as propostas e os títulos das conversas.
   useEffect(() => {
-    if (!client || !connected) return;
+    if (!client || !connected) {
+      setInfo(undefined);
+      return;
+    }
+    let active = true;
     client
-      .call<{ enabled: boolean }>('memory.info')
-      .then((r) => setEnabled(!!r?.enabled))
-      .catch(() => setEnabled(false));
+      .call<{ enabled: boolean; external?: boolean }>('memory.info')
+      .then((r) => {
+        if (!active) return;
+        setInfo({ client, enabled: !!r?.enabled, external: r?.external === true });
+        if (!r?.external) setView(v => v.k === 'sharing' || v.k === 'external' ? { k: 'today' } : v);
+      })
+      .catch(() => { if (active) setInfo({ client, enabled: false }); });
+    return () => { active = false; };
   }, [client, connected]);
   useEffect(() => {
     if (!client || !connected || !enabled) return;
@@ -266,6 +277,10 @@ export function MemoryView(props: {
           <button className={'item' + (sel({ k: 'trash' }) ? ' sel' : '')} onClick={() => setView({ k: 'trash' })}>
             Lixo
           </button>
+          {info?.external && <>
+            <button className={'item' + (view.k === 'sharing' ? ' sel' : '')} onClick={() => setView({ k: 'sharing' })}>Partilha</button>
+            <button className={'item' + (view.k === 'external' ? ' sel' : '')} onClick={() => setView({ k: 'external' })}>Memória externa</button>
+          </>}
           <div className="side-head mem-head">
             <span>Notas</span>
           </div>
@@ -282,6 +297,8 @@ export function MemoryView(props: {
       <div className="plans-main">
         <div className="plan">
           {error && <div className="plan-error">{error}</div>}
+          {info?.external && view.k === 'sharing' && <Sharing client={client} projects={projects} />}
+          {info?.external && view.k === 'external' && <ExternalMemory client={client} projects={projects} />}
           {view.k === 'today' && (
             <Today
               key={tick}

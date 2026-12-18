@@ -1,0 +1,408 @@
+// node memconnectors.test.mjs
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { registerHooks } from 'node:module';
+import test from 'node:test';
+import ts from 'typescript';
+import { act, createElement } from 'react';
+import { createRoot } from 'react-dom/client';
+import { Simulate } from 'react-dom/test-utils';
+
+const relay = 'https://relay.exemplo';
+const link = relay + '/m/' + 'a'.repeat(32) + '#' + 'b'.repeat(43);
+const password = 'apenas-um-teste';
+
+registerHooks({
+  resolve(specifier, context, next) {
+    if (specifier === './memconnectors') return next('./memconnectors.tsx', context);
+    if (specifier === 'react' && context.parentURL.endsWith('/memconnectors.tsx')) {
+      return { shortCircuit: true, url: import.meta.url + '?react' };
+    }
+    // A página Hoje não tem notas nem memória automática neste hub falso.
+    if (specifier === './md' || specifier === './memauto') {
+      return { shortCircuit: true, url: 'data:text/javascript,export const Markdown=null,AccountsBar=null,BackfillPanel=null,engineName=null' };
+    }
+    return next(specifier, context);
+  },
+  load(url, context, next) {
+    // Verificar o estado em cada renderização, mesmo antes de fechar.
+    if (url === import.meta.url + '?react') {
+      return { format: 'module', shortCircuit: true, source: `
+        export * from 'react';
+        import { useState as state } from 'react';
+        export function useState(initial) {
+          const pair = state(initial);
+          const value = JSON.stringify(pair[0]) ?? '';
+          if (value.includes('${link}') || value.includes('${password}')) throw Error('Segredo no estado do React');
+          return pair;
+        }` };
+    }
+    if (!url.endsWith('.tsx')) return next(url, context);
+    const { outputText: source } = ts.transpileModule(readFileSync(new URL(url), 'utf8'), {
+      fileName: 'component.tsx',
+      compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
+    });
+    return { format: 'module', source, shortCircuit: true };
+  },
+});
+const { MemoryView } = await import('./src/renderer/memory.tsx');
+
+// DOM mínimo para o React montar os componentes e ligar/desligar os refs
+// reais dos campos. Distinguir a propriedade value dos atributos HTML.
+class Element {
+  nodeType = 1;
+  children = [];
+  attrs = {};
+  value = '';
+  constructor(doc, name) {
+    this.ownerDocument = doc;
+    this.tagName = this.nodeName = name.toUpperCase();
+  }
+  addEventListener() {}
+  setAttribute(name, value) { this.attrs[name] = String(value); }
+  removeAttribute(name) { delete this.attrs[name]; }
+  appendChild(child) { this.insertBefore(child, null); }
+  insertBefore(child, before) {
+    child.parentNode?.removeChild(child);
+    child.parentNode = this;
+    this.children.splice(before ? this.children.indexOf(before) : this.children.length, 0, child);
+  }
+  removeChild(child) {
+    this.children.splice(this.children.indexOf(child), 1);
+    child.parentNode = null;
+  }
+  get options() { return this.children; }
+  get firstChild() { return this.children[0]; }
+  get lastChild() { return this.children.at(-1); }
+  get textContent() { return this.children.map(x => x.nodeValue ?? x.textContent).join(''); }
+  set textContent(value) {
+    this.children = [];
+    if (value) this.appendChild(this.ownerDocument.createTextNode(value));
+  }
+  find(tag) {
+    if ('hidden' in this.attrs) return [];
+    return [ ...(this.tagName === tag ? [this] : []), ...this.children.flatMap(n => n.find?.(tag) ?? []) ];
+  }
+  button(text) { return this.find('BUTTON').find(n => n.textContent === text); }
+  // O React procura os outros botões de opção com o mesmo nome.
+  querySelectorAll() {
+    return [];
+  }
+  field(text) {
+    const label = this.find('LABEL').find(n => n.textContent.startsWith(text));
+    assert.ok(label, 'campo ' + text);
+    return label.find('INPUT')[0] ?? label.find('SELECT')[0];
+  }
+}
+
+const connector = { id: 'c', name: 'Equipa', relay, projects: [], state: 'published', published: '2026-03-01T10:00:00Z', all: true };
+const ext = { id: 'x', name: 'Equipa externa', alias: 'equipa', relay, projects: [], links: {}, state: 'current', checked: '2026-03-01T10:00:00Z' };
+
+async function mount(t, handlers = {}) {
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  globalThis.window = { HTMLIFrameElement: class {} };
+  const doc = {
+    addEventListener() {},
+    createElement(name) { return new Element(this, name); },
+    createTextNode(nodeValue) { return { nodeType: 3, nodeValue }; },
+  };
+  const dom = doc.createElement('div');
+  const root = createRoot(dom);
+  t.after(() => {
+    act(() => root.unmount());
+    delete globalThis.window;
+    delete globalThis.IS_REACT_ACT_ENVIRONMENT;
+  });
+  const calls = [];
+  const replies = {
+    'memory.info': { enabled: true, external: true },
+    'memory.relay.get': { url: relay, hasToken: true },
+    'memory.config.get': {}, 'memory.review.list': [], 'session.list': [], 'memory.journal': [],
+    'memory.conn.list': [], 'memory.ext.list': [], ...handlers,
+  };
+  const client = {
+    async call(method, params) {
+      calls.push(method);
+      const reply = replies[method];
+      if (reply === undefined) throw new Error('Pedido inesperado ' + method);
+      return typeof reply === 'function' ? reply(params) : reply;
+    },
+  };
+  const projects = [{ id: 'p', name: 'Local' }];
+  const props = { client, projects, connected: true, fail: assert.fail, onPending() {} };
+  const render = async () => act(async () => { root.render(createElement(MemoryView, props)); });
+  await render();
+  return { dom, calls, replies, render, props };
+}
+
+async function click(dom, text) {
+  const button = dom.button(text);
+  assert.ok(button, 'botão ' + text);
+  assert.ok(!('disabled' in button.attrs), 'botão ativo ' + text);
+  await act(async () => { Simulate.click(button); });
+}
+
+function change(dom, text, value) {
+  const field = dom.field(text);
+  assert.ok(!('disabled' in field.attrs), 'campo ativo ' + text);
+  act(() => {
+    if (value !== undefined) field.value = value;
+    Simulate.change(field);
+  });
+}
+
+test('hub antigo esconde ambos os ecrãs, mesmo ao trocar de ligação', async t => {
+  const { dom, calls, replies, props, render } = await mount(t);
+  assert.ok(dom.button('Partilha') && dom.button('Memória externa'));
+  await click(dom, 'Partilha');
+  replies['memory.info'] = { enabled: true };
+  props.client = { ...props.client };
+  calls.length = 0;
+  await render();
+  assert.ok(!dom.button('Partilha') && !dom.button('Memória externa'));
+  assert.ok(dom.button('Hoje'));
+  assert.ok(!calls.some(m => /^memory\.(conn|ext|relay)\./.test(m)));
+});
+
+test('partilha vazia sem relay aponta para as Definições e impede criar', async t => {
+  const { dom } = await mount(t, { 'memory.relay.get': { url: '', hasToken: false } });
+  await click(dom, 'Partilha');
+  assert.match(dom.textContent, /Ainda não há conectores/);
+  assert.match(dom.textContent, /Definições → Relay das memórias/);
+  assert.ok('disabled' in dom.button('Novo conector').attrs);
+});
+
+test('criar exige pré-visualizar o âmbito atual e só mostra os segredos uma vez', async t => {
+  const scopes = [];
+  const { dom, calls, replies } = await mount(t, {
+    'memory.conn.preview': scope => {
+      scopes.push(scope);
+      return { relay, future: scope.all, items: [{ id: 'p', name: 'Local', sending: 3, held: [{ name: 'config', reason: 'parece ter um segredo' }] }] };
+    },
+    'memory.conn.create': data => {
+      assert.deepEqual(data, { name: 'Equipa', all: true, company: true, projects: [], password: '' });
+      return { connector, link, password, warning: 'a aguardar confirmação' };
+    },
+  });
+  const copied = [];
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText(s) { copied.push(s); } } });
+  t.after(() => { delete navigator.clipboard; });
+  await click(dom, 'Partilha');
+  await click(dom, 'Novo conector');
+  assert.ok(!dom.button('Criar'));
+  change(dom, 'Nome do conector', 'Equipa');
+  change(dom, 'Local');
+  await click(dom, 'Pré-visualizar');
+  assert.match(dom.textContent, /A enviar: 3.*Retidas: 1.*config.*parece ter um segredo/);
+  change(dom, 'Todos os projetos');
+  change(dom, 'Incluir a memória');
+  assert.ok(!dom.button('Criar'));
+  await click(dom, 'Pré-visualizar');
+  assert.deepEqual(scopes, [{ all: false, company: false, projects: ['p'] }, { all: true, company: true, projects: [] }]);
+  assert.match(dom.textContent, /projetos que criares no futuro/);
+  await click(dom, 'Criar');
+  assert.ok(calls.includes('memory.conn.create'));
+  assert.match(dom.textContent, /a aguardar confirmação.*Não voltam a ser mostrados/);
+  const fields = [dom.field('Link'), dom.field('Password')];
+  assert.ok(fields[0].value === link && fields[1].value === password);
+  assert.ok(fields.every(f => !f.attrs.value && !f.attrs.title && !f.defaultValue));
+  await click(dom, 'Copiar link');
+  await click(dom, 'Copiar password');
+  assert.ok(copied.length === 2 && copied[0] === link && copied[1] === password);
+  replies['memory.conn.list'] = [connector];
+  await click(dom, 'Fechar');
+  assert.ok(fields.every(f => !f.value));
+  assert.equal(dom.find('INPUT').length, 0);
+  assert.ok(!dom.textContent.includes(link) && !dom.textContent.includes(password));
+  await click(dom, 'Novo conector');
+  assert.ok(!dom.button('Copiar link') && !dom.button('Copiar password'));
+  assert.ok(dom.find('INPUT').every(f => !f.value));
+});
+
+test('sair enquanto cria limpa a password e descarta uma resposta tardia', async t => {
+  const job = Promise.withResolvers();
+  let received = false;
+  const { dom } = await mount(t, {
+    'memory.conn.preview': { relay, items: [] },
+    'memory.conn.create': data => { received = data.password === password; return job.promise; },
+  });
+  await click(dom, 'Partilha');
+  await click(dom, 'Novo conector');
+  change(dom, 'Nome do conector', 'Equipa');
+  change(dom, 'Local');
+  await click(dom, 'Pré-visualizar');
+  const input = dom.field('Password opcional');
+  change(dom, 'Password opcional', password);
+  await click(dom, 'Criar');
+  assert.ok(received && !input.value);
+  assert.match(dom.textContent, /A comunicar com o hub…/);
+  assert.ok('disabled' in dom.button('Criar').attrs);
+  await click(dom, 'Hoje');
+  await act(async () => job.resolve({ connector, link, password }));
+  await click(dom, 'Partilha');
+  assert.ok(!dom.button('Copiar link'));
+});
+
+test('estados, sincronização, confirmação da revogação e eliminação local', async t => {
+  const { dom, calls, replies } = await mount(t, {
+    'memory.conn.list': [connector, ...[
+      { state: 'registering' }, { state: 'registered' }, { pending: true }, { halted: true, error: 'falha no relay' },
+    ].map((extra, i) => ({ ...connector, id: String(i), all: false, projects: [{ id: 'p', name: 'Projeto A' }], company: true, ...extra }))],
+    'memory.conn.sync': ({ id }) => ({ ...connector, id, pending: true }),
+    'memory.conn.revoke': { connector: { ...connector, state: 'revoking' }, revoked: false },
+    'memory.conn.delete': { deleted: true },
+  });
+  await click(dom, 'Partilha');
+  for (const text of ['Todos os projetos, incluindo os futuros', 'Projeto A · Empresa', relay, 'Publicado em', 'A registar',
+    'Registado · a aguardar publicação', 'Por confirmar', 'Parado', 'falha no relay']) assert.ok(dom.textContent.includes(text), text);
+  await click(dom, 'Sincronizar agora');
+  assert.match(dom.textContent, /Sincronização pedida/);
+  const prompts = [];
+  window.confirm = text => { prompts.push(text); return prompts.length > 1; };
+  await click(dom, 'Revogar');
+  assert.match(prompts[0], /mantém a sua cópia/);
+  assert.ok(!calls.includes('memory.conn.revoke'));
+  await click(dom, 'Revogar');
+  assert.match(dom.textContent, /A revogar · por confirmar/);
+  assert.ok(!dom.button('Apagar'));
+  replies['memory.conn.list'] = [{ ...connector, state: 'revoked' }];
+  await click(dom, 'Atualizar lista');
+  assert.match(dom.textContent, /Revogado/);
+  assert.ok(!dom.button('Revogar') && !dom.button('Sincronizar agora'));
+  await click(dom, 'Apagar');
+  assert.match(dom.textContent, /Ainda não há conectores/);
+});
+
+test('retidas exige confirmação e autoriza apenas a versão apresentada', async t => {
+  const note = { name: 'config', version: 'v1', project: 'p', project_name: 'Local', reason: 'parece ter um segredo', allowed: false };
+  const sent = [];
+  const { dom } = await mount(t, {
+    'memory.conn.list': [connector],
+    'memory.conn.held': [note],
+    'memory.conn.allow': data => { sent.push(data); return { connector, held: [{ ...note, allowed: data.allow }] }; },
+  });
+  await click(dom, 'Partilha');
+  await click(dom, 'Notas retidas');
+  assert.match(dom.textContent, /Local · config.*parece ter um segredo/);
+  window.confirm = () => false;
+  await click(dom, 'Enviar mesmo assim');
+  assert.equal(sent.length, 0);
+  window.confirm = () => true;
+  await click(dom, 'Enviar mesmo assim');
+  assert.deepEqual(sent, [{ id: 'c', project: 'p', name: 'config', version: 'v1', allow: true }]);
+  await click(dom, 'Voltar a reter');
+  assert.equal(sent[1].allow, false);
+});
+
+const remote = { id: 'a', name: 'Remoto', notes: 3, suggest: 'remoto' };
+const company = { id: 'empresa', name: 'Empresa', notes: 2, suggest: 'empresa' };
+
+test('Ver, nomes locais, alias, ligações por projeto e para todos, limpeza e remoção', async t => {
+  let added;
+  const { dom, calls } = await mount(t, {
+    'memory.ext.probe': data => {
+      assert.ok(data.link === link && data.password === password);
+      return { ...ext, projects: [remote, company] };
+    },
+    'memory.ext.add': ({ link: l, password: p, ...data }) => {
+      assert.ok(l === link && p === password);
+      added = data;
+      return { ...ext, alias: data.alias, links: data.links, projects: [{ ...remote, local: 'novo', pending: true }, { ...company, local: 'empresa' }] };
+    },
+    'memory.ext.remove': { removed: true },
+  });
+  await click(dom, 'Memória externa');
+  assert.match(dom.textContent, /conversas ainda não leem as notas externas/);
+  await click(dom, 'Adicionar memória');
+  change(dom, 'Link da memória', link);
+  change(dom, 'Password', password);
+  const fields = [dom.field('Link da memória'), dom.field('Password')];
+  assert.ok(fields.every(f => f.attrs.type === 'password' && !f.attrs.value && !f.attrs.title));
+  await click(dom, 'Ver');
+  assert.ok(dom.textContent.includes(ext.name) && dom.textContent.includes(relay));
+  change(dom, 'Password', password);
+  assert.ok(!dom.button('Adicionar'));
+  await click(dom, 'Ver');
+  assert.equal(dom.field('Remoto').value, 'remoto');
+  change(dom, 'Remoto', 'novo');
+  change(dom, 'Alias', '-erro');
+  assert.ok('disabled' in dom.button('Adicionar').attrs);
+  change(dom, 'Alias', 'als-1');
+  const [all, mine] = dom.find('DIV').filter(n => n.attrs.class === 'task' && n.find('INPUT').length);
+  change(all, 'Empresa');
+  change(mine, 'Remoto');
+  await click(dom, 'Adicionar');
+  assert.deepEqual(added, { alias: 'als-1', links: { '*': ['empresa'], p: ['a'] }, names: { a: 'novo', empresa: 'empresa' } });
+  assert.ok(fields.every(f => !f.value));
+  assert.equal(dom.find('INPUT').length, 0);
+  assert.match(dom.textContent, /Local → Remoto · novo · por descarregar/);
+  await click(dom, 'Mudar ligações');
+  assert.ok(dom.find('INPUT').every(f => f.attrs.type === 'checkbox'));
+  await click(dom, 'Cancelar');
+  window.confirm = () => false;
+  await click(dom, 'Remover');
+  assert.ok(!calls.includes('memory.ext.remove'));
+  window.confirm = () => true;
+  await click(dom, 'Remover');
+  assert.match(dom.textContent, /Ainda não há memórias externas/);
+});
+
+test('sair do formulário limpa os dois campos, mesmo após erro do hub', async t => {
+  const { dom } = await mount(t, { 'memory.ext.probe': () => { throw new Error('a password não abre esta memória'); } });
+  await click(dom, 'Memória externa');
+  await click(dom, 'Adicionar memória');
+  change(dom, 'Link da memória', link);
+  change(dom, 'Password', password);
+  const fields = dom.find('INPUT');
+  await click(dom, 'Ver');
+  assert.match(dom.textContent, /a password não abre esta memória/);
+  await click(dom, 'Partilha');
+  assert.ok(fields.every(f => !f.value));
+});
+
+const frozen = { ...ext, state: 'frozen', reason: 'bad_token', frozen_at: ext.checked };
+
+test('quatro estados externos, erro e botões de sincronização por memória', async t => {
+  const synced = [];
+  const { dom } = await mount(t, {
+    'memory.ext.list': [ext, { ...ext, id: 's', state: 'stale', stale_at: ext.checked, reason: 'network', error: 'falhou a ligação' },
+      { ...frozen, id: 'f' }, { ...frozen, id: 'r', reason: 'revoked' }],
+    'memory.ext.sync': ({ id }) => { synced.push(id); return { ...ext, id }; },
+  });
+  await click(dom, 'Memória externa');
+  const [current, stale, denied, revoked] = dom.find('SECTION');
+  assert.match(current.textContent, /Em dia, verificada às \d/);
+  assert.match(stale.textContent, /Desatualizada desde \d.*falhou a ligação/);
+  assert.match(denied.textContent, /Sem acesso desde \d.*cópia congelada/);
+  assert.match(revoked.textContent, /Revogada em \d.*cópia congelada/);
+  assert.ok(current.button('Atualizar agora') && stale.button('Atualizar agora'));
+  assert.ok(!denied.button('Atualizar agora') && denied.button('Verificar de novo'));
+  assert.ok(!revoked.button('Atualizar agora') && !revoked.button('Verificar de novo'));
+  await click(stale, 'Atualizar agora');
+  await click(denied, 'Verificar de novo');
+  assert.deepEqual(synced, ['s', 'f']);
+});
+
+test('cópia congelada só permite ligar a cópia e desligar, mantendo o erro do hub', async t => {
+  const requests = [];
+  const { dom } = await mount(t, {
+    'memory.ext.list': [{ ...frozen, projects: [{ ...remote, mirrored: true, local: 'fixo' }, company], links: { p: ['a'] } }],
+    'memory.ext.setLinks': data => {
+      requests.push(data);
+      if (requests.length === 1) throw new Error('o projeto externo a não está nesta memória');
+      return { ...frozen, links: data.links, projects: [{ ...remote, mirrored: true, local: 'fixo' }] };
+    },
+  });
+  await click(dom, 'Memória externa');
+  await click(dom, 'Mudar ligações');
+  const [all, mine] = dom.find('DIV').filter(n => n.attrs.class === 'task' && n.find('INPUT').length);
+  assert.ok('disabled' in all.field('Empresa').attrs);
+  change(mine, 'Remoto');
+  change(all, 'Remoto');
+  await click(dom, 'Guardar ligações');
+  assert.equal(requests[0].id, ext.id);
+  assert.deepEqual(requests[0].links, { '*': ['a'] });
+  assert.match(dom.textContent, /o projeto externo a não está nesta memória/);
+  await click(dom, 'Guardar ligações');
+  assert.match(dom.textContent, /Todos os meus projetos → Remoto · fixo/);
+});

@@ -1975,6 +1975,10 @@ button.mem-chip.on {
 }
 /* As caixas de seleção não herdam o estilo das caixas de texto (largura 100%, padding). */
 .mem-row input[type='checkbox'],
+.mem-pick-sub {
+  padding-left: 22px;
+}
+.mem-pick input[type='radio'],
 .mem-pick input[type='checkbox'],
 .mem-links input[type='checkbox'] {
   width: auto;

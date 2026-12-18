@@ -15,8 +15,8 @@ func TestMemoryRPC(t *testing.T) {
 	lc := dialHub(t, f.h, memInstA)
 	ws := dialHub(t, f.h, memInstB)
 
-	var info struct{ Enabled bool }
-	if err := call(t, lc, "memory.info", nil, &info, nil); err != nil || !info.Enabled {
+	var info struct{ Enabled, External bool }
+	if err := call(t, lc, "memory.info", nil, &info, nil); err != nil || !info.Enabled || !info.External {
 		t.Fatalf("info %v %v", info, err)
 	}
 
@@ -138,7 +138,7 @@ func TestMemoryRPC(t *testing.T) {
 		t.Fatal("sem instância")
 	}
 	plain := dialHub(t, New(Config{PSK: testPSK, Store: f.st, Backend: &fakeBackend{}}), memInstA)
-	if err := call(t, plain, "memory.info", nil, &info, nil); err != nil || info.Enabled {
+	if err := call(t, plain, "memory.info", nil, &info, nil); err != nil || info.Enabled || info.External {
 		t.Fatalf("sem --memory: %v %v", info, err)
 	}
 	if err := call(t, plain, "memory.list", nil, nil, nil); err == nil {

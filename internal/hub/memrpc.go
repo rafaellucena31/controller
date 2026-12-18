@@ -93,7 +93,8 @@ func (h *Hub) memScope(inst, project string) (memory.Scope, error) {
 }
 
 func (h *Hub) memInfo(inst string, _ []byte) ([]byte, error) {
-	return reply(map[string]any{"enabled": h.cfg.Memory != nil && inst != ""})
+	enabled := h.cfg.Memory != nil && inst != ""
+	return reply(map[string]any{"enabled": enabled, "external": enabled})
 }
 
 func (h *Hub) memList(inst string, data []byte) ([]byte, error) {

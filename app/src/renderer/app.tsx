@@ -10,6 +10,7 @@ import { IconLock, LockScreen, lockBackgroundStyle, lockImageUrl } from './lock'
 import { EnvView } from './envvars';
 import { AssessmentView } from './assessment';
 import { MemoryAutoSettings } from './memauto';
+import { createProjectWithMemory, ProjectExternalPicker, type ExternalPicks } from './memconnectors';
 import { MemoryRelaySettings } from './memrelay';
 import { MemoryLinks, MemoryView } from './memory';
 import { PlansView } from './plans';
@@ -1408,7 +1409,7 @@ function App() {
   const [, setChatsVer] = useState(0);
   const [options, setOptionsState] = useState<ChatOptions>(loadOptions);
   const [forkOf, setForkOf] = useState<string | null>(null); // conversa de origem do próximo pedido
-  const [newProject, setNewProject] = useState<string | null>(null);
+  const [newProject, setNewProject] = useState<{ links: string[]; external: ExternalPicks } | null>(null);
   // Aviso no canto: vermelho só para erros; o resto é informação.
   const [toast, setToastState] = useState<{ text: string; kind: 'error' | 'info' } | null>(null);
   const setToast = useCallback((text: string | null, kind: 'error' | 'info' = 'error') => setToastState(text ? { text, kind } : null), []);
@@ -1457,7 +1458,7 @@ function App() {
   const [now, setNow] = useState(Date.now());
   const [memPending, setMemPending] = useState(0); // propostas da memória à espera em «Por rever»
   const [memStart, setMemStart] = useState(0); // muda a cada clique em «Por rever»: a memória abre aí
-  const [newProjectLinks, setNewProjectLinks] = useState<string[]>([]);
+  const [externalClient, setExternalClient] = useState<AgentClient | null>(null);
   const [memEnabled, setMemEnabled] = useState(false); // o hub tem a memória ligada (--memory)
   const [folders, setFolders] = useState<Record<string, string>>(() => {
     try {
@@ -1670,16 +1671,22 @@ function App() {
 
   // A memória do hub: se está ligada e quantas propostas esperam em «Por rever».
   useEffect(() => {
+    setExternalClient(null);
+    setNewProject(prev => prev && { ...prev, external: {} });
     if (!client || !link.connected) return;
+    let active = true;
     client
-      .call<{ enabled: boolean }>('memory.info')
+      .call<{ enabled: boolean; external?: boolean }>('memory.info')
       .then(async (r) => {
+        if (!active) return;
         setMemEnabled(!!r?.enabled);
         if (!r?.enabled) return setMemPending(0);
+        if (r.external) setExternalClient(client);
         const ps = await client.call<unknown[]>('memory.review.list', { status: 'pending' });
-        setMemPending((ps ?? []).length);
+        if (active) setMemPending((ps ?? []).length);
       })
-      .catch(() => setMemEnabled(false)); // hub antigo, sem memory.*
+      .catch(() => { if (active) setMemEnabled(false); }); // hub antigo, sem memory.*
+    return () => { active = false; };
   }, [client, link.connected]);
   // O total também muda sem a app mexer na memória: uma conversa propõe, a
   // memória automática propõe. Conta no fim de cada pedido e de minuto a minuto.
@@ -1859,13 +1866,14 @@ function App() {
 
   async function createProject(raw: string) {
     const name = raw.trim();
-    if (!name || !client) return setNewProject(null);
+    if (!name || !client || !newProject) return setNewProject(null);
     try {
-      const p = await client.call<Project>('project.create', { name, memory_from: newProjectLinks.length ? newProjectLinks : undefined });
-      setProjects((ps) => [...ps, p]);
-      setNewProject(null);
-      setNewProjectLinks([]);
-      openChat(p.id, null);
+      const warning = await createProjectWithMemory(client, name, newProject.links, newProject.external, p => {
+        setProjects((ps) => [...ps, p]);
+        setNewProject(null);
+        openChat(p.id, null);
+      });
+      if (warning) fail(warning);
     } catch (err) {
       fail(err);
     }
@@ -2764,7 +2772,7 @@ function App() {
           <div className="side-head">
             <span>Projetos</span>
             <span className="side-actions">
-              <button className="link" disabled={!connected} onClick={() => setNewProject('')} title="Novo projeto">
+              <button className="link" disabled={!connected} onClick={() => setNewProject(prev => prev ?? { links: [], external: {} })} title="Novo projeto">
                 + novo
               </button>
               <button className="icon-btn" onClick={() => setSide(false)} title="Recolher o painel (Ctrl+B)" aria-label="Recolher o painel">
@@ -2774,7 +2782,7 @@ function App() {
           </div>
           {newProject !== null && (
             <div className="new-project">
-              <RenameInput className="" initial="" maxLength={80} label="Nome do projeto novo" placeholder="Nome do projeto" onDone={(name) => void createProject(name)} onCancel={() => (setNewProject(null), setNewProjectLinks([]))} />
+              <RenameInput className="" initial="" maxLength={80} label="Nome do projeto novo" placeholder="Nome do projeto" onDone={(name) => void createProject(name)} onCancel={() => setNewProject(null)} />
               {projects.length > 0 && (
                 <div className="mem-pick" onMouseDown={(e) => e.preventDefault() /* o nome não perde o foco (gravava ao sair) */}>
                   <span className="muted">Ler memória de:</span>
@@ -2782,13 +2790,20 @@ function App() {
                     <label key={p.id}>
                       <input
                         type="checkbox"
-                        checked={newProjectLinks.includes(p.id)}
-                        onChange={(e) => setNewProjectLinks((l) => (e.target.checked ? [...l, p.id] : l.filter((x) => x !== p.id)))}
+                        checked={newProject.links.includes(p.id)}
+                        onChange={(e) => {
+                          const links = e.target.checked ? [...newProject.links, p.id] : newProject.links.filter(x => x !== p.id);
+                          setNewProject({ ...newProject, links });
+                        }}
                       />
                       {p.name}
                     </label>
                   ))}
                 </div>
+              )}
+              {connected && externalClient && externalClient === client && (
+                <ProjectExternalPicker client={externalClient} picks={newProject.external} fail={fail}
+                  onChange={external => setNewProject({ ...newProject, external })} />
               )}
             </div>
           )}

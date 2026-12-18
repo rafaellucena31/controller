@@ -46,6 +46,7 @@ registerHooks({
   },
 });
 const { MemoryView } = await import('./src/renderer/memory.tsx');
+const { ProjectExternalPicker, createProjectWithMemory } = await import('./src/renderer/memconnectors.tsx');
 
 // DOM mínimo para o React montar os componentes e ligar/desligar os refs
 // reais dos campos. Distinguir a propriedade value dos atributos HTML.
@@ -99,7 +100,7 @@ class Element {
 const connector = { id: 'c', name: 'Equipa', relay, projects: [], state: 'published', published: '2026-03-01T10:00:00Z', all: true };
 const ext = { id: 'x', name: 'Equipa externa', alias: 'equipa', relay, projects: [], links: {}, state: 'current', checked: '2026-03-01T10:00:00Z' };
 
-async function mount(t, handlers = {}) {
+async function mount(t, handlers = {}, view = props => createElement(MemoryView, props)) {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   globalThis.window = { HTMLIFrameElement: class {} };
   const doc = {
@@ -131,7 +132,7 @@ async function mount(t, handlers = {}) {
   };
   const projects = [{ id: 'p', name: 'Local' }];
   const props = { client, projects, connected: true, fail: assert.fail, onPending() {} };
-  const render = async () => act(async () => { root.render(createElement(MemoryView, props)); });
+  const render = async () => act(async () => { root.render(view(props)); });
   await render();
   return { dom, calls, replies, render, props };
 }
@@ -411,6 +412,123 @@ test('cópia congelada só permite ligar a cópia e desligar, mantendo o erro do
 const note = { name: 'guia', description: 'Manual de instalação', type: 'reference' };
 const mirrored = { ...remote, mirrored: true, local: 'fixo' };
 const sources = 'id-privado/equipa/fixo, outro-id/sul/empresa, fonte desconhecida';
+
+async function mountPicker(t, list) {
+  let picks = {};
+  const page = await mount(t, { 'memory.ext.list': list }, ({ client, fail }) =>
+    createElement(ProjectExternalPicker, { client, fail, picks, onChange(next) { picks = next; } }));
+  return { ...page, picks: () => picks };
+}
+
+test('projeto novo sem cópias disponíveis omite a linha externa', async t => {
+  const { dom, calls } = await mountPicker(t, [ext, {
+    ...frozen, id: 'f', projects: [remote, { ...company, local: 'empresa', pending: true }],
+  }]);
+  assert.deepEqual(calls, ['memory.ext.list']);
+  assert.equal(dom.textContent, '');
+  assert.equal(dom.find('INPUT').length, 0);
+});
+
+test('projeto novo oferece cópias utilizáveis, incluindo atualizações pendentes e congeladas', async t => {
+  const { dom, picks, render } = await mountPicker(t, [
+    { ...ext, links: { '*': ['empresa'] }, projects: [mirrored, { ...company, mirrored: true, local: 'empresa' },
+      { ...mirrored, id: 'b', local: 'antigo', gone: true }, { ...remote, id: 'c', local: 'novo', pending: true }] },
+    { ...ext, id: 's', alias: 'sul', state: 'stale', projects: [{ ...mirrored, pending: true }] },
+    { ...frozen, id: 'f', alias: 'norte', projects: [{ ...mirrored, gone: true }, company] },
+    { ...frozen, id: 'r', alias: 'oeste', reason: 'revoked', projects: [mirrored] },
+  ]);
+  assert.match(dom.textContent, /^Ler memória externa de:/);
+  assert.equal(dom.firstChild.attrs.class, 'mem-pick');
+  assert.deepEqual(dom.find('LABEL').map(n => n.textContent),
+    ['equipa/fixo', 'equipa/empresa (todos os projetos)', 'sul/fixo', 'norte/fixo', 'oeste/fixo']);
+  const all = dom.field('equipa/empresa');
+  assert.ok(all.checked && 'disabled' in all.attrs);
+  assert.deepEqual(picks(), {});
+  const field = dom.field('equipa/fixo');
+  let prevented = false;
+  Simulate.mouseDown(field, { nativeEvent: { preventDefault() { prevented = true; } } });
+  assert.ok(prevented, 'o nome mantém o foco');
+  field.checked = true;
+  change(dom, 'equipa/fixo');
+  await render();
+  assert.ok(field.checked && !dom.field('sul/fixo').checked);
+  assert.deepEqual(picks(), { x: { a: 'equipa/fixo' } });
+  field.checked = false;
+  change(dom, 'equipa/fixo');
+  assert.deepEqual(picks(), {});
+});
+
+const created = { id: 'novo', name: 'Novo' };
+
+test('criar relê cada de-para, preserva alterações e omite ligações já cobertas', async t => {
+  const sent = [];
+  const { props, calls, replies, picks, dom, render } = await mountPicker(t, [
+    { ...ext, projects: [mirrored, { ...company, mirrored: true, local: 'empresa' }] },
+    { ...ext, id: 's', alias: 'sul', projects: [mirrored] },
+  ]);
+  for (const label of ['equipa/fixo', 'equipa/empresa', 'sul/fixo']) {
+    dom.field(label).checked = true;
+    change(dom, label);
+    await render();
+  }
+  const links = { '*': ['b'], p: ['a'], outro: ['empresa'], novo: ['c'] };
+  replies['project.create'] = data => {
+    assert.deepEqual(data, { name: 'Novo', memory_from: ['p'] });
+    replies['memory.ext.list'] = [{ ...ext, links }, { ...ext, id: 's' }];
+    return created;
+  };
+  replies['memory.ext.setLinks'] = data => {
+    sent.push(data);
+    replies['memory.ext.list'] = [{ ...ext, id: 's', links: { '*': ['a'] } }];
+    return { ...ext, links: data.links };
+  };
+  const warning = await createProjectWithMemory(props.client, 'Novo', ['p'], picks(), p => assert.deepEqual(p, created));
+  assert.equal(warning, undefined);
+  assert.deepEqual(calls, ['memory.ext.list', 'project.create', 'memory.ext.list', 'memory.ext.setLinks', 'memory.ext.list']);
+  assert.deepEqual(sent, [{ id: 'x', links: { '*': ['b'], p: ['a'], outro: ['empresa'], novo: ['c', 'a', 'empresa'] }, names: {} }]);
+  assert.deepEqual(links.novo, ['c']);
+});
+
+test('falhar uma ligação mantém o projeto, tenta as restantes e indica como recuperar', async t => {
+  const opened = [];
+  const sent = [];
+  const { props, replies } = await mountPicker(t, [ext, { ...ext, id: 's' }]);
+  replies['project.create'] = created;
+  const error = 'o projeto externo a não está nesta memória';
+  replies['memory.ext.setLinks'] = data => {
+    sent.push([data.id, opened.length]);
+    if (data.id === 'x') throw new Error(error);
+    return { ...frozen, links: data.links, error: 'sem acesso' };
+  };
+  const picks = { x: { a: 'equipa/fixo' }, s: { a: 'sul/fixo' }, r: { a: 'removida/fixo' } };
+  const warning = await createProjectWithMemory(props.client, 'Novo', [], picks, p => opened.push(p));
+  assert.deepEqual(opened, [created]);
+  assert.deepEqual(sent, [['x', 1], ['s', 1]]);
+  assert.match(warning, /Projeto «Novo» criado.*equipa\/fixo.*removida\/fixo.*Memória → Memória externa → «Mudar ligações»/);
+  assert.ok(warning.includes(error));
+  assert.doesNotMatch(warning, /sul\/fixo/);
+});
+
+test('se falhar a releitura não grava o de-para antigo', async t => {
+  const { props, replies, calls } = await mountPicker(t, [{ ...ext, projects: [mirrored] }]);
+  replies['project.create'] = created;
+  replies['memory.ext.list'] = () => { throw new Error('sem ligação ao hub'); };
+  const warning = await createProjectWithMemory(props.client, 'Novo', [], { x: { a: 'equipa/fixo' } }, () => {});
+  assert.match(warning, /equipa\/fixo.*sem ligação ao hub/);
+  assert.deepEqual(calls, ['memory.ext.list', 'project.create', 'memory.ext.list']);
+});
+
+test('sem escolhas ou sem projeto criado não há pedidos externos', async () => {
+  const calls = [];
+  const client = { async call(method) {
+    calls.push(method);
+    if (calls.length > 1) throw new Error('nome repetido');
+    return created;
+  } };
+  await createProjectWithMemory(client, 'Novo', [], {}, p => assert.deepEqual(p, created));
+  await assert.rejects(createProjectWithMemory(client, 'Novo', [], { x: { a: 'equipa/fixo' } }, assert.fail), /nome repetido/);
+  assert.deepEqual(calls, ['project.create', 'project.create']);
+});
 
 function assertReadOnly(dom) {
   for (const action of ['Editar', 'Apagar', 'Pedir correção']) assert.ok(!dom.button(action), action);

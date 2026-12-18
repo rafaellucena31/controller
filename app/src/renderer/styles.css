@@ -225,6 +225,9 @@ textarea:focus {
 }
 .new-project {
   padding: 0 10px 8px;
+  max-height: 50vh;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
 }
 .side-list {
   overflow-y: auto;

@@ -328,6 +328,81 @@ function externalState(e: ExternalState) {
 
 const allProjects = { id: '*', name: 'Todos os meus projetos' };
 
+function canLink(p: ExternalProject, frozen: boolean) {
+  return frozen ? !!p.mirrored : !p.gone;
+}
+
+// Id da memória → id externo → rótulo, para identificar a escolha mesmo
+// que a memória desapareça antes de se criar o projeto.
+export type ExternalPicks = Record<string, Record<string, string>>;
+
+export function ProjectExternalPicker({ client, picks, onChange, fail }: {
+  client: AgentClient; picks: ExternalPicks; onChange: (picks: ExternalPicks) => void; fail: (e: unknown) => void;
+}) {
+  const [list, setList] = useState<External[]>([]);
+  useEffect(() => {
+    let active = true;
+    client.call<External[]>('memory.ext.list')
+      .then(items => { if (active) setList(items); })
+      .catch(err => { if (active) fail(err); });
+    return () => { active = false; };
+  }, [client, fail]);
+
+  function change(id: string, project: string, label: string, checked: boolean) {
+    const next = { ...picks, [id]: { ...picks[id] } };
+    if (checked) next[id][project] = label;
+    else delete next[id][project];
+    if (!Object.keys(next[id]).length) delete next[id];
+    onChange(next);
+  }
+
+  const options = list.flatMap(e => e.projects
+    .filter(p => p.mirrored && p.local && canLink(p, e.state === 'frozen'))
+    .map(p => {
+      const all = e.links[allProjects.id]?.includes(p.id) ?? false;
+      const label = e.alias + '/' + p.local;
+      return <label key={e.id + '/' + p.id}>
+        <input type="checkbox" disabled={all} checked={all || !!picks[e.id]?.[p.id]}
+          onChange={event => change(e.id, p.id, label, event.target.checked)} />
+        {label}{all && ' (todos os projetos)'}
+      </label>;
+    }));
+  if (!options.length) return null;
+  return <div className="mem-pick" onMouseDown={e => e.preventDefault()}>
+    <span className="muted">Ler memória externa de:</span>
+    {options}
+  </div>;
+}
+
+export async function createProjectWithMemory(client: AgentClient, name: string, own: string[], picks: ExternalPicks,
+  created: (project: Project) => void) {
+  const project = await client.call<Project>('project.create', { name, memory_from: own.length ? own : undefined });
+  created(project);
+
+  const failures: string[] = [];
+  for (const [id, selected] of Object.entries(picks)) {
+    let ids = Object.keys(selected);
+    try {
+      // setLinks substitui o de-para inteiro. Reler antes de cada escrita,
+      // pois a anterior pode ter esperado por uma sincronização.
+      const list = await client.call<External[]>('memory.ext.list');
+      const memory = list.find(e => e.id === id);
+      if (!memory) throw new Error('a memória externa já não existe');
+      const current = memory.links[project.id] ?? [];
+      ids = ids.filter(pid => !memory.links[allProjects.id]?.includes(pid) && !current.includes(pid));
+      if (!ids.length) continue;
+      const links = { ...memory.links, [project.id]: [...current, ...ids] };
+      // Os projetos na cópia já têm nome local fixo.
+      await client.call('memory.ext.setLinks', { id, links, names: {} });
+    } catch (err) {
+      failures.push(ids.map(pid => selected[pid]).join(', ') + ' — ' + (err instanceof Error ? err.message : String(err)));
+    }
+  }
+  if (failures.length) {
+    return `Projeto «${project.name}» criado. Falha ao ligar ${failures.join(' · ')}. Podes ligar em Memória → Memória externa → «Mudar ligações».`;
+  }
+}
+
 function projectLabel(p: ExternalProject) {
   return [p.name || p.id, p.local, p.pending && (p.mirrored ? 'atualização por descarregar' : 'por descarregar'), p.gone && 'já não é partilhado'].filter(Boolean).join(' · ');
 }
@@ -551,7 +626,7 @@ function ExternalForm({ client, projects, initial, cancel, save }: {
           <div className="mem-pick">
             {source.projects.map(p => {
               const checked = links[row.id]?.includes(p.id) ?? false;
-              const unavailable = (frozen ? !p.mirrored : p.gone) || !projects.some(x => x.id === row.id);
+              const unavailable = !canLink(p, frozen) || !projects.some(x => x.id === row.id);
               return <label key={p.id}>
                 <input type="checkbox" checked={checked} disabled={busy || (!checked && unavailable)}
                   onChange={() => change(row.id, p.id)} />

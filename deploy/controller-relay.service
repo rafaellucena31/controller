@@ -16,6 +16,8 @@
 #   --tls selfsigned --names <ip>            sem domínio; os clientes usam --relay-pin
 #   --tls acme --acme-host <ip-com-hifens>.sslip.io[,*.exemplo.com]
 #                                            Let's Encrypt sem comprar domínio; tem de escutar na 443
+#                                            (noutra porta: --listen :8443 --acme-listen :443; a 443 fica
+#                                            só para o desafio do certificado)
 #   --tls files --tls-cert ... --tls-key ... certificado obtido por outra ferramenta (ex.: para o IP)
 #
 # Memória externa dos conectores do COMPILOT (desligada por omissão; atualizar o

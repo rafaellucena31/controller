@@ -150,9 +150,11 @@ controller-relay --listen :443 --token-file /etc/controller-relay/token --tls se
 | `--tls` | Quando usar | Nos clientes |
 |---|---|---|
 | `selfsigned` (padrão) | O relay só tem IP. Cria um certificado próprio e mostra o seu SHA-256 no log | `--relay-pin <sha256>` |
-| `acme --acme-host <nomes>` | Há um nome DNS, por exemplo `203-0-113-10.sslip.io`. Vários nomes separam-se por vírgula; `*.exemplo.com` aceita cada subdomínio que tenha DNS, com um certificado por nome. Let's Encrypt; exige a porta 443 | nada |
+| `acme --acme-host <nomes>` | Há um nome DNS, por exemplo `203-0-113-10.sslip.io`. Vários nomes separam-se por vírgula; `*.exemplo.com` aceita cada subdomínio que tenha DNS, com um certificado por nome. Let's Encrypt; exige a porta 443 (ver abaixo) | nada |
 | `files --tls-cert --tls-key` | Certificado obtido por outra ferramenta | nada |
 | `off` | Atrás de um proxy que termina o TLS | nada |
+
+**Relay noutra porta com `acme`:** o Let's Encrypt valida sempre pela porta 443. Para servir noutra porta, junte `--acme-listen :443`: o relay escuta em `--listen` (por exemplo `:8443`) e a 443 só completa o desafio do certificado, sem servir mais nada. Os clientes passam a indicar a porta no endereço, por exemplo `wss://203-0-113-10.sslip.io:8443`. A 443 tem de continuar aberta de fora, senão o certificado não se renova.
 
 **No servidor e no cliente:** o endereço, a sala e o token são sempre configuráveis, por opção ou por variável de ambiente.
 

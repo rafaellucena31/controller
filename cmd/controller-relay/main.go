@@ -29,6 +29,7 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/crypto/acme"
 	"golang.org/x/crypto/acme/autocert"
 
 	"app/internal/protocol"
@@ -44,6 +45,8 @@ func main() {
 		"acme: Let's Encrypt para --acme-host; files: --tls-cert e --tls-key; off: sem TLS (só atrás de um proxy)")
 	acmeHost := flag.String("acme-host", "", "tls=acme: nomes DNS do relay, separados por vírgula, ex.: 203-0-113-10.sslip.io,*.exemplo.com "+
 		"(*.exemplo.com: um certificado por subdomínio, para os que tiverem DNS)")
+	acmeListen := flag.String("acme-listen", "", "tls=acme com --listen noutra porta: endereço onde o relay responde só ao desafio "+
+		"do Let's Encrypt, ex.: :443 (o desafio chega sempre à porta 443). Nessa porta não serve mais nada")
 	certFile := flag.String("tls-cert", "", "tls=files: certificado (PEM)")
 	keyFile := flag.String("tls-key", "", "tls=files: chave privada (PEM)")
 	names := flag.String("names", "", "tls=selfsigned: IPs e nomes a incluir no certificado, separados por vírgula")
@@ -128,6 +131,10 @@ func main() {
 	srv.Addr = *listen
 	srv.ErrorLog = log.New(filterTLSNoise{logger}, "", 0)
 
+	if *acmeListen != "" && *tlsMode != "acme" {
+		logger.Fatal("--acme-listen só se usa com --tls acme")
+	}
+	var acmeOnly *tls.Config // com --acme-listen: a porta que só responde ao desafio
 	switch *tlsMode {
 	case "off":
 		logger.Printf("AVISO: sem TLS; use só atrás de um proxy que termine o TLS")
@@ -151,8 +158,16 @@ func main() {
 			Cache:      autocert.DirCache(filepath.Join(*stateDir, "acme")),
 		}
 		logger.Printf("acme: nomes autorizados: %s", *acmeHost)
-		srv.TLSConfig = m.TLSConfig() // desafio TLS-ALPN-01: a escuta tem de ser na porta 443
+		// O desafio TLS-ALPN-01 chega sempre à porta 443: ou o relay escuta
+		// lá, ou responde-lhe lá à parte (--acme-listen).
+		srv.TLSConfig = m.TLSConfig()
 		srv.TLSConfig.MinVersion = tls.VersionTLS12
+		if *acmeListen != "" {
+			acmeOnly = acmeOnlyConfig(m.GetCertificate)
+		} else if _, port, _ := net.SplitHostPort(*listen); port != "443" && port != "https" {
+			logger.Printf("AVISO: tls=acme a escutar em %s: o Let's Encrypt só valida pela porta 443. "+
+				"Sem a 443 a chegar a este relay (um reencaminhamento ou --acme-listen :443), o certificado não se renova", *listen)
+		}
 	case "selfsigned":
 		cert, pin, err := selfSigned(*stateDir, *names)
 		if err != nil {
@@ -169,6 +184,15 @@ func main() {
 		logger.Fatalf("não foi possível escutar em %s: %v", *listen, err)
 	}
 	logger.Printf("controller-relay %s a escutar em %s (tls=%s)", protocol.Version, ln.Addr(), *tlsMode)
+	var aln net.Listener // com --acme-listen: fecha-se ao encerrar
+	if acmeOnly != nil {
+		aln, err = net.Listen("tcp", *acmeListen)
+		if err != nil {
+			logger.Fatalf("não foi possível escutar em %s (--acme-listen): %v", *acmeListen, err)
+		}
+		logger.Printf("acme: %s responde só ao desafio do Let's Encrypt", aln.Addr())
+		go serveACMEOnly(aln, acmeOnly)
+	}
 	if !relay.HasCoworkPage() {
 		logger.Printf("AVISO: compilado sem a página dos links de coworking: eles não abrem (ver app/cowork.mjs)")
 	}
@@ -186,6 +210,9 @@ func main() {
 	select {
 	case <-sig:
 		logger.Printf("a encerrar")
+		if aln != nil {
+			aln.Close()
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		srv.Shutdown(ctx)
 		cancel()
@@ -196,6 +223,53 @@ func main() {
 		if !errors.Is(err, http.ErrServerClosed) {
 			logger.Fatal(err)
 		}
+	}
+}
+
+// acmeOnlyConfig é o TLS da porta de --acme-listen: só completa o handshake
+// do desafio TLS-ALPN-01 (o Let's Encrypt pede o protocolo "acme-tls/1").
+// Qualquer outro cliente é recusado antes de haver certificado: a porta não
+// serve o relay nem faz pedir certificados para nomes que alguém invente.
+func acmeOnlyConfig(get func(*tls.ClientHelloInfo) (*tls.Certificate, error)) *tls.Config {
+	return &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		NextProtos: []string{acme.ALPNProto},
+		GetCertificate: func(h *tls.ClientHelloInfo) (*tls.Certificate, error) {
+			// Exatamente como o autocert reconhece o desafio: só esse protocolo.
+			// Com outro à mistura, ele trataria o pedido como um certificado normal.
+			if len(h.SupportedProtos) != 1 || h.SupportedProtos[0] != acme.ALPNProto {
+				return nil, errors.New("esta porta só responde ao desafio do Let's Encrypt")
+			}
+			return get(h)
+		},
+	}
+}
+
+// serveACMEOnly aceita ligações em ln só para o handshake do desafio: não
+// lê nem escreve mais nada, e fecha. Poucas de cada vez e com prazo curto.
+func serveACMEOnly(ln net.Listener, cfg *tls.Config) {
+	slots := make(chan struct{}, 32)
+	for {
+		c, err := ln.Accept()
+		if errors.Is(err, net.ErrClosed) {
+			return
+		}
+		if err != nil {
+			time.Sleep(100 * time.Millisecond)
+			continue
+		}
+		select {
+		case slots <- struct{}{}:
+		default:
+			c.Close()
+			continue
+		}
+		go func() {
+			defer func() { <-slots }()
+			defer c.Close()
+			c.SetDeadline(time.Now().Add(15 * time.Second))
+			tls.Server(c, cfg).Handshake()
+		}()
 	}
 }
 

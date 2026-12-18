@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
@@ -12,8 +13,11 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"golang.org/x/crypto/acme"
 
 	"app/internal/relay"
 )
@@ -142,4 +146,70 @@ func TestOldRoutesHTTP(t *testing.T) {
 		return
 	}
 	t.Fatal("não conseguiu comparar respostas no mesmo segundo")
+}
+
+// A porta de --acme-listen só completa o handshake do desafio do Let's
+// Encrypt; um cliente normal (browser, hub, sem ALPN) é recusado sem que se
+// peça certificado nenhum, e a porta não serve nada.
+func TestACMEOnlyPort(t *testing.T) {
+	cert, _, err := selfSigned(t.TempDir(), "relay.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var asked []string
+	var mu sync.Mutex
+	cfg := acmeOnlyConfig(func(h *tls.ClientHelloInfo) (*tls.Certificate, error) {
+		mu.Lock()
+		asked = append(asked, h.ServerName)
+		mu.Unlock()
+		return &cert, nil
+	})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go serveACMEOnly(ln, cfg)
+	dialVersion := func(maxVersion uint16, protos ...string) (*tls.Conn, error) {
+		d := &tls.Dialer{NetDialer: &net.Dialer{Timeout: 5 * time.Second},
+			Config: &tls.Config{InsecureSkipVerify: true, ServerName: "relay.test", NextProtos: protos,
+				MinVersion: tls.VersionTLS10, MaxVersion: maxVersion}}
+		c, err := d.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			return nil, err
+		}
+		return c.(*tls.Conn), nil
+	}
+	dial := func(protos ...string) (*tls.Conn, error) { return dialVersion(tls.VersionTLS13, protos...) }
+	// Abaixo do TLS 1.2 nem o desafio passa.
+	if c, err := dialVersion(tls.VersionTLS11, acme.ALPNProto); err == nil {
+		c.Close()
+		t.Fatal("aceitou TLS 1.1")
+	}
+	c, err := dial(acme.ALPNProto)
+	if err != nil {
+		t.Fatalf("desafio recusado: %v", err)
+	}
+	if got := c.ConnectionState().NegotiatedProtocol; got != acme.ALPNProto {
+		t.Fatalf("protocolo %q", got)
+	}
+	// Depois do handshake o relay fecha: não há mais nada nesta porta.
+	c.SetDeadline(time.Now().Add(5 * time.Second))
+	n, err := c.Read(make([]byte, 1))
+	var timeout net.Error
+	if n != 0 || err == nil || (errors.As(err, &timeout) && timeout.Timeout()) {
+		t.Fatalf("a porta não fechou depois do handshake: %d %v", n, err)
+	}
+	c.Close()
+	for _, protos := range [][]string{nil, {"h2", "http/1.1"}, {"http/1.1"}, {acme.ALPNProto, "h2"}, {"h2", acme.ALPNProto}} {
+		if c, err := dial(protos...); err == nil {
+			c.Close()
+			t.Fatalf("cliente normal aceite (%v)", protos)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(asked) != 1 || asked[0] != "relay.test" {
+		t.Fatalf("certificados pedidos: %v", asked)
+	}
 }

@@ -81,6 +81,8 @@ type mcpServer struct {
 // mcpSession liga um turno do Claude ao agent que o pediu, ou, com local, à
 // pasta de artefactos do projeto no hub.
 type mcpSession struct {
+	changes *fileLog
+
 	tools json.RawMessage // lista de ferramentas tal como o agent a devolveu
 	local *tools.Set      // ferramentas servidas pelo próprio hub (sem agent)
 	codex *codexRunner    // a ferramenta que lança agentes do Codex (ver codex.go)
@@ -194,7 +196,7 @@ func (s *mcpSession) await(ctx context.Context) (*link.Conn, string, bool) {
 func (s *mcpSession) invoke(ctx context.Context, name string, args json.RawMessage) (string, bool) {
 	lc, scope := s.target()
 	if !s.patient || lc == nil {
-		return callAgentTool(ctx, lc, scope, name, args)
+		return invokeTracked(ctx, lc, scope, name, args, s.changes)
 	}
 	if linkDown(lc) {
 		var ok bool
@@ -202,7 +204,7 @@ func (s *mcpSession) invoke(ctx context.Context, name string, args json.RawMessa
 			return toolOffline, true
 		}
 	}
-	text, isErr := callAgentTool(ctx, lc, scope, name, args)
+	text, isErr := invokeTracked(ctx, lc, scope, name, args, s.changes)
 	if isErr && linkDown(lc) && ctx.Err() == nil {
 		if _, _, ok := s.await(ctx); ok {
 			return toolDropped, true
@@ -418,6 +420,9 @@ func (m *mcpServer) handle(ctx context.Context, sess *mcpSession, req rpcRequest
 			text, isErr = sess.invoke(ctx, p.Name, p.Arguments)
 		case hubFileTools[p.Name]:
 			text, isErr = sess.local.Invoke(ctx, p.Name, p.Arguments)
+			if !isErr {
+				sess.changes.tool(p.Name, text, "", false, time.Time{})
+			}
 		default:
 			text, isErr = fmt.Sprintf("error: unknown tool %q", p.Name), true
 		}
@@ -442,11 +447,16 @@ type ToolCall struct {
 
 // ToolResult é a resposta do agent a tool.invoke.
 type ToolResult struct {
+	Host    string `json:"host,omitempty"`
 	Text    string `json:"text"`
 	IsError bool   `json:"is_error"`
 }
 
 func callAgentTool(ctx context.Context, lc *link.Conn, scope, name string, args json.RawMessage) (string, bool) {
+	return invokeTracked(ctx, lc, scope, name, args, nil)
+}
+
+func invokeTracked(ctx context.Context, lc *link.Conn, scope, name string, args json.RawMessage, changes *fileLog) (string, bool) {
 	if lc == nil {
 		return "error: COMPILOT is not connected to the hub right now, so the remote machine cannot be reached", true
 	}
@@ -460,6 +470,9 @@ func callAgentTool(ctx context.Context, lc *link.Conn, scope, name string, args 
 	var res ToolResult
 	if err := json.Unmarshal(out, &res); err != nil {
 		return "error: unreadable answer from the remote machine", true
+	}
+	if !res.IsError {
+		changes.tool(name, res.Text, res.Host, true, time.Time{})
 	}
 	return res.Text, res.IsError
 }
@@ -556,6 +569,10 @@ func (m *mcpServer) mcpArgs(tt turnTools) (args []string, cleanup func(), err er
 	var allowed []string
 	var prompt string
 	var remote *mcpSession // as ferramentas do agent, se as houver
+	var changes *fileLog
+	if tt.session != nil {
+		changes = tt.session.changes
+	}
 	copies := copyGuidance(tt.names, tt.files, "mcp__"+MCPServerName+"__")
 	if len(tt.names) > 0 {
 		sess := tt.session
@@ -603,7 +620,7 @@ func (m *mcpServer) mcpArgs(tt turnTools) (args []string, cleanup func(), err er
 		}
 		set.Write = true
 		specs := hubSpecs(set)
-		bridge(HubServerName, &mcpSession{tools: specs, local: set})
+		bridge(HubServerName, &mcpSession{tools: specs, local: set, changes: changes})
 		for _, n := range toolNames(specs) {
 			allowed = append(allowed, "mcp__"+HubServerName+"__"+n)
 		}
@@ -630,7 +647,7 @@ func (m *mcpServer) mcpArgs(tt turnTools) (args []string, cleanup func(), err er
 
 	if tt.codex != nil {
 		bridge(AgentsServerName, &mcpSession{tools: codexSpec(tt.codexModels, tt.codex.Model),
-			codex: &codexRunner{cli: *tt.codex, models: tt.codexModels, mcp: m, remote: remote, emit: tt.emit, log: m.log, open: tt.codexOpen, dir: tt.codexDir, mem: agentMem(tt.session)}})
+			codex: &codexRunner{cli: *tt.codex, models: tt.codexModels, mcp: m, remote: remote, emit: tt.emit, log: m.log, open: tt.codexOpen, dir: tt.codexDir, mem: agentMem(tt.session), changes: changes}})
 		allowed = append(allowed, "mcp__"+AgentsServerName+"__"+CodexToolName)
 		prompt += codexGuidance()
 	}

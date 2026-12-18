@@ -278,6 +278,7 @@ func (h *Hub) ServeConn(c net.Conn) {
 	lc.Handle("project.create", with(h.projectCreate))
 	lc.Handle("session.list", with(h.sessionList))
 	lc.Handle("session.history", with(h.sessionHistory))
+	lc.Handle("session.files", with(h.sessionFiles))
 	lc.Handle("session.delete", with(h.sessionDelete))
 	lc.Handle("session.rename", with(h.sessionRename))
 	lc.Handle("session.move", with(h.sessionMove))
@@ -638,6 +639,7 @@ func (h *Hub) sessionDelete(inst string, data []byte) ([]byte, error) {
 	h.mu.Lock()
 	delete(h.finished, s.ID)
 	h.mu.Unlock()
+	h.forgetFiles(s.ID)
 	h.dropShares(s.ID)
 	removeTranscript(p.Dir, s.ID)
 	if s.Engine == EngineCodex {
@@ -698,6 +700,7 @@ func (h *Hub) projectDelete(inst string, data []byte) ([]byte, error) {
 		return nil, err
 	}
 	for _, s := range sessions {
+		h.forgetFiles(s.ID)
 		h.dropShares(s.ID)
 		removeTranscript(p.Dir, s.ID)
 		if s.Engine == EngineCodex {
@@ -964,6 +967,7 @@ func (h *Hub) chat(ctx context.Context, lc *link.Conn, inst string, req ChatRequ
 			forkAt = len(before)
 		}
 	}
+	sess.changes = h.trackFiles(p, t.SessionID, EngineClaude, req.Fork)
 	sess.mem = h.chatMemory(p, memID, EngineClaude, req, t.PermissionMode, initial)
 	if req.by != "" {
 		sess.mem.taint(guestOf(req), "")
@@ -998,6 +1002,7 @@ func (h *Hub) chat(ctx context.Context, lc *link.Conn, inst string, req ChatRequ
 		start := time.Now()
 		watch := &artifactWatcher{cache: h.arts, dir: t.Dir, log: h.cfg.Log.Printf}
 		res, err := h.cfg.Backend.Run(tctx, t, func(ev []byte) {
+			sess.changes.claude(ev, false)
 			watch.see(ev)
 			h.accounts.seeClaude(ev)
 			run.emit(ev)
@@ -1024,6 +1029,7 @@ func (h *Hub) chat(ctx context.Context, lc *link.Conn, inst string, req ChatRequ
 		if req.Fork && res.SessionID != existing.ID && h.cfg.Memory != nil && h.hadGuest(inst, *existing) {
 			h.guestWrote(inst, res.SessionID, false)
 		}
+		sess.changes.finish(res.SessionID)
 		if err := h.cfg.Store.TouchSessionPrefixed(res.SessionID, p.ID, req.Prompt, req.TitlePrefix); err != nil {
 			h.cfg.Log.Printf("gravar índice: %v", err)
 		} else if newSession && memID != res.SessionID {

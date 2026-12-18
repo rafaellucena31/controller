@@ -266,6 +266,8 @@ func codexGuidance() string {
 // servidor MCP (para dar ao Codex as ferramentas remotas), a sessão dessas
 // ferramentas e por onde seguem os eventos para o COMPILOT.
 type codexRunner struct {
+	changes *fileLog
+
 	cli    CodexCLI
 	models []CodexModel // o catálogo, para validar o que o Claude escolhe
 	mcp    *mcpServer
@@ -367,7 +369,7 @@ func (r *codexRunner) check(in codexCall) string {
 }
 
 func (r *codexRunner) exec(ctx context.Context, in codexCall, st *codexState) (string, error) {
-	x := codexExec{Dir: r.dir, Open: r.open, Ephemeral: true, Model: in.Model, Effort: in.Effort, Remote: r.remote, Memory: r.mem}
+	x := codexExec{Dir: r.dir, Open: r.open, Ephemeral: true, Model: in.Model, Effort: in.Effort, Remote: r.remote, Memory: r.mem, changes: r.changes}
 	if !x.Open || x.Dir == "" {
 		// Uma pasta vazia só para este agente: o Codex não vê nada do hub.
 		tmp, err := os.MkdirTemp("", "compilot-codex-*")
@@ -409,6 +411,8 @@ func (r *codexRunner) exec(ctx context.Context, in codexCall, st *codexState) (s
 // codexExec é uma execução de `codex exec`: um agente ou um pedido de uma
 // conversa.
 type codexExec struct {
+	changes *fileLog
+
 	Dir    string // pasta de trabalho
 	Thread string // retoma esta conversa do Codex; vazio = uma nova
 	// Ephemeral: a execução não fica no histórico do Codex (um agente).
@@ -544,6 +548,11 @@ func (c CodexCLI) exec(ctx context.Context, m *mcpServer, x codexExec, onLine fu
 	for {
 		line, rerr := rd.ReadBytes('\n')
 		if line = bytes.TrimSpace(line); len(line) > 0 {
+			if x.Ephemeral {
+				x.changes.codex(line, "agent")
+			} else {
+				x.changes.codex(line, "codex")
+			}
 			onLine(line)
 		}
 		if rerr != nil {

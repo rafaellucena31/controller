@@ -17,6 +17,7 @@ import { PlansView } from './plans';
 import { moveInLists, patchSession, restoreExpanded, shortPath, unlistedChats, withExpanded, type ProjectSessions } from './projects';
 import { playNotifySound } from './sound';
 import './styles.css';
+import { FilesButton, FilesPanel } from './files';
 
 declare global {
   interface Window {
@@ -1464,6 +1465,7 @@ function App() {
     }
   }, [expanded]);
   const [sessionId, setSessionId] = useState<string | null>(null);
+  const [filesSession, setFilesSession] = useState<string | null>(null);
   const [draftKey, setDraftKey] = useState(newKey); // conversa nova (ou fork) ainda sem id no hub
   const [loadingHistory, setLoadingHistory] = useState(false);
   // Cada conversa guarda as suas mensagens, se tem um pedido a correr e a fila.
@@ -3131,6 +3133,8 @@ function App() {
                     <IconPencil />
                   </button>
                 )}
+                {sessionId && !forkOf && <FilesButton key={sessionId} session={sessionId} connected={connected && !settings?.locked}
+                  active={busy || !!current?.remoteUrl} open={() => setFilesSession(sessionId)} />}
                 {session && !forkOf && projects.length > 1 && (
                   <span className="move-wrap">
                     <button
@@ -3319,6 +3323,7 @@ function App() {
       {showCowork && client && session && cowork && (
         <CoworkDialog client={client} session={session.id} title={session.title} list={cowork} owner={shareOwner(session)} onClose={() => setShowCowork(false)} note={note} fail={fail} />
       )}
+      {filesSession && <FilesPanel session={filesSession} connected={connected} active={busy || !!current?.remoteUrl} locked={!!settings?.locked} close={() => setFilesSession(null)} />}
       {settings?.locked && <LockScreen api={api} settings={settings} onUnlocked={setSettings} />}
     </div>
   );

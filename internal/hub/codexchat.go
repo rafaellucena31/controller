@@ -277,8 +277,10 @@ func (h *Hub) codexChat(ctx context.Context, lc *link.Conn, inst string, p Proje
 		h.endRun(run, nil, err)
 		return nil, err
 	}
+	x.changes = h.trackFiles(p, id, EngineCodex, false)
 	if list, n := agentTools(tctx, lc, req.Scope, files != nil); len(n) > 0 {
 		sess := &mcpSession{tools: list, files: files, patient: req.Detach, wait: req.wait}
+		sess.changes = x.changes
 		sess.retarget(lc, req.Scope)
 		x.Remote, names = sess, n
 		run.tools, run.write = sess, hasName(n, "write_file")

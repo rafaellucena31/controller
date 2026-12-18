@@ -181,6 +181,9 @@ func (t Target) registerTools(lc *link.Conn) {
 		res := hub.ToolResult{Text: "no tools are available on this machine", IsError: true}
 		if set := t.toolSet(call.Scope); set != nil {
 			res.Text, res.IsError = set.Invoke(ctx, call.Name, call.Arguments)
+			if !res.IsError && (call.Name == "write_file" || call.Name == "edit_file") {
+				res.Host, _ = os.Hostname()
+			}
 		} else if call.Scope != "" {
 			res.Text = "the permission for this request has ended"
 		}
@@ -349,12 +352,33 @@ type nopWriter struct{}
 func (nopWriter) Write(p []byte) (int, error) { return len(p), nil }
 
 func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path != "/ui" {
+	if r.URL.Path != "/ui" && r.URL.Path != "/ui/files" {
 		http.NotFound(w, r)
 		return
 	}
 	if subtle.ConstantTimeCompare([]byte(r.URL.Query().Get("token")), []byte(s.token)) != 1 {
 		http.Error(w, "não autorizado", http.StatusUnauthorized)
+		return
+	}
+	// O processo principal pede a lista diretamente, sem confiar em
+	// caminhos indicados pela página nem precisar de outro WebSocket.
+	if r.URL.Path == "/ui/files" {
+		s.mu.Lock()
+		lc := s.lc
+		s.mu.Unlock()
+		if lc == nil {
+			http.Error(w, "Sem ligação ao hub.", http.StatusServiceUnavailable)
+			return
+		}
+		params, _ := json.Marshal(map[string]any{"session": r.URL.Query().Get("session"), "details": r.URL.Query().Get("details") == "1"})
+		out, err := lc.Call(r.Context(), "session.files", params, nil)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Write(out)
 		return
 	}
 	// O token é a autenticação; a origem de uma app Electron (file://) não

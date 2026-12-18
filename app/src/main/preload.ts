@@ -8,6 +8,11 @@ function subscribe<T>(channel: string, cb: (v: T) => void): () => void {
 }
 
 const api: CompilotApi = {
+  sessionFiles: (session, details) => ipcRenderer.invoke('files:list', session, details),
+  fileInfo: (session, path) => ipcRenderer.invoke('files:info', session, path),
+  fileOpen: (session, path) => ipcRenderer.invoke('files:open', session, path),
+  fileSave: (session, path, data) => ipcRenderer.invoke('files:save', session, path, data),
+  fileShow: (session, path) => ipcRenderer.invoke('files:show', session, path),
   getSettings: () => ipcRenderer.invoke('settings:get'),
   envList: () => ipcRenderer.invoke('env:list'),
   envReveal: (scope, name) => ipcRenderer.invoke('env:reveal', scope, name),

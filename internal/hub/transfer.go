@@ -176,6 +176,7 @@ func (s *mcpSession) copyTool(ctx context.Context, name string, raw json.RawMess
 	if err != nil {
 		return "error: " + err.Error(), true
 	}
+	s.changes.copied(out, name == tools.UploadTool)
 	return fmt.Sprintf("copied and verified\nfrom: %s (%s)\nto: %s (%s)\nsize: %d bytes\nsha256: %s", in.Path, src.name, out.Path, dst.name, out.Size, out.SHA256), false
 }
 

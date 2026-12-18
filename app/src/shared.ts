@@ -231,7 +231,41 @@ export interface EnvVar {
   length: number;
 }
 
+export interface ConversationFile {
+  path: string;
+  machine: 'hub' | 'compilot';
+  host: string;
+  instance?: string;
+  action: 'created' | 'modified' | 'deleted';
+  first: string;
+  last: string;
+  count: number;
+  engine: 'claude' | 'codex' | 'agent';
+  local: boolean;
+  info?: FileInfo;
+}
+
+export interface FileInfo {
+  kind: 'text' | 'binary' | 'large' | 'missing' | 'unavailable';
+  size?: number;
+  /** branch vazio = HEAD destacado; commit vazio = ramo ainda sem commits. */
+  repo?: { name: string; branch: string; commit: string };
+}
+
+export interface FileText {
+  text: string;
+  bom: boolean;
+  eol: '\n' | '\r\n';
+  mixed?: string;
+  version: string;
+}
+
 export interface CompilotApi {
+  sessionFiles(session: string, details?: boolean): Promise<ConversationFile[]>;
+  fileInfo(session: string, path: string): Promise<FileInfo>;
+  fileOpen(session: string, path: string): Promise<FileText>;
+  fileSave(session: string, path: string, data: FileText): Promise<{ version: string; conflict: boolean }>;
+  fileShow(session: string, path: string): Promise<void>;
   getSettings(): Promise<PublicSettings>;
   /** Variáveis de ambiente desta máquina (do utilizador e do sistema), sem os valores. */
   envList(): Promise<EnvVar[]>;

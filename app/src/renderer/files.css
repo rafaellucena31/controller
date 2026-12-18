@@ -1,0 +1,98 @@
+button.files-button { flex: none; padding: 3px 8px; font-size: 12px; }
+.files-panel {
+  width: min(94vw, 1500px);
+  height: 88vh;
+  padding: 0;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  color: var(--text);
+  box-shadow: 0 16px 70px #0008;
+}
+.files-panel[open], .files-body aside, .files-body section {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+}
+.files-panel::backdrop { background: #07090dc4; }
+.files-top, .files-filters {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--line);
+}
+.files-top strong { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.files-panel small, .files-panel p { color: var(--muted); }
+.files-panel p { margin: auto; padding: 18px; text-align: center; }
+.files-panel [role="alert"] { color: var(--warn); padding: 8px 14px; overflow-wrap: anywhere; }
+.files-body {
+  display: grid;
+  grid-template-columns: clamp(264px, 30%, 380px) 1fr;
+  min-height: 0;
+  flex: 1;
+}
+.files-body aside { border-right: 1px solid var(--line); }
+.files-body section { background: var(--bg); }
+.files-list { overflow: auto; }
+.files-filters button { flex: 1; padding: 5px 3px; font-size: 12px; }
+.files-filters button[aria-pressed=false] { background: var(--panel-2); color: var(--text); }
+.files-row { border-bottom: 1px solid var(--line); padding-bottom: 8px; }
+.files-row.selected { background: var(--panel-2); box-shadow: inset 3px 0 var(--accent); }
+.files-row button.files-entry {
+  display: block;
+  background: transparent;
+  width: 100%;
+  border: 0;
+  padding: 10px 15px 2px;
+  color: var(--text);
+  text-align: left;
+  font-weight: normal;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  opacity: 1;
+}
+.files-entry small, .files-entry > span:not(.files-tags) { display: block; }
+.files-entry:disabled { cursor: default; }
+.files-entry:not(:disabled):hover strong, .files-link:hover { text-decoration: underline; }
+/* Repositório, branch, commit e a ligação para a pasta, cada um com o seu ícone. */
+.files-repo {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  padding: 4px 15px 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+.files-repo > * { display: inline-flex; align-items: center; gap: 4px; min-width: 0; overflow-wrap: anywhere; }
+.files-repo code { font-family: Consolas, monospace; font-size: 12px; }
+.files-row .files-repo button.files-link {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: normal;
+}
+.files-folder {
+  display: block;
+  font-size: 12px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.files-tags { display: flex; gap: 8px; flex-wrap: wrap; font-size: 12px; margin: 4px 0; }
+.files-tags .created { color: var(--ok); }
+.files-tags .modified { color: var(--accent); }
+.files-tags .deleted { color: var(--bad); }
+.files-editor { flex: 1; min-height: 0; }
+.files-editor .cm-editor { height: 100%; font-size: 13px; }
+.files-editor .cm-scroller { overflow: auto; font-family: Consolas, monospace; }
+.files-editor .cm-editor.cm-focused { outline: none; }
+@media (max-width: 740px) {
+  .files-body { grid-template-columns: 1fr; grid-template-rows: 36% 1fr; }
+  .files-body aside { border-bottom: 1px solid var(--line); }
+}

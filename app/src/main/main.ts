@@ -13,6 +13,7 @@ import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { initPinned, stopPinned, syncPinned, taskbarIcon } from './pinned';
 import { deleteEnv, listEnv, revealEnv, setEnv } from './envvars';
+import { confirmFileClose, registerFiles } from './files-ipc';
 import { browserSettingsChanged, browserTitleChanged, initBrowser, openBrowser, stopBrowser } from './browser';
 import { hubAddressError, ICON_PRESETS, LOCK_BACKGROUNDS, NOTIFY_SOUNDS, type AgentState, type AppearanceInfo, type ArtifactPayload, type CopilotInfo, type Executor, type HubMode, type LockImage, type PublicSettings, type SettingsPatch, type UnlockResult } from '../shared';
 
@@ -869,6 +870,7 @@ function createWindow(): void {
   win.removeMenu();
   // O título é o das Definições, não o <title> da página.
   win.on('page-title-updated', (e) => e.preventDefault());
+  confirmFileClose(win);
   win.show();
   win.loadFile(join(__dirname, 'index.html'));
   // Ligações nas respostas do Claude (artefactos incluídos) abrem no browser
@@ -951,6 +953,7 @@ if (!app.requestSingleInstanceLock()) {
     const unlocked = () => {
       if (settings.locked) throw new Error('O COMPILOT está bloqueado.');
     };
+    registerFiles(unlocked, () => agentState, () => settings.instanceId);
     ipcMain.handle('env:list', () => (unlocked(), listEnv()));
     ipcMain.handle('env:reveal', (_e, scope: string, name: string) => (unlocked(), revealEnv(scope, name)));
     ipcMain.handle('env:set', (_e, name: string, value: string) => (unlocked(), setEnv(name, value)));

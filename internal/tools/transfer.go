@@ -58,6 +58,9 @@ type TransferArgs struct {
 
 // TransferResult é o que elas devolvem, em JSON no texto do resultado.
 type TransferResult struct {
+	Host     string `json:"host,omitempty"`
+	Replaced bool   `json:"replaced,omitempty"`
+
 	Path   string `json:"path,omitempty"` // caminho real
 	Size   int64  `json:"size,omitempty"`
 	SHA256 string `json:"sha256,omitempty"`
@@ -329,6 +332,7 @@ func transferCommit(a TransferArgs, dst, tmp string) (TransferResult, error) {
 		return none, err
 	}
 	done := TransferResult{Path: dst, Size: size, SHA256: sum}
+	done.Host, _ = os.Hostname()
 	if !a.Overwrite {
 		// Link falha se o destino tiver aparecido entretanto (outra cópia em
 		// paralelo); Rename substituía-o. Nem todos os discos têm ligações.
@@ -339,6 +343,7 @@ func transferCommit(a TransferArgs, dst, tmp string) (TransferResult, error) {
 			return none, errExists(dst)
 		}
 	} else if st, err := os.Stat(dst); err == nil {
+		done.Replaced = true
 		os.Chmod(tmp, st.Mode().Perm())
 	}
 	if err := retryBusy(func() error { return os.Rename(tmp, dst) }); err != nil {

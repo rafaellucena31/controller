@@ -47,14 +47,26 @@ func (h *Hub) registerMemory(lc *link.Conn, with func(fn func(string, []byte) ([
 	lc.Handle("memory.correct", with(h.memCorrect))
 	lc.Handle("memory.config.get", with(h.memConfigGet))
 	lc.Handle("memory.config.set", with(h.memConfigSet))
-	lc.Handle("memory.conn.list", with(h.memConnList))
-	lc.Handle("memory.conn.preview", with(h.memConnPreview))
-	lc.Handle("memory.conn.create", with(h.memConnCreate))
-	lc.Handle("memory.conn.sync", with(h.memConnSync))
-	lc.Handle("memory.conn.revoke", with(h.memConnRevoke))
-	lc.Handle("memory.conn.delete", with(h.memConnDelete))
-	lc.Handle("memory.conn.held", with(h.memConnHeld))
-	lc.Handle("memory.conn.allow", with(h.memConnAllow))
+	lc.Handle("memory.relay.get", with(h.memRelayGet))
+	lc.Handle("memory.relay.set", with(h.memRelaySet))
+	conn := func(fn func(string, []byte) ([]byte, error)) link.Handler {
+		return with(func(inst string, data []byte) ([]byte, error) {
+			h.relayMu.RLock()
+			defer h.relayMu.RUnlock()
+			if err := h.relayReadyLocked(); err != nil {
+				return nil, err
+			}
+			return fn(inst, data)
+		})
+	}
+	lc.Handle("memory.conn.list", conn(h.memConnList))
+	lc.Handle("memory.conn.preview", conn(h.memConnPreview))
+	lc.Handle("memory.conn.create", conn(h.memConnCreate))
+	lc.Handle("memory.conn.sync", conn(h.memConnSync))
+	lc.Handle("memory.conn.revoke", conn(h.memConnRevoke))
+	lc.Handle("memory.conn.delete", conn(h.memConnDelete))
+	lc.Handle("memory.conn.held", conn(h.memConnHeld))
+	lc.Handle("memory.conn.allow", conn(h.memConnAllow))
 	lc.Handle("memory.ext.probe", with(h.memExtProbe))
 	lc.Handle("memory.ext.add", with(h.memExtAdd))
 	lc.Handle("memory.ext.list", with(h.memExtList))

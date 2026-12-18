@@ -10,6 +10,7 @@ import { IconLock, LockScreen, lockBackgroundStyle, lockImageUrl } from './lock'
 import { EnvView } from './envvars';
 import { AssessmentView } from './assessment';
 import { MemoryAutoSettings } from './memauto';
+import { MemoryRelaySettings } from './memrelay';
 import { MemoryLinks, MemoryView } from './memory';
 import { PlansView } from './plans';
 import { playNotifySound } from './sound';
@@ -612,12 +613,13 @@ function Composer(p: {
 // ---------------------------------------------------------------- definições
 
 /** As secções das Definições: as de formulário partilham o «Guardar»; as outras são módulos. */
-export type SettingsSection = 'ligacao' | 'conversas' | 'memoria' | 'memauto' | 'variaveis' | 'assessment' | 'planos' | 'seguranca' | 'aparencia' | 'atividade';
+export type SettingsSection = 'ligacao' | 'conversas' | 'memoria' | 'memauto' | 'memrelay' | 'variaveis' | 'assessment' | 'planos' | 'seguranca' | 'aparencia' | 'atividade';
 const SECTIONS: { key: SettingsSection; label: string; form: boolean }[] = [
   { key: 'ligacao', label: 'Ligação', form: true },
   { key: 'conversas', label: 'Conversas', form: true },
   { key: 'memoria', label: 'Memória', form: false },
   { key: 'memauto', label: 'Memória automática', form: true },
+  { key: 'memrelay', label: 'Relay das memórias', form: false },
   { key: 'variaveis', label: 'Variáveis de ambiente', form: false },
   { key: 'assessment', label: 'Assessment', form: false },
   { key: 'planos', label: 'Planos', form: false },
@@ -863,7 +865,10 @@ function SettingsPage(props: {
           ← Voltar às conversas
         </button>
       </nav>
-      <div className={'settings-content' + (isForm ? '' : ' live')}>
+      <div className={'settings-content' + (isForm || show('memrelay') ? '' : ' live')}>
+        {show('memrelay') && (props.connected && props.client
+          ? <MemoryRelaySettings client={props.client} />
+          : <p className="hint">Liga-te ao hub para configurar o relay das memórias.</p>)}
         {!isForm && props.live[sec]}
         {/* O formulário fica montado nas outras secções, para não se perder o que ainda não foi guardado. */}
         <form className="modal settings-form" onSubmit={submit} onChange={() => setSaved(false)} hidden={!isForm}>
@@ -1210,7 +1215,7 @@ function SettingsPage(props: {
           {error ? (
             <span className="hint warn" role="alert">{error}</span>
           ) : (
-            <span className="hint">{saved ? 'Guardado.' : 'O «Guardar» vale para todas as secções. Mudar a ligação, o relay, a instância, os segredos ou o modo administração reinicia o agent e desliga do hub.'}</span>
+            <span className="hint">{saved ? 'Guardado.' : 'O relay das memórias guarda-se à parte. Mudar a ligação, o relay das salas, a instância, os segredos ou o modo administração reinicia o agent e desliga do hub.'}</span>
           )}
           <button type="submit" disabled={saving}>
             {saving ? 'A guardar…' : 'Guardar'}
@@ -2895,7 +2900,7 @@ function App() {
             <SettingsPage
               section={settingsAt}
               onSection={setSettingsAt}
-              hidden={memEnabled ? [] : ['memoria', 'assessment']}
+              hidden={memEnabled ? [] : ['memoria', 'memrelay', 'assessment']}
               pending={memPending}
               adminControl={adminControl}
               settings={settings}

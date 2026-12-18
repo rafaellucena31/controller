@@ -20,12 +20,11 @@ import (
 	"app/internal/relay"
 )
 
-// MemRelay é o relay onde o hub cria os conectores novos (o mesmo das salas).
-// Cada conector guarda o seu e continua a publicar lá, mesmo que o hub mude.
+// MemRelay dá acesso ao túnel da memória.
 type MemRelay struct {
-	URL   string // wss://host (o do hub)
-	Token string // token do relay: só para registar
-	Pin   string
+	URL   string `json:"url"`
+	Token string `json:"token"`
+	Pin   string `json:"pin"`
 }
 
 var errNoMemRelay = errors.New("este hub não está ligado a um relay: a partilha da memória precisa de um")
@@ -166,8 +165,8 @@ func (h *Hub) memConnPreview(inst string, data []byte) ([]byte, error) {
 		return nil, err
 	}
 	resp := map[string]any{"items": items, "future": sc.All}
-	if h.cfg.MemRelay != nil {
-		if c, err := h.memClient(h.cfg.MemRelay.URL, h.cfg.MemRelay.Pin); err == nil {
+	if r := h.memoryRelayLocked(); r != nil {
+		if c, err := relay.MemClientFor(r.URL, r.Pin, r.Token); err == nil {
 			resp["relay"] = c.Base()
 		}
 	}
@@ -179,6 +178,7 @@ type connView struct {
 	ID       string        `json:"id"`
 	Name     string        `json:"name"`
 	Relay    string        `json:"relay"`
+	Pin      string        `json:"pin,omitempty"`
 	All      bool          `json:"all"`
 	Projects []connProject `json:"projects"`
 	Company  bool          `json:"company"`
@@ -209,7 +209,7 @@ type connProject struct {
 }
 
 func (h *Hub) connView(inst string, c memory.Connector) connView {
-	v := connView{ID: c.ID, Name: c.Name, Relay: c.Relay, All: c.All, Company: c.Company,
+	v := connView{ID: c.ID, Name: c.Name, Relay: c.Relay, Pin: c.Pin, All: c.All, Company: c.Company,
 		Created: c.Created, State: c.State, Seq: c.Seq, Error: c.Error, Projects: []connProject{},
 		Published: c.Published, Checked: c.Checked, Sent: []connSentP{}, Pending: c.Pending != nil, Halted: c.Halt != "", Allowed: len(c.Allow)}
 	for _, b := range c.Blobs {
@@ -378,7 +378,8 @@ func (h *Hub) memConnCreate(inst string, data []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if h.cfg.MemRelay == nil {
+	r := h.memoryRelayLocked()
+	if r == nil {
 		return nil, errNoMemRelay
 	}
 	cs, err := h.cfg.Memory.Connectors(inst)
@@ -394,7 +395,7 @@ func (h *Hub) memConnCreate(inst string, data []byte) ([]byte, error) {
 	if live >= memory.MaxConnectors {
 		return nil, memory.ErrConnLimit // o AddConnector volta a contar; isto evita ir ao relay
 	}
-	client, err := h.memClient(h.cfg.MemRelay.URL, h.cfg.MemRelay.Pin)
+	client, err := relay.MemClientFor(r.URL, r.Pin, r.Token)
 	if err != nil {
 		return nil, err
 	}
@@ -417,7 +418,7 @@ func (h *Hub) memConnCreate(inst string, data []byte) ([]byte, error) {
 	id, secret, write := memshare.NewID(), memshare.NewSecret(), memshare.NewToken()
 	keys := memshare.DeriveKeys(req.Password, secret)
 	c := memory.Connector{
-		ID: id, Name: req.Name, Instance: inst, Relay: client.Base(), Pin: normPin(h.cfg.MemRelay.Pin),
+		ID: id, Name: req.Name, Instance: inst, Relay: client.Base(), Pin: normPin(r.Pin),
 		EncKey: hex.EncodeToString(keys.Enc[:]), ReadHash: memshare.TokenHash(keys.Read[:]), WriteToken: hex.EncodeToString(write),
 		All: sc.All, Projects: sc.Projects, Company: sc.Company, State: memory.ConnRegistering,
 	}
@@ -429,7 +430,7 @@ func (h *Hub) memConnCreate(inst string, data []byte) ([]byte, error) {
 	}
 	link := memshare.Link{Relay: client.Base(), ID: id, Secret: secret, Pin: c.Pin}.String()
 
-	res, st, rerr := connRegister(ctx, client, h.cfg.MemRelay.Token, c)
+	res, st, rerr := connRegister(ctx, client, r.Token, c)
 	warning := ""
 	refuse := func(why string) ([]byte, error) {
 		if err := h.cfg.Memory.RemoveRegistering(inst, id); err != nil {

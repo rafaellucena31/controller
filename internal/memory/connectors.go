@@ -49,7 +49,7 @@ type Connector struct {
 	Name     string `json:"name"`
 	Instance string `json:"instance"` // o código da instância (a pasta só tem o hash)
 
-	// O relay onde o conector nasceu e onde continua a publicar.
+	// O relay da publicação atual. Só MoveConnector o pode mudar.
 	Relay string `json:"relay"` // https://host[:porta]
 	Pin   string `json:"pin,omitempty"`
 
@@ -301,6 +301,39 @@ func (s *Store) UpdateConnector(inst, id string, fn func(*Connector) error) (Con
 		}
 		if err := c.check(); err != nil {
 			return old, err
+		}
+		cs[i] = c
+		return c, s.saveConnsLocked(key, cs)
+	}
+	return Connector{}, ErrNoConnector
+}
+
+// MoveConnector instala um registo já confirmado no destino. Não reutiliza
+// blobs nem confirmações de outro relay. Repetir depois de uma falha não
+// apaga uma publicação já feita no destino.
+func (s *Store) MoveConnector(inst, id, addr, pin string, seq uint64) (Connector, error) {
+	key, unlock, err := s.lock(inst)
+	if err != nil {
+		return Connector{}, err
+	}
+	defer unlock()
+	cs, err := s.connsLocked(key)
+	if err != nil {
+		return Connector{}, err
+	}
+	for i, c := range cs {
+		if c.ID != id || !mine(key, c) || c.State == ConnRevoking || c.State == ConnRevoked {
+			continue
+		}
+		if c.Relay == addr && c.Pin == pin {
+			return c, nil
+		}
+		c.Relay, c.Pin, c.Seq = addr, pin, max(c.Seq, seq)
+		c.State, c.Error, c.Halt = ConnRegistered, "", ""
+		c.Sum, c.Hash, c.Blobs, c.Pending = "", "", nil, nil
+		c.Published, c.Checked = time.Time{}, time.Time{}
+		if err := c.check(); err != nil {
+			return Connector{}, err
 		}
 		cs[i] = c
 		return c, s.saveConnsLocked(key, cs)

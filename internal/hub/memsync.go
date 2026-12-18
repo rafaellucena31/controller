@@ -61,11 +61,11 @@ var (
 	// errConnStop: o conector parou (revogado, ou o relay recusou o token de
 	// escrita). Só «Sincronizar agora» volta a tentar.
 	errConnStop = errors.New("conector parado")
-	// errRelayToken: o relay recusou o token do relay deste hub. Até o hub
-	// reiniciar (com outro token), nenhum registo se tenta, nem na criação:
+	// errRelayToken: o relay recusou o token do relay deste hub. Até mudar
+	// a configuração ou reiniciar, nenhum registo se tenta, nem na criação:
 	// cada tentativa conta no limitador do relay.
 	errRelayToken    = errors.New("o relay recusou o token do relay deste hub")
-	errRelayTokenFix = errors.New("o relay recusou o token do relay deste hub; corrige-o e reinicia o hub")
+	errRelayTokenFix = errors.New("o relay recusou o token do relay deste hub. Corrige-o nas Definições ou reinicia o hub com o token correto")
 	errNoOrigin      = errors.New("o conector é de outro relay")
 	// errOtherRelay: o endereço é de outro relay. A memória externa só
 	// passa pelo túnel cifrado, com a chave do token do relay, e o hub só
@@ -270,6 +270,10 @@ func (h *Hub) connTick(ctx context.Context) {
 		return
 	}
 	defer h.conns.unlock()
+	if err := h.resumeRelayMove(); err != nil {
+		h.cfg.Log.Printf("memória: %v", err)
+		return
+	}
 	all, err := h.cfg.Memory.AllConnectors()
 	if err != nil {
 		h.cfg.Log.Printf("memória: conectores: %v", err)
@@ -279,17 +283,26 @@ func (h *Hub) connTick(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		v := h.conns.visit(snap.Instance, snap.ID)
-		if !h.conns.due(snap, v, false) {
-			continue
-		}
-		release, ok := h.conns.hold(snap.Instance, snap.ID)
-		if !ok {
-			continue // a ser criado ou revogado agora
-		}
-		h.connVisitHeld(ctx, snap, v, cache)
-		release()
+		h.visitOnRelay(ctx, snap, cache)
 	}
+	h.pruneRevocations()
+}
+
+// A mudança espera só pela visita em curso. A seguinte relê o conector
+// já no novo relay, mesmo que a fotografia da volta seja anterior.
+func (h *Hub) visitOnRelay(ctx context.Context, snap memory.Connector, cache connPkgs) {
+	h.relayMu.RLock()
+	defer h.relayMu.RUnlock()
+	v := h.conns.visit(snap.Instance, snap.ID)
+	if h.relayReadyLocked() != nil || !h.conns.due(snap, v, false) {
+		return
+	}
+	release, ok := h.conns.hold(snap.Instance, snap.ID)
+	if !ok {
+		return // a ser criado ou revogado agora
+	}
+	defer release()
+	h.connVisitHeld(ctx, snap, v, cache)
 }
 
 // connVisitHeld relê o conector (com a reserva já feita: a fotografia da
@@ -562,12 +575,21 @@ func sameBlobs(have []string, bs []memory.ConnBlob) bool {
 	return true
 }
 
-// memClient devolve o cliente da memória externa do relay addr (com o
-// pin), pelo túnel cifrado com o token do relay deste hub. Só serve o relay
-// deste hub: outro dá errOtherRelay (o hub nunca tenta o seu token noutro).
-// Um endereço inválido dá o erro de relay.MemClientFor.
+// Ao consumir, segue o link. Só usa um token se o endereço e o pin
+// coincidirem, incluindo links do relay das salas depois de uma mudança.
 func (h *Hub) memClient(addr, pin string) (*relay.MemClient, error) {
-	own := h.cfg.MemRelay
+	h.relayMu.RLock()
+	defer h.relayMu.RUnlock()
+	own := h.memoryRelayLocked()
+	if own == nil || !relay.SameRelay(addr, pin, own.URL, own.Pin) {
+		if rooms := h.cfg.MemRelay; rooms != nil {
+			own = rooms
+		}
+	}
+	return relayClient(own, addr, pin)
+}
+
+func relayClient(own *MemRelay, addr, pin string) (*relay.MemClient, error) {
 	if own == nil {
 		return nil, errNoMemRelay
 	}
@@ -580,10 +602,10 @@ func (h *Hub) memClient(addr, pin string) (*relay.MemClient, error) {
 	return relay.MemClientFor(own.URL, own.Pin, own.Token)
 }
 
-// sameRelay diz se c nasceu no relay deste hub (o único cujo token o hub tem).
+// A publicação só pode usar o relay efetivo.
 func (h *Hub) sameRelay(c memory.Connector) bool {
-	_, err := h.memClient(c.Relay, c.Pin)
-	return err == nil
+	r := h.memoryRelayLocked()
+	return r != nil && relay.SameRelay(c.Relay, c.Pin, r.URL, r.Pin)
 }
 
 // connClientFail grava porque não há cliente para o relay de c.
@@ -628,7 +650,7 @@ func (h *Hub) connStop(c memory.Connector, v *connVisitState, fn func(*memory.Co
 
 // connVisit é uma visita a um conector.
 func (h *Hub) connVisit(ctx context.Context, c memory.Connector, v *connVisitState, cache connPkgs) error {
-	client, err := h.memClient(c.Relay, c.Pin)
+	client, err := relayClient(h.memoryRelayLocked(), c.Relay, c.Pin)
 	if err != nil {
 		return h.connClientFail(c, err)
 	}
@@ -738,7 +760,7 @@ func (h *Hub) connRegisterAgain(ctx context.Context, client *relay.MemClient, c 
 	case h.conns.relayTokenRefused():
 		return c, h.connFail(c, "o relay recusou o token do relay deste hub", errRelayToken)
 	}
-	res, st, err := connRegister(ctx, client, h.cfg.MemRelay.Token, c)
+	res, st, err := connRegister(ctx, client, h.memoryRelayLocked().Token, c)
 	switch res {
 	case regDone:
 		return h.connUpdate(c, func(x *memory.Connector) {
@@ -954,7 +976,11 @@ func (h *Hub) connSend(ctx context.Context, client *relay.MemClient, write []byt
 // a dizer que não conhece o conector também a conclui: não há nada a servir.
 // Nunca regista de novo.
 func (h *Hub) connRevoke(ctx context.Context, c memory.Connector, v *connVisitState) error {
-	client, err := h.memClient(c.Relay, c.Pin)
+	r := h.memoryRelayLocked()
+	if old := h.memRelays.Revoking[connKey(c.Instance, c.ID)]; !h.sameRelay(c) && old != nil {
+		r = old
+	}
+	client, err := relayClient(r, c.Relay, c.Pin)
 	if err != nil {
 		return h.connClientFail(c, err)
 	}

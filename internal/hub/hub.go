@@ -66,8 +66,7 @@ type Config struct {
 	// MemoryExtract permite a memória automática (fase 2), que cada instância
 	// liga nas suas definições.
 	MemoryExtract bool
-	// MemRelay é o relay onde se criam os conectores de partilha da memória
-	// (memconn.go). nil = não se podem criar.
+	// MemRelay é o relay das salas, usado na ausência de configuração própria.
 	MemRelay *MemRelay
 }
 
@@ -93,6 +92,10 @@ type Hub struct {
 	secrets     secretBook  // os achados do assessment de segredos (memsecrets.go)
 	cowork      *cowork     // links de coworking
 	guestRAM    sync.Map    // marcas de convidado que não se conseguiram gravar (inst/sessão)
+
+	relayMu   sync.RWMutex // uma mudança exclui pedidos de conectores e visitas
+	memRelays memoryRelays
+	relayErr  error
 }
 
 // runningTurn é um turno em curso: como cancelá-lo e de que instância é.
@@ -132,6 +135,7 @@ func New(cfg Config) *Hub {
 		cfg.Lockout = 10 * time.Minute
 	}
 	h := &Hub{cfg: cfg, running: map[string]runningTurn{}, finished: map[string]*turnRun{}, live: map[string]*liveSession{}, cowork: newCowork(), arts: newArtifactCache(filepath.Join(cfg.Store.dir, "artifacts")), accounts: newAccounts(filepath.Join(cfg.Store.dir, "usage-accounts.json")), extract: &extractor{now: time.Now}, conns: newConnSyncer(), exts: newExtSyncer()}
+	h.loadMemoryRelay()
 	h.sweepOrphanNotes()
 	return h
 }

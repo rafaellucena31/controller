@@ -26,6 +26,16 @@ export function hubAddressError(address: string): string {
   return name.length <= 253 && name.split('.').every((part) => /^[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?$/i.test(part)) ? '' : invalid;
 }
 
+/** Configuração do hub, lida por memory.relay.get. Não faz parte das definições locais. */
+export interface MemoryRelayInfo {
+  url: string;
+  pin: string;
+  hasToken: boolean;
+  own: boolean;
+  rooms: boolean;
+  connectors: number;
+}
+
 /** Definições sem segredos: é isto que a interface vê. */
 export interface PublicSettings {
   hubMode: HubMode;

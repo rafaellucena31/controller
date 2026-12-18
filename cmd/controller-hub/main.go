@@ -243,7 +243,7 @@ func main() {
 		}
 	}
 	if ro.Enabled() && cfg.Memory != nil {
-		// Os conectores de partilha da memória nascem no mesmo relay.
+		// Por omissão, a memória usa o relay das salas.
 		cfg.MemRelay = &hub.MemRelay{URL: ro.URL, Token: ro.Token, Pin: ro.Pin}
 	}
 	h := hub.New(cfg)

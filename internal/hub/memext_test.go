@@ -559,10 +559,12 @@ func TestExtOtherRelay(t *testing.T) {
 	r := newExtRig(t)
 	var hits atomic.Int32 // qualquer pedido, o upgrade incluído
 	otherHub := relay.NewHub(relay.HubConfig{Token: memRelayToken})
-	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		hits.Add(1)
 		otherHub.ServeHTTP(w, req)
 	}))
+	ts.Config = relay.HTTPServer(ts.Config.Handler)
+	ts.StartTLS()
 	defer ts.Close()
 	sum := sha256.Sum256(ts.Certificate().Raw)
 	other := &MemRelay{URL: strings.Replace(ts.URL, "https://", "wss://", 1), Pin: hex.EncodeToString(sum[:])}

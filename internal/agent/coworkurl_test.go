@@ -93,7 +93,9 @@ func TestLocalShareURLs(t *testing.T) {
 // interface recebe tem o nome que esta máquina usa, não o do hub.
 func TestCoworkLinkUsesOwnRelay(t *testing.T) {
 	const token = "token-de-teste-com-tamanho-suficiente"
-	ts := httptest.NewServer(relay.NewHub(relay.HubConfig{Token: token, DialWait: 2 * time.Second}))
+	ts := httptest.NewUnstartedServer(relay.NewHub(relay.HubConfig{Token: token, DialWait: 2 * time.Second}))
+	ts.Config = relay.HTTPServer(ts.Config.Handler)
+	ts.Start()
 	defer ts.Close()
 	hubSide := relay.Options{URL: "ws" + strings.TrimPrefix(ts.URL, "http"), Room: "compilot", Token: token} // ws://127.0.0.1:porta
 	mine := hubSide

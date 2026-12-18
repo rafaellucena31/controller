@@ -157,6 +157,18 @@ func NewHub(cfg HubConfig) *Hub {
 	return h
 }
 
+// HTTPServer limita também os pedidos tratados pelo próprio net/http e a
+// espera entre pedidos. O Hijack retira os prazos ao entregar a ligação.
+func HTTPServer(h http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           h,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       30 * time.Second,
+	}
+}
+
 func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Abrange também as recusas anteriores ao upgrade. Hijack retira
 	// estes prazos quando o WebSocket toma a ligação.
@@ -170,7 +182,8 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ip := h.clientIP(r)
-	if r.URL.Path == TunnelPath && r.Method == http.MethodGet && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") && hasUpgrade(r.Header) {
+	if r.URL.Path == TunnelPath && r.Method == http.MethodGet &&
+		hasToken(r.Header, "Upgrade", "websocket") && hasToken(r.Header, "Connection", "upgrade") {
 		h.serveTunnel(w, r)
 		return
 	}
@@ -214,10 +227,10 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.attend(w, r, name, label, role, ip, h.cfg.DialWait)
 }
 
-func hasUpgrade(h http.Header) bool {
-	for _, v := range h.Values("Connection") {
+func hasToken(h http.Header, name, want string) bool {
+	for _, v := range h.Values(name) {
 		for token := range strings.SplitSeq(v, ",") {
-			if strings.EqualFold(strings.TrimSpace(token), "upgrade") {
+			if strings.EqualFold(strings.TrimSpace(token), want) {
 				return true
 			}
 		}

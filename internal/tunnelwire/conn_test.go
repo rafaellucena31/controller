@@ -66,7 +66,12 @@ func pair(t *testing.T, slowAt int32) (*Conn, *Conn, net.Conn) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	other := <-ch
+	var other *secure.Conn
+	select {
+	case other = <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatal("o handshake não acabou")
+	}
 	if other == nil {
 		t.Fatal("handshake")
 	}
@@ -74,6 +79,48 @@ func pair(t *testing.T, slowAt int32) (*Conn, *Conn, net.Conn) {
 	ca, cb := NewConn(sc, sa, nil), NewConn(other, b, nil)
 	t.Cleanup(func() { ca.Close(); cb.Close() })
 	return ca, cb, b
+}
+
+func TestCloseWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, b, _ := pair(t, 0)
+		// O leitor da outra ponta fica a entregar o primeiro bloco. Só
+		// depois de o recebermos é que ele pode ler o RoomEnd.
+		if _, err := a.Write([]byte("x")); err != nil {
+			t.Fatal(err)
+		}
+		a.Close()
+		done := make(chan error, 1)
+		go func() { done <- a.CloseWait(t.Context()) }()
+		synctest.Wait()
+		select {
+		case <-done:
+			t.Fatal("saiu antes de escrever o fim")
+		default:
+		}
+		b.SetReadDeadline(time.Now().Add(time.Second))
+		if p, err := io.ReadAll(b); err != nil || string(p) != "x" {
+			t.Fatalf("fim: %q, %v", p, err)
+		}
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("o fecho não terminou")
+		}
+
+		c, _, _ := pair(t, 0)
+		if _, err := c.Write([]byte("x")); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		if err := c.CloseWait(ctx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("prazo do fecho: %v", err)
+		}
+	})
 }
 
 // TestConnReadDeadline: um prazo de leitura que passa a meio de uma

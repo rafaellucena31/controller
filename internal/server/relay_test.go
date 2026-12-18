@@ -18,7 +18,9 @@ import (
 func startRelayed(t *testing.T, mod func(*Config)) relay.Options {
 	t.Helper()
 	const token = "token-de-teste-com-tamanho-suficiente"
-	ts := httptest.NewServer(relay.NewHub(relay.HubConfig{Token: token, DialWait: 2 * time.Second}))
+	ts := httptest.NewUnstartedServer(relay.NewHub(relay.HubConfig{Token: token, DialWait: 2 * time.Second}))
+	ts.Config = relay.HTTPServer(ts.Config.Handler)
+	ts.Start()
 	t.Cleanup(ts.Close)
 	o := relay.Options{URL: "ws" + strings.TrimPrefix(ts.URL, "http"), Room: "admin", Token: token}
 

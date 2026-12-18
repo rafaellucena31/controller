@@ -37,12 +37,14 @@ func memRelayTLS(t *testing.T, mem bool, wrap func(http.Handler) http.Handler) *
 	cfg.MemWrap = wrap // os pedidos da memória, já fora do túnel
 	hub := relay.NewHub(cfg)
 	n := new(atomic.Int32)
-	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == relay.TunnelPath {
 			n.Add(1)
 		}
 		hub.ServeHTTP(w, r)
 	}))
+	ts.Config = relay.HTTPServer(ts.Config.Handler)
+	ts.StartTLS()
 	t.Cleanup(ts.Close)
 	sum := sha256.Sum256(ts.Certificate().Raw)
 	url := strings.Replace(ts.URL, "https://", "wss://", 1)

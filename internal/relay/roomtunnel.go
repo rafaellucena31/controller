@@ -127,42 +127,6 @@ func abortConn(c net.Conn) {
 	c.Close()
 }
 
-// recordDial devolve um cliente HTTP como hc que guarda a ligação que abre
-// (a TCP, ou a do proxy), para a poder cortar; got dá-a depois.
-func recordDial(open context.Context, hc *http.Client) (client *http.Client, got func() net.Conn) {
-	client = new(http.Client)
-	*client = *hc
-	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	tr, ok := hc.Transport.(*http.Transport)
-	if !ok {
-		return client, func() net.Conn { return nil }
-	}
-	tr = tr.Clone()
-	tr.DisableKeepAlives = true
-	var mu sync.Mutex
-	var last net.Conn
-	d := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
-	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		c, err := d.DialContext(ctx, network, addr)
-		if err == nil {
-			mu.Lock()
-			last = c
-			mu.Unlock()
-			if open.Err() != nil {
-				c.Close()
-				return nil, open.Err()
-			}
-		}
-		return c, err
-	}
-	client.Transport = tunnelTransport{tr}
-	return client, func() net.Conn {
-		mu.Lock()
-		defer mu.Unlock()
-		return last
-	}
-}
-
 // Antes da resposta Noise não há chave comum. Por convenção, uma trama
 // de fecho antes dessa resposta conta como recusa (não é prova da causa).
 // NetConn devolve EOF exato para 1000 e 1001. Um corte sem trama dá um

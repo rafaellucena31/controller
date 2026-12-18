@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -31,7 +30,7 @@ func TestMemClientFlow(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	ts := httptest.NewServer(NewHub(HubConfig{Token: testToken, Mem: s}))
+	ts := testRelay(false, NewHub(HubConfig{Token: testToken, Mem: s}))
 	defer ts.Close()
 	c, err := MemClientFor(strings.Replace(ts.URL, "http://", "ws://", 1), "", testToken) // o endereço do hub também serve
 	if err != nil {
@@ -99,7 +98,7 @@ func TestMemClientPin(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	ts := httptest.NewTLSServer(NewHub(HubConfig{Token: testToken, Mem: s}))
+	ts := testRelay(true, NewHub(HubConfig{Token: testToken, Mem: s}))
 	defer ts.Close()
 	sum := sha256.Sum256(ts.Certificate().Raw)
 	pin := hex.EncodeToString(sum[:])
@@ -122,7 +121,7 @@ func TestMemClientPin(t *testing.T) {
 // fakeRelay é um relay cujo túnel responde com h a todos os pedidos.
 func fakeRelay(t *testing.T, h http.HandlerFunc) *MemClient {
 	t.Helper()
-	ts := httptest.NewServer(NewHub(HubConfig{Token: testToken, MemWrap: func(http.Handler) http.Handler { return h }}))
+	ts := testRelay(false, NewHub(HubConfig{Token: testToken, MemWrap: func(http.Handler) http.Handler { return h }}))
 	t.Cleanup(ts.Close)
 	c, err := MemClientFor(ts.URL, "", testToken)
 	if err != nil {
@@ -136,7 +135,7 @@ func TestMemClientErrors(t *testing.T) {
 	id, tok := memshare.NewID(), memshare.NewToken()
 
 	// Relay sem memória externa.
-	ts := httptest.NewServer(NewHub(HubConfig{Token: testToken}))
+	ts := testRelay(false, NewHub(HubConfig{Token: testToken}))
 	defer ts.Close()
 	c, _ := MemClientFor(ts.URL, "", testToken)
 	if _, err := c.Caps(ctx); !errors.Is(err, ErrNoMem) {

@@ -31,6 +31,8 @@ type Conn struct {
 	rdone     chan struct{} // fechado quando a leitura acaba (rerr diz porquê)
 	rerr      error
 	quit      chan struct{} // fechado por Close
+	endDone   chan struct{} // o envio do RoomEnd terminou ou foi abandonado
+	endErr    error
 	once      sync.Once
 	abortOnce sync.Once
 
@@ -50,7 +52,7 @@ type Conn struct {
 // canal (fechá-la fecha tudo). name é o endereço que a Conn diz ter.
 func NewConn(sc *secure.Conn, raw net.Conn, name net.Addr) *Conn {
 	c := &Conn{sc: sc, raw: raw, name: name, msgs: make(chan []byte),
-		rdone: make(chan struct{}), quit: make(chan struct{}), rdl: makeDeadline()}
+		rdone: make(chan struct{}), quit: make(chan struct{}), endDone: make(chan struct{}), rdl: makeDeadline()}
 	go c.reader()
 	return c
 }
@@ -187,24 +189,47 @@ func (c *Conn) Close() error {
 		c.rdl.set(time.Time{})
 		if !c.wmu.TryLock() {
 			c.abort()
+			c.endErr = net.ErrClosed
+			close(c.endDone)
 			return
 		}
 		defer c.wmu.Unlock()
 		if c.werr != nil {
+			c.endErr = c.werr
+			close(c.endDone)
 			return
 		}
 		go func() {
 			c.dmu.Lock()
 			err := c.raw.SetWriteDeadline(time.Now().Add(5 * time.Second))
 			c.dmu.Unlock()
-			if err != nil || c.sc.WriteMessage(RoomControl(RoomEnd)) != nil {
+			if err == nil {
+				err = c.sc.WriteMessage(RoomControl(RoomEnd))
+			}
+			if err != nil {
 				c.abort()
+				c.endErr = clean(err)
+				close(c.endDone)
 				return
 			}
+			close(c.endDone)
 			c.raw.Close()
 		}()
 	})
 	return nil
+}
+
+// CloseWait espera pelo envio do fim autenticado, mesmo depois de Close.
+// Não espera pela resposta ao fecho do WebSocket.
+func (c *Conn) CloseWait(ctx context.Context) error {
+	c.Close()
+	select {
+	case <-c.endDone:
+		return c.endErr
+	case <-ctx.Done():
+		c.abort()
+		return ctx.Err()
+	}
 }
 
 func (c *Conn) LocalAddr() net.Addr  { return c.name }

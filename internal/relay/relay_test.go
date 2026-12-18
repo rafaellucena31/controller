@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -16,13 +17,24 @@ import (
 
 const testToken = "token-de-teste-com-tamanho-suficiente"
 
+func testRelay(tls bool, h http.Handler) *httptest.Server {
+	ts := httptest.NewUnstartedServer(h)
+	ts.Config = HTTPServer(h)
+	if tls {
+		ts.StartTLS()
+	} else {
+		ts.Start()
+	}
+	return ts
+}
+
 func startHub(t *testing.T, mod func(*HubConfig)) Options {
 	t.Helper()
 	cfg := HubConfig{Token: testToken, DialWait: 500 * time.Millisecond}
 	if mod != nil {
 		mod(&cfg)
 	}
-	ts := httptest.NewServer(NewHub(cfg))
+	ts := testRelay(false, NewHub(cfg))
 	t.Cleanup(ts.Close)
 	return Options{URL: "ws" + strings.TrimPrefix(ts.URL, "http"), Room: "sala", Token: testToken}
 }
@@ -187,6 +199,7 @@ func TestListenerReconnects(t *testing.T) {
 		t.Skipf("porta já não está livre: %v", err)
 	}
 	ts := httptest.NewUnstartedServer(NewHub(HubConfig{Token: testToken, DialWait: 5 * time.Second}))
+	ts.Config = HTTPServer(ts.Config.Handler)
 	ts.Listener.Close()
 	ts.Listener = ln2
 	ts.Start()
@@ -203,7 +216,7 @@ func TestListenerReconnects(t *testing.T) {
 }
 
 func TestPinnedSelfSigned(t *testing.T) {
-	ts := httptest.NewTLSServer(NewHub(HubConfig{Token: testToken, DialWait: 500 * time.Millisecond}))
+	ts := testRelay(true, NewHub(HubConfig{Token: testToken, DialWait: 500 * time.Millisecond}))
 	defer ts.Close()
 	sum := sha256.Sum256(ts.Certificate().Raw)
 	o := Options{URL: "wss" + strings.TrimPrefix(ts.URL, "https"), Room: "sala", Token: testToken}

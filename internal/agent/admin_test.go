@@ -30,7 +30,9 @@ func dialAdmin(o relay.Options) (net.Conn, error) {
 }
 
 func TestAdminBridge(t *testing.T) {
-	ts := httptest.NewServer(relay.NewHub(relay.HubConfig{Token: adminToken, DialWait: 300 * time.Millisecond}))
+	ts := httptest.NewUnstartedServer(relay.NewHub(relay.HubConfig{Token: adminToken, DialWait: 300 * time.Millisecond}))
+	ts.Config = relay.HTTPServer(ts.Config.Handler)
+	ts.Start()
 	defer ts.Close()
 	o := relay.Options{URL: "ws" + strings.TrimPrefix(ts.URL, "http"), Room: "admin", Token: adminToken}
 

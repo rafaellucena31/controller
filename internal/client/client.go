@@ -2,6 +2,7 @@
 package client
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"time"
@@ -34,7 +35,7 @@ func NewSession(c net.Conn, psk []byte, connectTimeout time.Duration) (*Session,
 	c.SetDeadline(time.Now().Add(connectTimeout))
 	sc, err := secure.Client(c, psk)
 	if err != nil {
-		c.Close()
+		closeConn(c)
 		return nil, err
 	}
 	c.SetDeadline(time.Time{})
@@ -108,5 +109,15 @@ func (s *Session) Info() (*protocol.Info, error) {
 	return resp.Info, nil
 }
 
-// Close fecha a ligação.
-func (s *Session) Close() error { return s.raw.Close() }
+// Close fecha a ligação. Numa sala, antes de sair do processo temos
+// de dar tempo à escrita do fim autenticado.
+func (s *Session) Close() error { return closeConn(s.raw) }
+
+func closeConn(c net.Conn) error {
+	if room, ok := c.(interface{ CloseWait(context.Context) error }); ok {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return room.CloseWait(ctx)
+	}
+	return c.Close()
+}

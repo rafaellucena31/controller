@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -253,10 +254,6 @@ func TestTunnelRefusalLog(t *testing.T) {
 	defer ts.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 	defer cancel()
-	client, _ := recordDial(ctx, ts.Client())
-	if !client.Transport.(tunnelTransport).RoundTripper.(*http.Transport).DisableKeepAlives {
-		t.Fatal("o transporte reutiliza ligações")
-	}
 	_, _, err := openTunnel(ctx, ts.URL, ts.Client(), tunnelKey(testToken), 0, 0)
 	receive(t, closed)
 	var se *tunnelStatusError
@@ -291,7 +288,8 @@ type timedConn struct {
 	d time.Time
 }
 
-func (c *timedConn) SetDeadline(d time.Time) error { c.d = d; return nil }
+func (c *timedConn) SetDeadline(d time.Time) error     { c.d = d; return nil }
+func (c *timedConn) SetReadDeadline(d time.Time) error { c.d = d; return nil }
 
 func TestTunnelStopDeadlines(t *testing.T) {
 	tr := startTunnel(t, HubConfig{})
@@ -321,7 +319,7 @@ func TestHardConnStop(t *testing.T) {
 	raw := e.hard(nc)
 	d := time.Now().Add(time.Hour)
 	raw.SetDeadline(d)
-	if !tcp.d.Equal(d.Add(time.Second)) || !nc.d.Equal(d) {
+	if !tcp.d.Equal(d) || !nc.d.IsZero() {
 		t.Fatal("prazos do túnel")
 	}
 	raw.stop()
@@ -493,12 +491,15 @@ func TestRoomAuthenticatedEnd(t *testing.T) {
 	}
 }
 
-// Atrasar o corte da ligação por baixo do WebSocket para que um eventual
-// RoomEnd tenha tempo de sair depois de tunRaw.Abort.
-type slowCut struct{ net.Conn }
+// O corte só avança depois de Close decidir se envia o RoomEnd.
+type slowCut struct {
+	net.Conn
+	entered, release chan struct{}
+}
 
 func (c slowCut) Close() error {
-	time.Sleep(100 * time.Millisecond)
+	close(c.entered)
+	<-c.release
 	return c.Conn.Close()
 }
 
@@ -513,7 +514,10 @@ func TestRoomCloseAfterExpiredWrite(t *testing.T) {
 	}
 	defer abortConn(raw)
 	r := raw.(*tunRaw)
-	r.end.conn = slowCut{r.end.conn}
+	cut := slowCut{r.end.conn, make(chan struct{}), make(chan struct{})}
+	r.end.conn = cut
+	release := sync.OnceFunc(func() { close(cut.release) })
+	defer release()
 	raw.SetDeadline(time.Now().Add(5 * time.Second))
 	if err := sc.WriteMessage(mustPacket(t, tunnelHead{ID: 1, Method: tunnelRoomMethod, Path: "/v1/room/" + o.Room + "?role=listen"}, nil)); err != nil {
 		t.Fatal(err)
@@ -529,7 +533,11 @@ func TestRoomCloseAfterExpiredWrite(t *testing.T) {
 	if n, err := a.Write([]byte("x")); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatalf("escrita fora de prazo: %d bytes, %v", n, err)
 	}
-	a.Close()
+	receive(t, cut.entered)
+	if err := a.CloseWait(ctx); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("fecho depois do erro: %v", err)
+	}
+	release()
 	b.SetReadDeadline(time.Now().Add(3 * time.Second))
 	if n, err := b.Read(make([]byte, 1)); n != 0 || !errors.Is(err, tunnelwire.ErrDropped) {
 		t.Fatalf("leitura depois do corte: %d bytes, %v", n, err)

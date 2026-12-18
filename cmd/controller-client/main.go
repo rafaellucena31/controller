@@ -131,11 +131,16 @@ func main() {
 		}
 	}
 	defer sess.Close()
+	// fail termina com os.Exit, sem correr o defer.
+	failSession := func(code int, format string, a ...any) {
+		sess.Close()
+		fail(code, format, a...)
+	}
 
 	if *info {
 		inf, err := sess.Info()
 		if err != nil {
-			fail(exitConn, "%v", err)
+			failSession(exitConn, "%v", err)
 		}
 		out, _ := json.MarshalIndent(inf, "", "  ")
 		fmt.Println(string(out))
@@ -145,17 +150,17 @@ func main() {
 	if *getFile != "" {
 		resp, err := sess.GetFile(*getFile, 2*time.Minute)
 		if err != nil {
-			fail(exitConn, "leitura falhou: %v", err)
+			failSession(exitConn, "leitura falhou: %v", err)
 		}
 		if resp.Error != "" {
-			fail(exitServer, "%s", resp.Error)
+			failSession(exitServer, "%s", resp.Error)
 		}
 		sum := sha256.Sum256(resp.Blob)
 		if resp.Sha256 != "" && !strings.EqualFold(resp.Sha256, hex.EncodeToString(sum[:])) {
-			fail(exitConn, "o conteúdo recebido não confere com o SHA-256 do servidor")
+			failSession(exitConn, "o conteúdo recebido não confere com o SHA-256 do servidor")
 		}
 		if err := os.WriteFile(*localPath, resp.Blob, 0o644); err != nil {
-			fail(exitUsage, "gravar localmente: %v", err)
+			failSession(exitUsage, "gravar localmente: %v", err)
 		}
 		fmt.Fprintf(os.Stderr, "%d bytes gravados em %s\n", len(resp.Blob), *localPath)
 		return
@@ -164,15 +169,15 @@ func main() {
 	if *putFile != "" {
 		blob, err := os.ReadFile(*putFile)
 		if err != nil {
-			fail(exitUsage, "ler o ficheiro local: %v", err)
+			failSession(exitUsage, "ler o ficheiro local: %v", err)
 		}
 		sum := sha256.Sum256(blob)
 		resp, err := sess.PutFile(*remotePath, blob, hex.EncodeToString(sum[:]), 2*time.Minute)
 		if err != nil {
-			fail(exitConn, "envio falhou: %v", err)
+			failSession(exitConn, "envio falhou: %v", err)
 		}
 		if resp.Error != "" {
-			fail(exitServer, "%s", resp.Error)
+			failSession(exitServer, "%s", resp.Error)
 		}
 		fmt.Fprintln(os.Stderr, resp.Message)
 		return
@@ -181,16 +186,16 @@ func main() {
 	if *pushUpdate != "" {
 		blob, err := os.ReadFile(*pushUpdate)
 		if err != nil {
-			fail(exitUsage, "ler o executável: %v", err)
+			failSession(exitUsage, "ler o executável: %v", err)
 		}
 		sum := sha256.Sum256(blob)
 		fmt.Fprintf(os.Stderr, "a enviar %s (%d bytes, sha256=%s)...\n", *pushUpdate, len(blob), hex.EncodeToString(sum[:])[:12])
 		resp, err := sess.PushUpdate(blob, hex.EncodeToString(sum[:]), 2*time.Minute)
 		if err != nil {
-			fail(exitConn, "envio do update falhou: %v", err)
+			failSession(exitConn, "envio do update falhou: %v", err)
 		}
 		if resp.Error != "" {
-			fail(exitServer, "%s", resp.Error)
+			failSession(exitServer, "%s", resp.Error)
 		}
 		fmt.Println(resp.Message)
 		return
@@ -204,7 +209,7 @@ func main() {
 	}
 	resp, err := sess.Run(req, *timeout)
 	if err != nil {
-		fail(exitConn, "pedido falhou: %v", err)
+		failSession(exitConn, "pedido falhou: %v", err)
 	}
 	code := report(resp, *asJSON)
 	sess.Close() // os.Exit não corre os defer; fecha a sessão de forma limpa

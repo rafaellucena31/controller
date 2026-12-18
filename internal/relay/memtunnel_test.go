@@ -25,6 +25,7 @@ type tapListener struct {
 	in, out bytes.Buffer // do cliente para o relay, e ao contrário
 	conns   []net.Conn
 	taps    []*tapConn
+	changed chan struct{}
 }
 
 func (l *tapListener) Accept() (net.Conn, error) {
@@ -73,12 +74,20 @@ type tapConn struct {
 	in, out bytes.Buffer // só desta ligação (com o mutex do tapListener)
 }
 
+func (l *tapListener) notify() {
+	select {
+	case l.changed <- struct{}{}:
+	default:
+	}
+}
+
 func (c *tapConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
 	c.l.mu.Lock()
 	c.l.in.Write(p[:n])
 	c.in.Write(p[:n])
 	c.l.mu.Unlock()
+	c.l.notify()
 	return n, err
 }
 
@@ -87,7 +96,9 @@ func (c *tapConn) Write(p []byte) (int, error) {
 	c.l.out.Write(p)
 	c.out.Write(p)
 	c.l.mu.Unlock()
-	return c.Conn.Write(p)
+	n, err := c.Conn.Write(p)
+	c.l.notify()
+	return n, err
 }
 
 // tunnelRelay é um relay com memória, a contar os upgrades do túnel.
@@ -119,8 +130,9 @@ func startTunnel(t *testing.T, cfg HubConfig) *tunnelRelay {
 		}
 		hub.ServeHTTP(w, r)
 	}))
-	tr.tap = &tapListener{Listener: tr.ts.Listener}
+	tr.tap = &tapListener{Listener: tr.ts.Listener, changed: make(chan struct{}, 1)}
 	tr.ts.Listener = tr.tap
+	tr.ts.Config = HTTPServer(tr.ts.Config.Handler)
 	tr.ts.Start()
 	t.Cleanup(tr.ts.Close)
 	return tr

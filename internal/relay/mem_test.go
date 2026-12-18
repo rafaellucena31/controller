@@ -51,7 +51,7 @@ func startMem(t testing.TB, dir string, mod func(*MemConfig)) *memEnv {
 	hub := NewHub(HubConfig{Token: testToken, Mem: s})
 	// O tratamento dos pedidos, sem o túnel: o que o túnel chama depois de
 	// decifrar cada pacote (o túnel tem os seus testes em memtunnel_test.go).
-	ts := httptest.NewServer(hub.MemHandler())
+	ts := testRelay(false, hub.MemHandler())
 	t.Cleanup(ts.Close)
 	return &memEnv{t: t, store: s, hub: hub, url: ts.URL, dir: dir, id: memshare.NewID(), read: memshare.NewToken(), write: memshare.NewToken()}
 }
@@ -137,7 +137,7 @@ func TestMemOff(t *testing.T) {
 		what string
 		h    http.Handler
 	}{{"sem memória", off.MemHandler()}, {"de fora, com memória", on}, {"de fora, sem memória", off}} {
-		ts = httptest.NewServer(c.h)
+		ts = testRelay(false, c.h)
 		defer ts.Close()
 		for _, p := range []string{"/v1/mem", "/v1/mem/" + memshare.NewID() + "/manifest"} {
 			resp, err := http.Get(ts.URL + p)

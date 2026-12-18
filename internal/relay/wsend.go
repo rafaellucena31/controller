@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"sync"
 	"time"
 
@@ -30,12 +31,11 @@ type wsEnd struct {
 	conn  net.Conn // nil: não se conhece (só o WebSocket)
 }
 
-// hard devolve nc (o WebSocket como net.Conn) com cada prazo também na
-// ligação por baixo, closeGrace mais tarde. A biblioteca do WebSocket faz
-// sozinha alguns fechos (uma mensagem do tipo errado, por exemplo) que
-// esperam por bytes sem prazo nenhum; o prazo por baixo solta-os.
+// hard aplica os prazos à TCP. Os temporizadores de NetConn podem cancelar
+// uma operação nova depois de o prazo antigo ter sido retirado. Sem acesso
+// à ligação por baixo não é possível garantir o corte do túnel.
 func (e *wsEnd) hard(nc net.Conn) *hardConn {
-	e.raw = &hardConn{Conn: nc, under: e.conn, grace: e.margin()}
+	e.raw = &hardConn{Conn: nc, under: e.conn, stopped: e.conn == nil}
 	return e.raw
 }
 
@@ -48,17 +48,11 @@ func (e wsEnd) margin() time.Duration {
 
 type hardConn struct {
 	net.Conn
-	under   net.Conn
-	grace   time.Duration
-	mu      sync.Mutex
-	stopped bool
-}
-
-func (c *hardConn) later(t time.Time) time.Time {
-	if t.IsZero() {
-		return t
-	}
-	return t.Add(c.grace)
+	under       net.Conn
+	mu          sync.Mutex
+	stopped     bool
+	read, write time.Time
+	writing     bool
 }
 
 func (c *hardConn) SetDeadline(t time.Time) error {
@@ -67,10 +61,11 @@ func (c *hardConn) SetDeadline(t time.Time) error {
 	if c.stopped {
 		return net.ErrClosed
 	}
-	if c.under != nil {
-		c.under.SetDeadline(c.later(t))
+	c.read, c.write = t, t
+	if c.writing {
+		return c.under.SetDeadline(t)
 	}
-	return c.Conn.SetDeadline(t)
+	return c.under.SetReadDeadline(t)
 }
 
 func (c *hardConn) SetReadDeadline(t time.Time) error {
@@ -79,10 +74,8 @@ func (c *hardConn) SetReadDeadline(t time.Time) error {
 	if c.stopped {
 		return net.ErrClosed
 	}
-	if c.under != nil {
-		c.under.SetReadDeadline(c.later(t))
-	}
-	return c.Conn.SetReadDeadline(t)
+	c.read = t
+	return c.under.SetReadDeadline(t)
 }
 
 func (c *hardConn) SetWriteDeadline(t time.Time) error {
@@ -91,23 +84,62 @@ func (c *hardConn) SetWriteDeadline(t time.Time) error {
 	if c.stopped {
 		return net.ErrClosed
 	}
-	if c.under != nil {
-		c.under.SetWriteDeadline(c.later(t))
+	c.write = t
+	if c.writing {
+		return c.under.SetWriteDeadline(t)
 	}
-	return c.Conn.SetWriteDeadline(t)
+	return nil
 }
 
-// stop só depois do corte: até lá os prazos ainda podem soltar o fecho.
-// Impede que uma escrita concorrente volte a armar os temporizadores.
-func (c *hardConn) stop() {
-	if c == nil {
-		return
-	}
+// Verificar também antes de ler: pode já haver dados no buffer do WebSocket.
+func (c *hardConn) Read(p []byte) (int, error) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if !c.stopped {
+	stopped, d := c.stopped, c.read
+	c.mu.Unlock()
+	if stopped {
+		return 0, net.ErrClosed
+	}
+	if !d.IsZero() && !time.Now().Before(d) {
+		return 0, os.ErrDeadlineExceeded
+	}
+	return c.Conn.Read(p)
+}
+
+// O canal tem um só escritor. Entre escritas, um prazo da aplicação
+// não pode impedir o WebSocket de responder a um ping.
+func (c *hardConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	if c.stopped {
+		c.mu.Unlock()
+		return 0, net.ErrClosed
+	}
+	if !c.write.IsZero() {
+		if !time.Now().Before(c.write) {
+			c.mu.Unlock()
+			return 0, os.ErrDeadlineExceeded
+		}
+		if err := c.under.SetWriteDeadline(c.write); err != nil {
+			c.mu.Unlock()
+			return 0, err
+		}
+	}
+	c.writing = true
+	c.mu.Unlock()
+	n, err := c.Conn.Write(p)
+	c.mu.Lock()
+	c.writing = false
+	if !c.write.IsZero() {
+		c.under.SetWriteDeadline(time.Time{})
+	}
+	c.mu.Unlock()
+	return n, err
+}
+
+func (c *hardConn) stop() {
+	if c != nil {
+		c.mu.Lock()
 		c.stopped = true
-		c.Conn.SetDeadline(time.Time{})
+		c.mu.Unlock()
 	}
 }
 
@@ -240,21 +272,4 @@ func (w *tunnelWriterWS) Write(p []byte) (int, error) {
 	n, err := w.w.Write(p)
 	w.left -= uint64(n)
 	return n, err
-}
-
-// Do lado do cliente, o corpo do 101 é a ligação já acima do TLS.
-type tunnelTransport struct{ http.RoundTripper }
-type tunnelBody struct {
-	io.ReadCloser
-	*tunnelWriterWS
-}
-
-func (tr tunnelTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	resp, err := tr.RoundTripper.RoundTrip(req)
-	if err == nil && resp.StatusCode == http.StatusSwitchingProtocols {
-		if rw, ok := resp.Body.(io.ReadWriteCloser); ok {
-			resp.Body = &tunnelBody{rw, &tunnelWriterWS{w: rw}}
-		}
-	}
-	return resp, err
 }

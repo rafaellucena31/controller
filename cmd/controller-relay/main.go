@@ -124,12 +124,9 @@ func main() {
 		logger.Printf("AVISO: salas pelo caminho antigo aceites (--legacy-rooms): o token vai à vista nesses clientes; " +
 			"tirar a opção e trocar o token depois de atualizar todos")
 	}
-	srv := &http.Server{
-		Addr:              *listen,
-		Handler:           hub,
-		ReadHeaderTimeout: 10 * time.Second,
-		ErrorLog:          log.New(filterTLSNoise{logger}, "", 0),
-	}
+	srv := relay.HTTPServer(hub)
+	srv.Addr = *listen
+	srv.ErrorLog = log.New(filterTLSNoise{logger}, "", 0)
 
 	switch *tlsMode {
 	case "off":

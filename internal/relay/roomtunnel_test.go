@@ -7,7 +7,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -117,7 +116,7 @@ func TestRoomFramesPerConn(t *testing.T) {
 // httpServer serve h noutra porta e devolve o endereço.
 func httpServer(t *testing.T, h http.Handler) string {
 	t.Helper()
-	ts := httptest.NewServer(h)
+	ts := testRelay(false, h)
 	t.Cleanup(ts.Close)
 	return ts.URL
 }

@@ -124,28 +124,13 @@ func TestRoomCloseFlush(t *testing.T) {
 				o := o
 				o.Room = fmt.Sprintf("flush-%v-%v-%v", dialOld, listenOld, dialSends)
 				lc := make(chan net.Conn, 1)
-				go func() {
-					if listenOld {
-						c, err := legacyEnd(o, roleListen)
-						if err != nil {
-							t.Logf("%s: escuta antiga: %v", name, err)
-						}
-						lc <- c
-						return
-					}
-					l, err := Listen(o, nil)
-					if err != nil {
-						lc <- nil
-						return
-					}
-					c, err := l.Accept()
-					if err != nil {
-						lc <- nil
-						return
-					}
-					lc <- c
-				}()
-				time.Sleep(150 * time.Millisecond)
+				if listenOld {
+					go func() { c, _ := legacyEnd(o, roleListen); lc <- c }()
+				} else {
+					l := listen(t, o)
+					go func() { c, _ := l.Accept(); lc <- c }()
+				}
+
 				var dc net.Conn
 				if dialOld {
 					var err error
@@ -155,7 +140,7 @@ func TestRoomCloseFlush(t *testing.T) {
 				} else {
 					dc = dialT(t, o)
 				}
-				lconn := <-lc
+				lconn := receive(t, lc)
 				if lconn == nil {
 					t.Fatalf("%s: a escuta falhou", name)
 				}
@@ -353,7 +338,7 @@ func TestRoomAuthGate(t *testing.T) {
 // TestHubProxyIP: os proxies de confiança valem sem a memória externa: o
 // bloqueio é do cliente, não do proxy.
 func TestHubProxyIP(t *testing.T) {
-	ts := httptest.NewServer(NewHub(HubConfig{Token: testToken, MaxFails: 2, TrustedProxies: []string{"127.0.0.1"}}))
+	ts := testRelay(false, NewHub(HubConfig{Token: testToken, MaxFails: 2, TrustedProxies: []string{"127.0.0.1"}}))
 	defer ts.Close()
 	ctx := context.Background()
 	from := func(ip string) http.Header { return http.Header{"X-Forwarded-For": {ip}} }
@@ -509,17 +494,49 @@ func TestListenerReparks(t *testing.T) {
 var _ = memshare.NewID
 var _ atomic.Int32
 
+// Esperar pelos bytes no fio, com limite local, sem presumir a velocidade
+// da rede ou do leitor. Só o teste em curso usa este relay.
+func (l *tapListener) counts() (int, int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.in.Len(), l.out.Len()
+}
+
+func (l *tapListener) waitBytes(t *testing.T, in, out int) {
+	t.Helper()
+	timeout := time.After(3 * time.Second)
+	for {
+		i, o := l.counts()
+		if i >= in && o >= out {
+			return
+		}
+		select {
+		case <-l.changed:
+		case <-timeout:
+			t.Fatalf("no fio: %d/%d recebidos, %d/%d enviados", i, in, o, out)
+		}
+	}
+}
+
 // TestRoomRefuseWithUnread: uma recusa chega ao cliente mesmo que o relay
 // ainda tenha dados dele por ler (um corte, com dados por ler, vira um
 // reset no TCP e pode deitar fora a resposta).
 func TestRoomRefuseWithUnread(t *testing.T) {
-	o := startHub(t, func(c *HubConfig) { c.DialWait = 300 * time.Millisecond })
 	for range 5 {
-		sc, raw, err := rawTunnel(context.Background(), strings.Replace(o.URL, "ws", "http", 1), tunnelKey(testToken), nil)
+		tr := startTunnel(t, HubConfig{DialWait: time.Millisecond})
+		sc, raw, err := rawTunnel(t.Context(), tr.ts.URL, tunnelKey(testToken), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		sc.WriteMessage(mustPacket(t, tunnelHead{ID: 1, Method: tunnelRoomMethod, Path: "/v1/room/vazia?role=dial"}, nil))
+		// O leitor começa antes de join. Impedir a entrada na sala (e o
+		// início da espera) até encher a fila de quatro mensagens.
+		in, out := tr.tap.counts()
+		tr.hub.mu.Lock()
+		unlock := sync.OnceFunc(tr.hub.mu.Unlock)
+		defer unlock()
+		if err := sc.WriteMessage(mustPacket(t, tunnelHead{ID: 1, Method: tunnelRoomMethod, Path: "/v1/room/vazia?role=dial"}, nil)); err != nil {
+			t.Fatal(err)
+		}
 		go func() {
 			junk := make([]byte, 32<<10)
 			junk[0] = tunnelwire.RoomData
@@ -529,7 +546,9 @@ func TestRoomRefuseWithUnread(t *testing.T) {
 				}
 			}
 		}()
-		time.Sleep(800 * time.Millisecond) // a recusa já foi
+		tr.tap.waitBytes(t, in+5*roomChunk, 0)
+		unlock()
+		tr.tap.waitBytes(t, 0, out+1)
 		raw.SetReadDeadline(time.Now().Add(3 * time.Second))
 		m, err := sc.ReadMessage()
 		if err != nil {
@@ -545,19 +564,20 @@ func TestRoomRefuseWithUnread(t *testing.T) {
 // TestRoomCloseWithUnread: quem escreve o fim e fecha, com dados da outra
 // ponta ainda por ler, não perde o fim (um corte viraria um reset no TCP).
 func TestRoomCloseWithUnread(t *testing.T) {
-	o := startHub(t, func(c *HubConfig) { c.DialWait = 5 * time.Second })
 	data := bytes.Repeat([]byte("fim-da-sessao-"), 40000) // ~560 KB
 	for i := range 3 {
-		o.Room = fmt.Sprintf("unread-%d", i)
+		tr := startTunnel(t, HubConfig{DialWait: 5 * time.Second})
+		o := Options{URL: tr.ts.URL, Token: testToken, Room: fmt.Sprintf("unread-%d", i)}
 		l := listen(t, o)
 		lc := make(chan net.Conn, 1)
 		go func() { c, _ := l.Accept(); lc <- c }()
-		time.Sleep(150 * time.Millisecond)
+
 		dc := dialT(t, o)
-		lconn := <-lc
+		lconn := receive(t, lc)
 		if lconn == nil {
 			t.Fatal("a escuta falhou")
 		}
+		_, out := tr.tap.counts()
 		// A escuta manda lixo ao dial, que nunca o lê.
 		go func() {
 			junk := make([]byte, 32<<10)
@@ -567,7 +587,8 @@ func TestRoomCloseWithUnread(t *testing.T) {
 				}
 			}
 		}()
-		time.Sleep(200 * time.Millisecond)
+		// O leitor do dial fica parado a entregar o primeiro bloco.
+		tr.tap.waitBytes(t, 0, out+3*roomChunk)
 		wrote := make(chan error, 1)
 		go func() {
 			_, err := dc.Write(data)
@@ -594,14 +615,16 @@ func TestRoomCloseWithUnread(t *testing.T) {
 // TestTunnelUnknownWithUnread: o 501 chega mesmo com dados do cliente por
 // ler no relay.
 func TestTunnelUnknownWithUnread(t *testing.T) {
-	o := startHub(t, nil)
 	for range 5 {
-		sc, raw, err := rawTunnel(context.Background(), strings.Replace(o.URL, "ws", "http", 1), tunnelKey(testToken), nil)
+		tr := startTunnel(t, HubConfig{})
+		sc, raw, err := rawTunnel(t.Context(), tr.ts.URL, tunnelKey(testToken), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
+		_, out := tr.tap.counts()
+		pkt := mustPacket(t, tunnelHead{ID: 9, Method: "OUTRA"}, nil)
 		go func() {
-			sc.WriteMessage(mustPacket(t, tunnelHead{ID: 9, Method: "OUTRA"}, nil))
+			sc.WriteMessage(pkt)
 			junk := make([]byte, 32<<10)
 			for range 200 {
 				if sc.WriteMessage(junk) != nil {
@@ -609,7 +632,7 @@ func TestTunnelUnknownWithUnread(t *testing.T) {
 				}
 			}
 		}()
-		time.Sleep(500 * time.Millisecond)
+		tr.tap.waitBytes(t, 0, out+1)
 		raw.SetReadDeadline(time.Now().Add(3 * time.Second))
 		m, err := sc.ReadMessage()
 		if err != nil {

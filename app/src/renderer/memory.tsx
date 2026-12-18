@@ -149,12 +149,17 @@ export function MemoryView(props: {
   projectId: string | null;
   onProject: (p: Project) => void;
   onPending: (n: number) => void;
+  /** Muda a cada clique no botão «Por rever» da barra: abre esse ecrã. */
+  startReview?: number;
   fail: (e: unknown) => void;
 }) {
   const { client, connected, projects, onPending, fail } = props;
   const [info, setInfo] = useState<{ client: AgentClient; enabled: boolean; external?: boolean }>();
   const enabled = info?.client === client ? info.enabled : null;
-  const [view, setView] = useState<View>({ k: 'today' });
+  const [view, setView] = useState<View>(props.startReview ? { k: 'review' } : { k: 'today' });
+  useEffect(() => {
+    if (props.startReview) setView({ k: 'review' });
+  }, [props.startReview]);
   const [pending, setPending] = useState<MemProposal[]>([]);
   const [titles, setTitles] = useState<Record<string, string>>({});
   const [sessionsOf, setSessionsOf] = useState<Record<string, Session[]>>({});

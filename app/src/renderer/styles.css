@@ -2463,3 +2463,8 @@ label.mem-row:hover {
   font-family: var(--mono, monospace);
   font-size: 12px;
 }
+
+/* Botão da barra que abre «Por rever», com o total. */
+.review-btn .state {
+  margin-left: 6px;
+}

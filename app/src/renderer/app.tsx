@@ -1377,8 +1377,12 @@ function App() {
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
 
+  // Conta as propostas em «Por rever» (definida mais abaixo, com o cliente).
+  const refreshPending = useRef<() => void>(() => {});
+
   /** Um pedido foi respondido: toca o aviso, se estiver ligado nas Definições. */
   function answered() {
+    refreshPending.current();
     const st = settingsRef.current;
     if (!st?.notifySound) return;
     if (st.notifyOnlyAway && document.hasFocus()) return;
@@ -1452,6 +1456,7 @@ function App() {
   const [log, setLog] = useState<string[]>([]);
   const [now, setNow] = useState(Date.now());
   const [memPending, setMemPending] = useState(0); // propostas da memória à espera em «Por rever»
+  const [memStart, setMemStart] = useState(0); // muda a cada clique em «Por rever»: a memória abre aí
   const [newProjectLinks, setNewProjectLinks] = useState<string[]>([]);
   const [memEnabled, setMemEnabled] = useState(false); // o hub tem a memória ligada (--memory)
   const [folders, setFolders] = useState<Record<string, string>>(() => {
@@ -1657,6 +1662,12 @@ function App() {
       .catch(fail);
   }, [client, link.connected, fail]);
 
+  // Fora da memória, o pedido de abrir em «Por rever» caduca: entrar depois
+  // pelas Definições abre em «Hoje», como sempre.
+  useEffect(() => {
+    if (settingsAt !== 'memoria') setMemStart(0);
+  }, [settingsAt]);
+
   // A memória do hub: se está ligada e quantas propostas esperam em «Por rever».
   useEffect(() => {
     if (!client || !link.connected) return;
@@ -1670,6 +1681,25 @@ function App() {
       })
       .catch(() => setMemEnabled(false)); // hub antigo, sem memory.*
   }, [client, link.connected]);
+  // O total também muda sem a app mexer na memória: uma conversa propõe, a
+  // memória automática propõe. Conta no fim de cada pedido e de minuto a minuto.
+  useEffect(() => {
+    if (!client || !link.connected || !memEnabled) return;
+    let active = true;
+    const count = () => {
+      client
+        .call<unknown[]>('memory.review.list', { status: 'pending' })
+        .then((ps) => active && setMemPending((ps ?? []).length))
+        .catch(() => {});
+    };
+    refreshPending.current = count;
+    const t = setInterval(count, 60_000);
+    return () => {
+      active = false;
+      clearInterval(t);
+      refreshPending.current = () => {};
+    };
+  }, [client, link.connected, memEnabled]);
 
   // Ao abrir (mesmo bloqueado), se ficou ligado e com conversas em controlo
   // remoto ou links de coworking, liga-se sozinho, para elas voltarem a ter as
@@ -2700,13 +2730,18 @@ function App() {
             Browser
           </button>
         )}
-        <button
-          className={'secondary' + (settingsAt ? ' active' : '')}
-          onClick={() => setSettingsAt(settingsAt ? null : memPending ? 'memoria' : 'ligacao')}
-          disabled={!settings}
-          title={memPending ? `Memória: ${memPending} proposta(s) por rever` : undefined}
-        >
-          {memPending ? `Definições · ${memPending}` : 'Definições'}
+        {memEnabled && memPending > 0 && (
+          <button
+            className="secondary review-btn"
+            onClick={() => (setMemStart((n) => n + 1), setSettingsAt('memoria'))}
+            disabled={!settings}
+            title={`Memória: ${memPending} proposta${memPending === 1 ? '' : 's'} à espera da tua aprovação. Abre «Por rever».`}
+          >
+            Por rever <span className="state pausado">{memPending}</span>
+          </button>
+        )}
+        <button className={'secondary' + (settingsAt ? ' active' : '')} onClick={() => setSettingsAt(settingsAt ? null : 'ligacao')} disabled={!settings}>
+          Definições
         </button>
         <button className="secondary lock-btn" onClick={lockNow} disabled={!settings} title="Bloquear o COMPILOT (Ctrl+L): tapa a janela até escreveres a password. O trabalho em curso continua." aria-label="Bloquear">
           <IconLock />
@@ -2918,6 +2953,7 @@ function App() {
               projectId={projectId}
               onProject={(p) => setProjects((ps) => ps.map((x) => (x.id === p.id ? p : x)))}
               onPending={setMemPending}
+              startReview={memStart}
               fail={fail}
             />
                 ),

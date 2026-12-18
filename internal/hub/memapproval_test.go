@@ -86,6 +86,9 @@ func TestAutoAcceptConfig(t *testing.T) {
 	if err := set(func(c map[string]any) { c["auto_accept_connector"] = false }); err != nil || info.Config.AutoAcceptConnector || !info.Config.AutoAcceptExtract {
 		t.Fatalf("desligar só uma: %+v %v", info, err)
 	}
+	if err := set(old); err != nil || info.Config.AutoAcceptConnector || !info.Config.AutoAcceptExtract {
+		t.Fatalf("a app antiga não preservou as opções independentes: %+v %v", info.Config, err)
+	}
 }
 
 func TestAutoAcceptConversation(t *testing.T) {
@@ -262,9 +265,13 @@ func TestAutoAcceptExtraction(t *testing.T) {
 	}
 
 	writeTranscript(t, f.home, f.gel.Dir, "s-gel", "uma frase longa para citar", "ok", "outra mensagem", "ok")
+	bases := map[string]string{}
+	for _, p := range ps {
+		bases[p.Note.Name] = p.Result
+	}
 	answer = `{"candidates":[
-		{"action":"update","name":"local","description":"d","type":"project","body":"dois","confidence":"medium"},
-		{"action":"update","name":"geral","scope":"company","description":"d","type":"project","body":"dois","confidence":"low"}]}`
+		{"action":"update","base":"` + bases["local"] + `","name":"local","description":"d","type":"project","body":"dois","confidence":"medium"},
+		{"action":"update","base":"` + bases["geral"] + `","name":"geral","scope":"company","description":"d","type":"project","body":"dois","confidence":"low"}]}`
 	if _, err := f.h.memExtractRun(memInstA, []byte(`{"session":"s-gel"}`)); err != nil {
 		t.Fatal(err)
 	}
@@ -274,6 +281,72 @@ func TestAutoAcceptExtraction(t *testing.T) {
 			t.Fatalf("Ler agora: %+v %v", j, err)
 		}
 	}
+}
+
+func TestExtractionUpdateWithoutBase(t *testing.T) {
+	f := newSchedFixture(t)
+	setApproval(t, f.memFixture, false, true)
+	job := extractJob{Inst: memInstA, Session: Session{ID: "s-gel"}, Project: f.gel}
+	sc := memory.ProjectScope(f.gel.ID)
+	c := candidate{Action: "update", Name: "local", Type: "project", Description: "d", Body: "original"}
+	n, err := f.mem.Create(memInstA, sc, c.note(), memory.Origin{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Body = "proposta"
+	if err := f.h.applyExtraction(job, extraction{Candidates: []candidate{c}}); err != nil {
+		t.Fatal(err)
+	}
+	if cur, err := f.mem.Read(memInstA, sc, c.Name); err != nil || cur.Version != n.Version {
+		t.Fatalf("nota alterada: %+v %v", cur, err)
+	}
+	ps, err := f.mem.Proposals(memInstA, memory.Pending)
+	if err != nil || len(ps) != 1 || ps[0].Base != n.Version || ps[0].Action != "update" {
+		t.Fatalf("pendentes: %+v %v", ps, err)
+	}
+	if _, err := f.mem.Accept(memInstA, ps[0].ID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestExtractionPendingBaseAndSources(t *testing.T) {
+	del := memory.Proposal{Action: memory.ActDelete, Base: "A", Note: memory.Note{Name: "local"}}
+	other := del
+	other.Base = "B"
+	if !sameProposal(del, del) || sameProposal(del, other) {
+		t.Fatal("a remoção só é equivalente com a mesma base")
+	}
+	f := newSchedFixture(t)
+	job := extractJob{Inst: memInstA, Session: Session{ID: "s-gel"}, Project: f.gel}
+	sc := memory.ProjectScope(f.gel.ID)
+	c := candidate{Action: "update", Name: "local", Type: "project", Description: "d", Body: "A"}
+	a, err := f.mem.Create(memInstA, sc, c.note(), memory.Origin{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	apply := func(base string, mark memory.ConnectorMark, want int) {
+		t.Helper()
+		c.Base, c.Body = base, "proposta"
+		for range 2 {
+			if err := f.h.applyExtraction(job, extraction{Candidates: []candidate{c}, mark: &mark}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		ps, err := f.mem.Proposals(memInstA, memory.Pending)
+		if err != nil || len(ps) != want || !slices.ContainsFunc(ps, func(p memory.Proposal) bool {
+			return p.Base == base && p.Origin.Sources == mark.SourceText()
+		}) {
+			t.Fatalf("base %s, fontes %q: %+v %v", base, mark.SourceText(), ps, err)
+		}
+	}
+	apply(a.Version, memory.ConnectorMark{}, 1)
+	c.Body = "B"
+	b, err := f.mem.Update(memInstA, sc, c.note(), a.Version, memory.Origin{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	apply(b.Version, memory.ConnectorMark{}, 2)
+	apply(b.Version, memory.ConnectorMark{Sources: []memory.ConnectorSource{sourceA}}, 3)
 }
 
 func TestAutoAcceptExtractionExceptions(t *testing.T) {

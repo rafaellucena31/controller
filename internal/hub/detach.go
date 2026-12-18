@@ -219,7 +219,8 @@ func (h *Hub) startRun(r *turnRun, rt runningTurn) error {
 	defer h.cowork.bump() // corre depois de largar h.mu
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if _, busy := h.running[r.session]; busy {
+	// O controlo remoto pode ter arrancado entre liveOf e esta reserva.
+	if _, busy := h.running[r.session]; busy || (!rt.fork && h.live[r.session] != nil) {
 		return errors.New("esta sessão já tem um pedido em curso")
 	}
 	rt.instance, rt.project, rt.run = r.instance, r.project, r

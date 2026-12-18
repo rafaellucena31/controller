@@ -236,14 +236,22 @@ func TestRemoteResumesAfterRestart(t *testing.T) {
 	}
 	h.ResumeRemote()
 	deadline := time.Now().Add(5 * time.Second)
-	for h.liveOf(s.ID, "") == nil || h.liveOf(s.ID, "").url == "" {
+	for {
+		if lv := h.liveOf(s.ID, ""); lv != nil {
+			lv.mu.Lock()
+			url, model := lv.url, lv.conf.Model
+			lv.mu.Unlock()
+			if url != "" {
+				if model != "sonnet" {
+					t.Fatalf("modelo depois de religar: %q", model)
+				}
+				return
+			}
+		}
 		if time.Now().After(deadline) {
 			t.Fatal("o controlo remoto não voltou a ligar")
 		}
 		time.Sleep(20 * time.Millisecond)
-	}
-	if got := h.liveOf(s.ID, "").conf.Model; got != "sonnet" {
-		t.Fatalf("modelo depois de religar: %q", got)
 	}
 }
 

@@ -197,6 +197,21 @@ func TestExtCycleBadToken(t *testing.T) {
 	if err := r.f.h.extSync(t.Context(), before, extManual); err != nil || r.total.Load() != 0 {
 		t.Fatalf("pedido pendente: %v, %d pedidos", err, r.total.Load())
 	}
+	current := r.ext(id)
+	// Mudar o de-para também passa por extSync, já com a revisão atual.
+	for _, links := range []map[string][]string{{}, {"*": {"empresa"}}} {
+		var v extView
+		if err := call(t, r.ws, "memory.ext.setLinks", map[string]any{"id": id, "links": links}, &v, nil); err != nil {
+			t.Fatal(err)
+		}
+		if v.Error != current.Error || r.total.Load() != 0 || len(v.Links) != len(links) {
+			t.Fatalf("de-para com bad_token: %+v, %d pedidos", v, r.total.Load())
+		}
+		frozen()
+	}
+	if err := r.f.h.extSync(t.Context(), r.ext(id), extCycle); err != nil || r.total.Load() != 0 {
+		t.Fatalf("ciclo com bad_token: %v, %d pedidos", err, r.total.Load())
+	}
 	r.mode.Store(rigDown)
 	if v := r.syncNow(id, 1); v.Frozen != "bad_token" || !v.Checked.Equal(since) {
 		t.Fatalf("sem rede: %+v", v)
@@ -464,6 +479,16 @@ func TestExtCycleFrozenPromotion(t *testing.T) {
 	r.visit(1)
 	restore()
 	e := r.ext(id)
+	// Uma atualização normal não pode limpar o congelamento, mesmo que
+	// deixe todos os campos coerentes com o estado anterior à recusa.
+	_, err := r.f.mem.UpdateExternal(memInstB, id, func(x *memory.External) error {
+		x.State, x.Reason = old.State, old.Reason
+		x.Frozen, x.FrozenGen, x.FrozenAt = "", "", time.Time{}
+		return nil
+	})
+	if !errors.Is(err, memory.ErrExtChanged) {
+		t.Fatalf("descongelamento sem promoção: %v", err)
+	}
 	for _, rev := range []uint64{old.Rev, e.Rev} {
 		g, err := r.f.mem.NewExtStaging()
 		if err != nil {

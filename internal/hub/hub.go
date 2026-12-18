@@ -103,6 +103,7 @@ type Hub struct {
 
 // runningTurn é um turno em curso: como cancelá-lo e de que instância é.
 type runningTurn struct {
+	fork     bool // pode partir de uma conversa viva sem escrever no seu registo
 	cancel   context.CancelFunc
 	instance string
 	project  string
@@ -938,7 +939,7 @@ func (h *Hub) chat(ctx context.Context, lc *link.Conn, inst string, req ChatRequ
 	run.by = req.by
 	tctx, cancel := h.turnContext(ctx, req.Detach)
 	t.Inbox = &Inbox{}
-	if err := h.startRun(run, runningTurn{cancel: cancel, inbox: t.Inbox}); err != nil {
+	if err := h.startRun(run, runningTurn{cancel: cancel, inbox: t.Inbox, fork: req.Fork}); err != nil {
 		cancel()
 		return nil, err
 	}

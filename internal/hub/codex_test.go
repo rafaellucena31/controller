@@ -56,6 +56,15 @@ func fakeCodex(out string) {
 		fmt.Println(`{"type":"turn.failed","error":{"message":"quota esgotada"}}`)
 		return
 	}
+	if strings.HasSuffix(string(prompt), "criar nota local") {
+		fmt.Println(`{"type":"item.completed","item":{"type":"file_change","status":"completed","changes":[{"path":"nota.txt","kind":"add"}]}}`)
+	}
+	if string(prompt) == "criar nota remota" {
+		if err := fakeCodexRemoteWrite(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+	}
 	for _, l := range []string{
 		`{"type":"thread.started","thread_id":"t1"}`,
 		`{"type":"turn.started"}`,
@@ -70,6 +79,41 @@ func fakeCodex(out string) {
 	} {
 		fmt.Println(l)
 	}
+}
+
+// O Codex falso usa a ponte MCP que recebeu para esta conversa.
+func fakeCodexRemoteWrite() error {
+	for _, arg := range os.Args {
+		addr, ok := strings.CutPrefix(arg, "mcp_servers.remote.args=['--mcp-bridge','")
+		if !ok {
+			continue
+		}
+		c, err := net.DialTimeout("tcp", strings.TrimSuffix(addr, "']"), 5*time.Second)
+		if err != nil {
+			return err
+		}
+		defer c.Close()
+		c.SetDeadline(time.Now().Add(5 * time.Second))
+		fmt.Fprintln(c, os.Getenv(EnvMCPToken))
+		dec := json.NewDecoder(c)
+		for i, params := range []string{
+			`{"name":"write_file","arguments":{"path":"nota.txt","content":"olá"}}`,
+			`{"name":"edit_file","arguments":{"path":"nota.txt","old_string":"olá","new_string":"olá mundo"}}`,
+		} {
+			fmt.Fprintf(c, `{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":%s}`+"\n", i+1, params)
+			var reply struct {
+				Result *struct{ IsError bool }
+			}
+			if err := dec.Decode(&reply); err != nil {
+				return err
+			}
+			if reply.Result == nil || reply.Result.IsError {
+				return fmt.Errorf("falhou a chamada remota %d", i+1)
+			}
+		}
+		return nil
+	}
+	return fmt.Errorf("sem ponte MCP remota")
 }
 
 // codexEvents junta os eventos compilot_agent que o hub manda para o COMPILOT.
@@ -252,7 +296,9 @@ func TestCodexToolOverMCP(t *testing.T) {
 	}
 	defer m.ln.Close()
 	var evs codexEvents
-	args, cleanup, err := m.mcpArgs(turnTools{codex: &CodexCLI{Bin: os.Args[0]}, emit: evs.emit})
+	h, p, id := filesFixture(t)
+	sess := &mcpSession{changes: h.trackFiles(p, id, EngineClaude, false)}
+	args, cleanup, err := m.mcpArgs(turnTools{codex: &CodexCLI{Bin: os.Args[0]}, codexOpen: true, codexDir: p.Dir, session: sess, emit: evs.emit})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -295,13 +341,17 @@ func TestCodexToolOverMCP(t *testing.T) {
 	if l, _ := json.Marshal(read()); !strings.Contains(string(l), `"name":"codex"`) || !strings.Contains(string(l), `"readOnlyHint":true`) {
 		t.Fatalf("tools/list = %s", l)
 	}
-	fmt.Fprintln(c, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"codex","arguments":{"description":"d","prompt":"p"},"_meta":{"claudecode/toolUseId":"toolu_9"}}}`)
+	fmt.Fprintln(c, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"codex","arguments":{"description":"d","prompt":"criar nota local"},"_meta":{"claudecode/toolUseId":"toolu_9"}}}`)
 	res := read()["result"].(map[string]any)
 	if res["isError"] != false || !strings.Contains(fmt.Sprint(res["content"]), "AZUL") {
 		t.Fatalf("resultado = %v", res)
 	}
 	if evs.list()[0]["id"] != "toolu_9" {
 		t.Fatalf("o agente não ficou com o id da chamada do Claude: %v", evs.list()[0])
+	}
+	files := listed(t, h, p, id)
+	if len(files) != 1 || files[0].Path != filepath.Join(p.Dir, "nota.txt") || files[0].Engine != "agent" {
+		t.Fatalf("alterações do agente na conversa do Claude: %+v", files)
 	}
 
 	start := time.Now()

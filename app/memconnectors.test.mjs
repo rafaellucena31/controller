@@ -20,7 +20,7 @@ registerHooks({
     }
     if (specifier === './memauto') return next('./memauto.tsx', context);
     if (specifier === './md' || specifier === './chat') {
-      return { shortCircuit: true, url: 'data:text/javascript,export const Markdown=null,EFFORTS=[],MODELS=[]' };
+      return { shortCircuit: true, url: 'data:text/javascript,export const Markdown=({text})=>text,EFFORTS=[],MODELS=[]' };
     }
     return next(specifier, context);
   },
@@ -45,7 +45,7 @@ registerHooks({
     return { format: 'module', source, shortCircuit: true };
   },
 });
-const { MemoryView } = await import('./src/renderer/memory.tsx');
+const { MemoryView, useMemoryReview } = await import('./src/renderer/memory.tsx');
 const { MemoryAutoSettings } = await import('./src/renderer/memauto.tsx');
 const { ProjectExternalPicker, createProjectWithMemory } = await import('./src/renderer/memconnectors.tsx');
 
@@ -101,7 +101,12 @@ class Element {
 const connector = { id: 'c', name: 'Equipa', relay, projects: [], state: 'published', published: '2026-03-01T10:00:00Z', all: true };
 const ext = { id: 'x', name: 'Equipa externa', alias: 'equipa', relay, projects: [], links: {}, state: 'current', checked: '2026-03-01T10:00:00Z' };
 
-async function mount(t, handlers = {}, view = props => createElement(MemoryView, props)) {
+function MemoryPage(props) {
+  const review = useMemoryReview(props.client, props.connected);
+  return createElement(MemoryView, { ...props, review });
+}
+
+async function mount(t, handlers = {}, view = props => createElement(MemoryPage, props)) {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   globalThis.window = { HTMLIFrameElement: class {} };
   const doc = {
@@ -132,7 +137,7 @@ async function mount(t, handlers = {}, view = props => createElement(MemoryView,
     },
   };
   const projects = [{ id: 'p', name: 'Local' }];
-  const props = { client, projects, connected: true, fail: assert.fail, onPending() {} };
+  const props = { client, projects, connected: true, fail: assert.fail };
   const render = async () => act(async () => { root.render(view(props)); });
   await render();
   return { dom, calls, replies, render, props };
@@ -583,6 +588,74 @@ test('uma atualização pendente conserva a cópia anterior e os erros do hub fi
   await click(dom, 'abrir');
   assert.match(dom.textContent, /a memória externa mudou entretanto/);
   assert.ok(dom.button('abrir'));
+});
+
+test('Por rever já montado relê a cada clique e ignora uma resposta antiga', async t => {
+  const { dom, replies, props, render } = await mount(t);
+  let finish;
+  replies['memory.review.list'] = () => new Promise(resolve => { finish = resolve; });
+  props.startReview = 1;
+  await render();
+  assert.equal(typeof finish, 'function');
+  replies['memory.review.list'] = [{ id: '1', action: 'create', scope: {}, origin: { author: 'claude' }, created: ext.checked, note }];
+  props.startReview++;
+  await render();
+  assert.ok(dom.button('Aceitar'));
+  await act(async () => finish([]));
+  assert.ok(dom.button('Aceitar'));
+  replies['memory.review.list'] = [];
+  await click(dom, 'Por rever 1');
+  assert.match(dom.textContent, /Nada à espera/);
+});
+
+test('a primeira contagem pode falhar e a seguinte atualiza a barra e o módulo juntos', async t => {
+  let review;
+  const failures = [];
+  const fail = e => failures.push(e.message);
+  function Page(props) {
+    review = useMemoryReview(props.client, props.connected);
+    return review.enabled && createElement(MemoryView, { ...props, review, fail });
+  }
+  const { dom, replies } = await mount(t, {
+    'memory.review.list': () => { throw Error('indisponível'); },
+  }, props => createElement(Page, props));
+  assert.deepEqual(failures, ['indisponível']);
+  assert.ok(review.enabled && dom.button('Hoje'));
+  replies['memory.review.list'] = [{ id: '1', action: 'create', scope: {}, origin: { author: 'claude' }, created: ext.checked, note }];
+  await act(async () => review.refresh());
+  assert.equal(review.pending.length, 1);
+  assert.ok(dom.button('Por rever 1'));
+});
+
+test('uma falha na lista mantém a memória disponível e permite tentar de novo', async t => {
+  const { dom, replies, props, render } = await mount(t);
+  const failures = [];
+  props.fail = e => failures.push(e.message);
+  replies['memory.review.list'] = () => { throw Error('lista indisponível'); };
+  props.startReview = 1;
+  await render();
+  assert.deepEqual(failures, ['lista indisponível']);
+  assert.ok(dom.button('Hoje') && dom.button('Partilha'));
+  replies['memory.review.list'] = [{ id: '1', action: 'create', scope: {}, origin: { author: 'claude' }, created: ext.checked, note }];
+  props.startReview++;
+  await render();
+  assert.ok(dom.button('Aceitar'));
+});
+
+test('uma correção enviada para revisão atualiza a lista sem fechar o painel', async t => {
+  const { dom, replies } = await mount(t, {
+    'memory.list': [note], 'memory.read': { ...note, version: 'a', body: 'texto' },
+    'memory.correct': { action: 'none', proposal: 'p', reason: 'Proposta enviada' },
+  });
+  await click(dom, 'Empresa');
+  await click(dom, 'abrir');
+  await click(dom, 'Pedir correção');
+  const input = dom.find('TEXTAREA')[0];
+  act(() => { input.value = 'corrigir'; Simulate.change(input); });
+  replies['memory.review.list'] = [{ id: 'p', action: 'update', scope: {}, origin: { author: 'claude' }, created: ext.checked, note }];
+  await click(dom, 'Pedir correção');
+  assert.match(dom.textContent, /Proposta enviada/);
+  assert.ok(dom.button('Por rever 1'));
 });
 
 test('Por rever distingue as propostas com fontes e só conta as elegíveis para Aceitar todas', async t => {

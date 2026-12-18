@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtemp, mkdir, writeFile, readFile, rm, unlink } from 'node:fs/promises';
+import fs, { mkdtemp, mkdir, open, readdir, writeFile, readFile, rm, unlink } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
+import { EventEmitter } from 'node:events';
+import { runInNewContext } from 'node:vm';
+import ts from 'typescript';
 import { hostname, tmpdir } from 'node:os';
 import { join, relative, sep } from 'node:path';
 import { FileAccess, decodeFile, encodeFile, fileInfo, openText, repository, saveText } from './src/main/files.ts';
@@ -70,6 +74,122 @@ test('o hash deteta até alterações do mesmo tamanho e volta a conferir a conf
   await unlink(path);
   assert.deepEqual(await saveText(path, data), { conflict: true, version: 'missing' });
   assert.ok(!(await saveText(path, { ...data, version: 'missing' })).conflict);
+});
+
+async function saveFixture(t) {
+  const dir = await temp(t);
+  const path = join(dir, 'a');
+  await writeFile(path, 'original comprido');
+  const data = { ...await openText(path), text: 'curto' };
+  const handle = await open(path);
+  await handle.close();
+  return { dir, path, data, proto: Object.getPrototypeOf(handle) };
+}
+
+test('uma falha a meio da escrita deixa só o original intacto', async t => {
+  const { dir, path, data, proto } = await saveFixture(t);
+  t.mock.method(proto, 'writeFile', async function (bytes) {
+    await this.write(bytes.subarray(0, 2));
+    throw new Error('sem espaço');
+  });
+  await assert.rejects(saveText(path, data), /sem espaço/);
+  assert.equal(await readFile(path, 'utf8'), 'original comprido');
+  assert.deepEqual(await readdir(dir), ['a']);
+});
+
+test('conflito no fim da gravação conserva a edição externa e remove o temporário', async t => {
+  const { dir, path, data, proto } = await saveFixture(t);
+  const sync = proto.sync;
+  t.mock.method(proto, 'sync', async function () {
+    await sync.call(this);
+    await writeFile(path, 'edição externa');
+  });
+  const result = await saveText(path, data);
+  assert.equal(await readFile(path, 'utf8'), 'edição externa');
+  assert.deepEqual(result, { conflict: true, version: (await openText(path)).version });
+  assert.deepEqual(await readdir(dir), ['a']);
+});
+
+test('gravações concorrentes respeitam a versão e encurtam sem deixar restos', async t => {
+  const { dir, path, data } = await saveFixture(t);
+  if (process.platform !== 'win32') await fs.chmod(path, 0o750);
+  const [first, second] = await Promise.all([saveText(path, data), saveText(path, { ...data, text: 'outra' })]);
+  assert.equal(first.conflict, false);
+  assert.deepEqual(second, { conflict: true, version: first.version });
+  assert.equal(await readFile(path, 'utf8'), 'curto');
+  if (process.platform !== 'win32') assert.equal((await fs.stat(path)).mode & 0o777, 0o750);
+  assert.deepEqual(await readdir(dir), ['a']);
+});
+
+test('Windows repete falhas transitórias do rename e revalida o destino', { skip: process.platform !== 'win32' }, async t => {
+  const { dir, path, data } = await saveFixture(t);
+  const rename = fs.rename;
+  const errors = ['EPERM', 'EBUSY', 'EACCES'];
+  const mock = t.mock.method(fs, 'rename', async (tmp, dest) => {
+    const code = errors.shift();
+    if (code) throw Object.assign(Error(code), { code });
+    return rename(tmp, dest);
+  });
+  syncBuiltinESMExports();
+  try {
+    const saved = await saveText(path, data);
+    assert.equal(saved.conflict, false);
+    assert.equal(mock.mock.callCount(), 4);
+    mock.mock.mockImplementationOnce(async () => {
+      await writeFile(path, 'externo');
+      throw Object.assign(Error('ocupado'), { code: 'EBUSY' });
+    });
+    assert.ok((await saveText(path, { ...data, version: saved.version })).conflict);
+    assert.equal(await readFile(path, 'utf8'), 'externo');
+    assert.deepEqual(await readdir(dir), ['a']);
+  } finally {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test('packed-refs distingue Feature de feature e aceita hashes em maiúsculas', async t => {
+  const root = await temp(t);
+  const git = join(root, '.git');
+  await mkdir(git);
+  await writeFile(join(git, 'packed-refs'), 'a'.repeat(40) + ' refs/heads/Feature\n' + 'B'.repeat(40) + ' refs/heads/feature\n');
+  for (const [branch, commit] of [['Feature', 'aaaaaaa'], ['feature', 'bbbbbbb']]) {
+    await writeFile(join(git, 'HEAD'), 'ref: refs/heads/' + branch + '\n');
+    assert.equal((await repository(join(root, 'a'))).commit, commit);
+  }
+});
+
+test('Voltar ao editor conserva bandeja e agent até a saída ser confirmada', async () => {
+  const app = Object.assign(new EventEmitter(), { requestSingleInstanceLock: () => true, whenReady: () => new Promise(() => {}) });
+  const webContents = new EventEmitter();
+  let answer = 0;
+  const stopped = [];
+  const modules = {
+    electron: { app, protocol: { registerSchemesAsPrivileged() {} }, dialog: { showMessageBoxSync: () => answer } },
+    './pinned': { stopPinned: () => stopped.push('pinned') },
+    './browser': { stopBrowser: () => stopped.push('browser') },
+  };
+  async function load(name, setup = '') {
+    const source = await readFile(new URL('./src/main/' + name + '.ts', import.meta.url), 'utf8');
+    const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } });
+    const exports = {};
+    runInNewContext(outputText + setup, { exports, process, stopped, require: id => modules[id] ?? {} });
+    return exports;
+  }
+  const { confirmFileClose } = await load('files-ipc');
+  confirmFileClose({ webContents });
+  await load('main', `tray = { destroy: () => stopped.push('tray') }; child = { kill: () => stopped.push('agent') };`);
+  function quit() {
+    app.emit('before-quit');
+    let discard = false;
+    webContents.emit('will-prevent-unload', { preventDefault() { discard = true; } });
+    if (discard) app.emit('will-quit');
+  }
+  quit();
+  assert.deepEqual(stopped, []);
+  answer = 1;
+  quit();
+  assert.deepEqual(stopped.sort(), ['agent', 'browser', 'pinned', 'tray']);
 });
 
 test('repositório, worktree com gitdir relativo, submódulo e HEAD destacado', async t => {

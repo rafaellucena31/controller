@@ -12,7 +12,7 @@ import { AssessmentView } from './assessment';
 import { MemoryAutoSettings } from './memauto';
 import { createProjectWithMemory, ProjectExternalPicker, type ExternalPicks } from './memconnectors';
 import { MemoryRelaySettings } from './memrelay';
-import { MemoryLinks, MemoryView } from './memory';
+import { MemoryLinks, MemoryView, useMemoryReview } from './memory';
 import { PlansView } from './plans';
 import { moveInLists, patchSession, restoreExpanded, shortPath, unlistedChats, withExpanded, type ProjectSessions } from './projects';
 import { playNotifySound } from './sound';
@@ -1523,10 +1523,11 @@ function App() {
   lockRef.current = lockNow;
   const [log, setLog] = useState<string[]>([]);
   const [now, setNow] = useState(Date.now());
-  const [memPending, setMemPending] = useState(0); // propostas da memória à espera em «Por rever»
+  const review = useMemoryReview(client, link.connected);
+  const memPending = review.pending.length;
   const [memStart, setMemStart] = useState(0); // muda a cada clique em «Por rever»: a memória abre aí
-  const [externalClient, setExternalClient] = useState<AgentClient | null>(null);
-  const [memEnabled, setMemEnabled] = useState(false); // o hub tem a memória ligada (--memory)
+  const externalClient = review.external ? client : null;
+  const memEnabled = review.enabled;
   const [folders, setFolders] = useState<Record<string, string>>(() => {
     try {
       const o = JSON.parse(localStorage.getItem('compilot.folders') ?? '{}');
@@ -1794,44 +1795,22 @@ function App() {
     if (settingsAt !== 'memoria') setMemStart(0);
   }, [settingsAt]);
 
-  // A memória do hub: se está ligada e quantas propostas esperam em «Por rever».
   useEffect(() => {
-    setExternalClient(null);
     setNewProject(prev => prev && { ...prev, external: {} });
-    if (!client || !link.connected) return;
-    let active = true;
-    client
-      .call<{ enabled: boolean; external?: boolean }>('memory.info')
-      .then(async (r) => {
-        if (!active) return;
-        setMemEnabled(!!r?.enabled);
-        if (!r?.enabled) return setMemPending(0);
-        if (r.external) setExternalClient(client);
-        const ps = await client.call<unknown[]>('memory.review.list', { status: 'pending' });
-        if (active) setMemPending((ps ?? []).length);
-      })
-      .catch(() => { if (active) setMemEnabled(false); }); // hub antigo, sem memory.*
-    return () => { active = false; };
   }, [client, link.connected]);
   // O total também muda sem a app mexer na memória: uma conversa propõe, a
   // memória automática propõe. Conta no fim de cada pedido e de minuto a minuto.
   useEffect(() => {
-    if (!client || !link.connected || !memEnabled) return;
-    let active = true;
-    const count = () => {
-      client
-        .call<unknown[]>('memory.review.list', { status: 'pending' })
-        .then((ps) => active && setMemPending((ps ?? []).length))
-        .catch(() => {});
-    };
+    if (!memEnabled) return;
+    const count = review.refresh;
+    count();
     refreshPending.current = count;
     const t = setInterval(count, 60_000);
     return () => {
-      active = false;
       clearInterval(t);
       refreshPending.current = () => {};
     };
-  }, [client, link.connected, memEnabled]);
+  }, [memEnabled, review.refresh]);
 
   // Ao abrir (mesmo bloqueado), se ficou ligado e com conversas em controlo
   // remoto ou links de coworking, liga-se sozinho, para elas voltarem a ter as
@@ -3089,7 +3068,7 @@ function App() {
               projects={projects}
               projectId={projectId}
               onProject={(p) => setProjects((ps) => ps.map((x) => (x.id === p.id ? p : x)))}
-              onPending={setMemPending}
+              review={review}
               startReview={memStart}
               fail={fail}
             />

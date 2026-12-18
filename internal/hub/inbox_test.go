@@ -89,6 +89,11 @@ func fakeLiveClaude() {
 		}
 		out.Encode(replay)
 		out.Encode(map[string]any{"type": "system", "subtype": "init", "tools": []string{}})
+		if path, ok := strings.CutPrefix(text, "escrever: "); ok {
+			for _, line := range fileEvents("Write", path, false) {
+				fmt.Println(line)
+			}
+		}
 		out.Encode(map[string]any{"type": "stream_event", "event": map[string]any{"type": "content_block_delta", "delta": map[string]any{"type": "text_delta", "text": "eco: " + text}}})
 		out.Encode(map[string]any{"type": "result", "subtype": "success", "result": "eco: " + text, "session_id": "s"})
 	}

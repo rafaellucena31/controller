@@ -166,6 +166,12 @@ func TestExternalGenerations(t *testing.T) {
 	if gs := gens(t, s, ws, e.ID); len(gs) != 1 || gs[0] != e2.Gen || e2.Gen == e1.Gen {
 		t.Fatalf("gerações: %v (%s)", gs, e2.Gen)
 	}
+	if _, err := s.ExternalViewNotes(e1, "gel"); !errors.Is(err, ErrExtChanged) {
+		t.Fatalf("vista da geração anterior: %v", err)
+	}
+	if notes, err := s.ExternalViewNotes(e2, "gel"); err != nil || len(notes) != 1 || notes[0].Body != "D:\\docs" {
+		t.Fatalf("vista atual: %v %v", notes, err)
+	}
 
 	// O de-para mudou entretanto: nada muda e a geração preparada sai.
 	if _, err := s.UpdateExternal(ws, e.ID, func(x *External) error { x.Rev++; return nil }); err != nil {

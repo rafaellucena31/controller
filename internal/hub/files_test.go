@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -60,6 +61,131 @@ func fileEvents(name, path string, fail bool) []string {
 	}
 }
 
+func TestFilesConcurrent(t *testing.T) {
+	h, p, id := filesFixture(t)
+	l := h.trackFiles(p, id, EngineClaude, false)
+	var wg sync.WaitGroup
+	for i := range 24 {
+		wg.Go(func() {
+			l.record(fmt.Sprintf("ficheiro-%d", i), "created", "claude", "", false, time.Time{})
+		})
+		wg.Go(func() {
+			b, err := h.sessionFiles(p.Instance, fileRequest(id))
+			var files []conversationFile
+			if err != nil || json.Unmarshal(b, &files) != nil {
+				t.Errorf("session.files: %s %v", b, err)
+			}
+		})
+	}
+	wg.Wait()
+	files := listed(t, h, p, id)
+	if len(files) != 24 {
+		t.Fatalf("ficaram %d de 24 entradas", len(files))
+	}
+	for _, file := range files {
+		if file.Count != 1 {
+			t.Errorf("%s: %d registos", file.Path, file.Count)
+		}
+	}
+}
+
+func TestFilesRenameRetry(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "session.json")
+	var names []string
+	for range 2 {
+		attempts := 0
+		err := writeFileLog(path, []byte("{}"), func(tmp, dest string) error {
+			attempts++
+			if attempts == 1 {
+				names = append(names, tmp)
+				return os.ErrPermission
+			}
+			return os.Rename(tmp, dest)
+		})
+		if err != nil || attempts != 2 {
+			t.Fatalf("rename: %d tentativas, %v", attempts, err)
+		}
+	}
+	if names[0] == names[1] {
+		t.Fatal("reutilizou o nome temporário")
+	}
+	if err := writeFileLog(path, nil, func(string, string) error { return os.ErrNotExist }); err == nil {
+		t.Fatal("ignorou a falha definitiva")
+	}
+	if files, err := os.ReadDir(dir); err != nil || len(files) != 1 || files[0].Name() != "session.json" {
+		t.Fatalf("temporários: %v %v", files, err)
+	}
+}
+
+func TestFilesLiveReservation(t *testing.T) {
+	h, p, id := filesFixture(t)
+	h.cfg.Backend = fakeCLI(t)
+	t.Cleanup(h.StopRemote)
+	h.running[id] = runningTurn{instance: p.Instance, project: p.ID}
+	if _, err := h.startLive(nil, "", p, id, "", RemoteConf{}); err == nil {
+		t.Error("iniciou controlo remoto numa sessão ocupada")
+	}
+	if _, err := os.Stat(h.filePath(id)); !os.IsNotExist(err) {
+		t.Fatalf("mexeu no registo sem reservar a sessão: %v", err)
+	}
+	delete(h.running, id)
+	h.live[id] = &liveSession{}
+	defer delete(h.live, id)
+	run := newTurnRun(id, p.Instance, p.ID, "", "teste", false)
+	if err := h.startRun(run, runningTurn{}); err == nil {
+		t.Fatal("iniciou um segundo turno depois de o processo ficar pronto")
+	}
+	if err := h.startRun(run, runningTurn{fork: true}); err != nil {
+		t.Fatalf("fork de conversa viva: %v", err)
+	}
+}
+
+func TestFilesLiveSession(t *testing.T) {
+	_, lc, _, s := liveHub(t)
+	if err := call(t, lc, "remote.set", RemoteRequest{Session: s.ID, Enabled: true}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	req := ChatRequest{Project: s.Project, Session: s.ID, Prompt: "escrever: nota.txt"}
+	if err := call(t, lc, "chat.send", req, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := call(t, lc, "remote.set", RemoteRequest{Session: s.ID, Enabled: false}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	var files []conversationFile
+	if err := call(t, lc, "session.files", map[string]string{"session": s.ID}, &files, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != 1 || filepath.Base(files[0].Path) != "nota.txt" || files[0].Action != "created" {
+		t.Fatalf("registo após desligar o controlo remoto: %+v", files)
+	}
+}
+
+func TestFilesNewestFirst(t *testing.T) {
+	h, p, id := filesFixture(t)
+	l := h.trackFiles(p, id, EngineClaude, false)
+	at := time.Unix(100, 0)
+	l.record("z", "created", "claude", "", false, at)
+	l.record("a", "created", "claude", "", false, at.Add(time.Minute))
+	l.record("z", "modified", "claude", "", false, at.Add(2*time.Minute))
+	files := listed(t, h, p, id)
+	if len(files) != 2 || filepath.Base(files[0].Path) != "z" || filepath.Base(files[1].Path) != "a" {
+		t.Fatalf("ordem da última alteração: %+v", files)
+	}
+}
+
+func TestFilesWindowsPath(t *testing.T) {
+	h, p, id := filesFixture(t)
+	l := h.trackFiles(p, id, EngineClaude, false)
+	// O agent pode ser Windows mesmo quando o hub não é.
+	l.record(`C:\Dir\a.txt`, "created", "agent", "PC", true, time.Time{})
+	l.record("c:/dir/A.txt", "modified", "agent", "PC", true, time.Time{})
+	if files := listed(t, h, p, id); len(files) != 1 || files[0].Count != 2 {
+		t.Fatalf("caminhos equivalentes: %+v", files)
+	}
+}
+
 func TestFilesClaude(t *testing.T) {
 	h, p, id := filesFixture(t)
 	l := h.trackFiles(p, id, EngineClaude, false)
@@ -94,6 +220,7 @@ func TestFilesCodex(t *testing.T) {
 		}
 	}
 	l.codex([]byte(`{"type":"item.completed","item":{"type":"command_execution","command":"rm novo"}}`), "codex")
+	l.codex([]byte(`{"type":"item.completed","item":{"type":"file_change","status":"completed","error":{"message":"falhou"},"changes":[{"path":"falhou","kind":"add"}]}}`), "codex")
 	files := listed(t, h, p, id)
 	want := map[string]string{"novo": "created", "existente": "modified", "antigo": "deleted"}
 	if len(files) != 3 {
@@ -126,20 +253,20 @@ func TestFilesAgentPatch(t *testing.T) {
 func TestFilesMCP(t *testing.T) {
 	h, p, id := filesFixture(t)
 	l := h.trackFiles(p, id, EngineClaude, false)
+	// Até uma leitura pode devolver texto com o formato de uma escrita.
+	l.tool("read_file", "created falso.txt (2 bytes)", "PC", true, time.Time{})
+	l.tool("write_file", "edited falso.txt (2 bytes)", "PC", true, time.Time{})
+	l.tool("edit_file", "created falso.txt (2 bytes)", "PC", true, time.Time{})
+	if files := listed(t, h, p, id); len(files) != 0 {
+		t.Fatalf("resultados alheios à escrita: %+v", files)
+	}
 	dir := t.TempDir()
 	set, err := tools.New([]string{dir}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	set.Write = true
-	lc := linkPair(t, func(agent *link.Conn) {
-		agent.Handle("tool.invoke", func(ctx context.Context, data []byte, _ func([]byte) error) ([]byte, error) {
-			var c ToolCall
-			json.Unmarshal(data, &c)
-			text, failed := set.Invoke(ctx, c.Name, c.Arguments)
-			return json.Marshal(ToolResult{Text: text, IsError: failed, Host: "PC"})
-		})
-	})
+	lc := fileAgent(t, set)
 	m := &mcpServer{log: t.Logf}
 	for _, session := range []*mcpSession{{changes: l, local: set}, {changes: l, lc: lc}} {
 		for _, params := range []string{
@@ -164,6 +291,51 @@ func TestFilesMCP(t *testing.T) {
 		if f.Machine == "hub" && f.Action != "created" {
 			t.Error(f)
 		}
+	}
+}
+
+func fileAgent(t *testing.T, set *tools.Set) *link.Conn {
+	t.Helper()
+	return linkPair(t, func(agent *link.Conn) {
+		agent.Handle("tool.list", func(context.Context, []byte, func([]byte) error) ([]byte, error) {
+			return json.Marshal(set.List())
+		})
+		agent.Handle("tool.invoke", func(ctx context.Context, data []byte, _ func([]byte) error) ([]byte, error) {
+			var c ToolCall
+			if err := json.Unmarshal(data, &c); err != nil {
+				return nil, err
+			}
+			text, failed := set.Invoke(ctx, c.Name, c.Arguments)
+			return json.Marshal(ToolResult{Text: text, IsError: failed, Host: "PC"})
+		})
+	})
+}
+
+func TestFilesCodexRemote(t *testing.T) {
+	h, p, _ := filesFixture(t)
+	t.Setenv(envFakeCodex, filepath.Join(t.TempDir(), "codex.json"))
+	h.cfg.Codex = &CodexCLI{Bin: os.Args[0]}
+	set, err := tools.New([]string{t.TempDir()}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	set.Write = true
+	req := ChatRequest{Project: p.ID, Engine: EngineCodex, Prompt: "criar nota remota"}
+	out, err := h.codexChat(t.Context(), fileAgent(t, set), p.Instance, p, nil, req, func([]byte) error { return nil })
+	if h.mcp != nil {
+		defer h.mcp.ln.Close()
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result TurnResult
+	if err := json.Unmarshal(out, &result); err != nil {
+		t.Fatal(err)
+	}
+	files := listed(t, h, p, result.SessionID)
+	if len(files) != 1 || files[0].Machine != "compilot" || files[0].Host != "PC" ||
+		files[0].Path != filepath.Join(set.Roots[0], "nota.txt") || files[0].Action != "created" || files[0].Count != 2 {
+		t.Fatalf("escrita remota na conversa do Codex: %+v", files)
 	}
 }
 
@@ -304,6 +476,11 @@ func TestFilesCopiesAndDetails(t *testing.T) {
 	head := filepath.Join(r.hub, "gitdir", "HEAD")
 	if err := os.WriteFile(head, []byte("ref: refs/heads/teste\n"), 0600); err != nil {
 		t.Fatal(err)
+	}
+	for _, f := range listed(t, h, p, id) {
+		if f.Info != nil {
+			t.Errorf("detalhes sem pedido para %s: %+v", f.Path, f.Info)
+		}
 	}
 	req, _ := json.Marshal(map[string]any{"session": id, "details": true})
 	b, err := h.sessionFiles(p.Instance, req)

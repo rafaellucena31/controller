@@ -44,7 +44,14 @@ func (h *Hub) filePath(id string) string {
 	return filepath.Join(h.cfg.Store.dir, "files", fmt.Sprintf("%x.json", sha256.Sum256([]byte(id))))
 }
 
+// O caminho identifica o registo da sessão, separado do lock da memória
+// (que pode já estar adquirido ao apagar uma conversa).
+func (h *Hub) lockFiles(id string) func() {
+	return h.lockConversation("", h.filePath(id))
+}
+
 func (h *Hub) forgetFiles(id string) {
+	defer h.lockFiles(id)()
 	if err := os.Remove(h.filePath(id)); err != nil && !os.IsNotExist(err) {
 		h.cfg.Log.Printf("apagar registo de ficheiros: %v", err)
 	}
@@ -93,7 +100,9 @@ func (h *Hub) sessionFiles(inst string, data []byte) ([]byte, error) {
 
 func (h *Hub) readFiles(p Project, s Session) (*fileLog, error) {
 	l := &fileLog{hub: h, project: p, entries: map[string]conversationFile{}, pending: map[string]fileUse{}}
+	unlock := h.lockFiles(s.ID)
 	b, err := os.ReadFile(h.filePath(s.ID))
+	unlock()
 	switch {
 	case err == nil:
 		err = json.Unmarshal(b, &l.entries)
@@ -133,14 +142,46 @@ func (l *fileLog) save() {
 		err = os.MkdirAll(filepath.Dir(path), 0700)
 	}
 	if err == nil {
-		err = os.WriteFile(path+".tmp", b, 0600)
-	}
-	if err == nil {
-		err = os.Rename(path+".tmp", path)
+		unlock := l.hub.lockFiles(l.session)
+		err = writeFileLog(path, b, os.Rename)
+		unlock()
 	}
 	if err != nil {
 		l.hub.cfg.Log.Printf("gravar registo de ficheiros: %v", err)
 	}
+}
+
+// Como em memory/fs.go, o Windows pode recusar a substituição enquanto
+// um indexador ou antivírus tem o destino aberto.
+func writeFileLog(path string, data []byte, rename func(string, string) error) error {
+	f, err := os.CreateTemp(filepath.Dir(path), "files-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	_, err = f.Write(data)
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		wait := 5 * time.Millisecond
+		for i := range 12 {
+			err = rename(tmp, path)
+			if err == nil {
+				return nil
+			}
+			if errors.Is(err, os.ErrNotExist) || i == 11 {
+				break
+			}
+			time.Sleep(wait)
+			wait = min(2*wait, 200*time.Millisecond)
+		}
+	}
+	os.Remove(tmp)
+	return err
 }
 
 func (l *fileLog) finish(id string) {

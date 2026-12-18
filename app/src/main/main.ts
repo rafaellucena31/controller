@@ -1099,7 +1099,8 @@ if (!app.requestSingleInstanceLock()) {
   });
 
   app.on('window-all-closed', () => app.quit());
-  app.on('before-quit', () => {
+  // O editor ainda pode cancelar a saída depois de before-quit.
+  app.on('will-quit', () => {
     tray?.destroy();
     tray = null;
     stopPinned();

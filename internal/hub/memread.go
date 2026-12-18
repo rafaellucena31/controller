@@ -279,7 +279,7 @@ func (h *Hub) applyExtraction(job extractJob, ex extraction) error {
 			continue // a memória já diz isto
 		}
 		if slices.ContainsFunc(pending, func(q memory.Proposal) bool {
-			return q.Scope == p.Scope && q.Action == p.Action && sameNote(q.Note, p.Note)
+			return sameProposal(q, p)
 		}) {
 			continue // já está à espera de revisão
 		}
@@ -289,8 +289,9 @@ func (h *Hub) applyExtraction(job extractJob, ex extraction) error {
 		}
 		// Se o nome estava ocupado ou a nota desapareceu, proposalFor
 		// adaptou a ação para revisão. Só o dono pode confirmar essa troca.
-		changedAction := c.Action != "" && p.Action != c.Action
-		if !changedAction && auto < extractMaxAuto && quoted && autoSave(job, c, p) {
+		// A base preenchida pelo hub também só vale para revisão manual.
+		manual := (c.Action != "" && p.Action != c.Action) || (p.Action == memory.ActUpdate && c.Base == "")
+		if !manual && auto < extractMaxAuto && quoted && autoSave(job, c, p) {
 			n, err := h.cfg.Memory.Create(job.Inst, p.Scope, p.Note, p.Origin)
 			if err != nil {
 				return fmt.Errorf("gravar %s: %w", p.Note.Name, err)
@@ -300,7 +301,7 @@ func (h *Hub) applyExtraction(job extractJob, ex extraction) error {
 			continue
 		}
 		var q memory.Proposal
-		if h.cfg.MemoryExtract && !changedAction {
+		if h.cfg.MemoryExtract && !manual {
 			q, err = h.cfg.Memory.ProposeWithApproval(job.Inst, p)
 		} else {
 			q, err = h.cfg.Memory.Propose(job.Inst, p)
@@ -324,6 +325,11 @@ func autoSave(job extractJob, c candidate, p memory.Proposal) bool {
 	return !job.Reread && !job.Past &&
 		!p.Scope.IsCompany() && p.Action == memory.ActCreate &&
 		c.Confidence == "high" && len(p.Flags) == 0 && p.Note.Validate() == nil
+}
+
+func sameProposal(a, b memory.Proposal) bool {
+	return a.Scope == b.Scope && a.Action == b.Action && a.Origin.Sources == b.Origin.Sources &&
+		(a.Action == memory.ActCreate || a.Base == b.Base) && sameNote(a.Note, b.Note)
 }
 
 // sameNote compara o conteúdo de duas notas (sem a versão).

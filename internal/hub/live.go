@@ -93,6 +93,16 @@ func (h *Hub) startLive(lc *link.Conn, scope string, p Project, sessionID, title
 		return nil, errors.New("modo inválido: use bypassPermissions ou plan")
 	}
 	ctx, stop := context.WithCancel(context.Background())
+	// Reservar antes de carregar o registo. Só publicar em live com o
+	// processo pronto, sem intervalo em que outro turno possa arrancar.
+	h.mu.Lock()
+	if _, busy := h.running[sessionID]; busy || h.live[sessionID] != nil {
+		h.mu.Unlock()
+		stop()
+		return nil, errLiveBusy
+	}
+	h.running[sessionID] = runningTurn{cancel: stop, instance: p.Instance, project: p.ID}
+	h.mu.Unlock()
 	lv := &liveSession{
 		h: h, id: sessionID, project: p, conf: conf, tools: &mcpSession{}, stop: stop,
 		done: make(chan struct{}), watchers: map[*link.Conn]*watcher{}, ctl: map[string]chan ctlReply{},
@@ -101,6 +111,9 @@ func (h *Hub) startLive(lc *link.Conn, scope string, p Project, sessionID, title
 	lv.tools.mem = h.chatMemory(p, sessionID, EngineClaude, ChatRequest{Memory: conf.Memory}, mode, nil)
 	targs, cleanup, names, err := h.turnArgs(ctx, lc, scope, p.Dir, lv.tools, lv.event, mode)
 	if err != nil {
+		h.mu.Lock()
+		delete(h.running, sessionID)
+		h.mu.Unlock()
 		stop()
 		return nil, err
 	}
@@ -109,12 +122,7 @@ func (h *Hub) startLive(lc *link.Conn, scope string, p Project, sessionID, title
 	h.permissionMode(&t)
 
 	h.mu.Lock()
-	if h.live[sessionID] != nil {
-		h.mu.Unlock()
-		cleanup()
-		stop()
-		return nil, errors.New("o controlo remoto desta conversa já está a ligar")
-	}
+	delete(h.running, sessionID)
 	proc, err := be.StartLive(ctx, t)
 	if err != nil {
 		h.mu.Unlock()

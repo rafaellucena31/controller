@@ -155,25 +155,56 @@ function NoteForm(props: {
   );
 }
 
+type RefreshReview = (fail?: (e: unknown) => void) => void;
+const noReview: RefreshReview = () => {};
+
+// A barra e o módulo usam a mesma resposta, mesmo quando só muda o conteúdo.
+export function useMemoryReview(client: AgentClient | null, connected: boolean) {
+  const [info, setInfo] = useState<{ client: AgentClient; enabled: boolean; external?: boolean; refresh: RefreshReview }>();
+  const [pending, setPending] = useState<MemProposal[]>([]);
+  useEffect(() => {
+    setInfo(undefined);
+    setPending([]);
+    if (!client || !connected) return;
+    let active = true;
+    let latest = 0;
+    const refresh: RefreshReview = fail => {
+      if (!active) return; // uma correção da ligação anterior pode ter acabado agora
+      const request = ++latest;
+      client.call<MemProposal[]>('memory.review.list', { status: 'pending' })
+        .then(ps => { if (active && request === latest) setPending(ps ?? []); })
+        .catch(e => { if (active && request === latest) fail?.(e); });
+    };
+    client.call<{ enabled: boolean; external?: boolean }>('memory.info')
+      .then(r => { if (active) setInfo({ client, enabled: !!r?.enabled, external: r?.external === true, refresh }); })
+      .catch(() => { if (active) setInfo({ client, enabled: false, refresh: noReview }); });
+    return () => { active = false; };
+  }, [client, connected]);
+  const enabled = connected && info?.client === client ? info.enabled : null;
+  return { enabled, external: enabled && info?.external, pending, refresh: enabled && info ? info.refresh : noReview };
+}
+
 export function MemoryView(props: {
   client: AgentClient | null;
   connected: boolean;
   projects: Project[];
   projectId: string | null;
   onProject: (p: Project) => void;
-  onPending: (n: number) => void;
+  review: ReturnType<typeof useMemoryReview>;
   /** Muda a cada clique no botão «Por rever» da barra: abre esse ecrã. */
   startReview?: number;
   fail: (e: unknown) => void;
 }) {
-  const { client, connected, projects, onPending, fail } = props;
-  const [info, setInfo] = useState<{ client: AgentClient; enabled: boolean; external?: boolean }>();
-  const enabled = info?.client === client ? info.enabled : null;
+  const { client, connected, projects, review: info, fail } = props;
+  const { enabled, pending, refresh } = info;
   const [view, setView] = useState<View>(props.startReview ? { k: 'review' } : { k: 'today' });
   useEffect(() => {
     if (props.startReview) setView({ k: 'review' });
   }, [props.startReview]);
-  const [pending, setPending] = useState<MemProposal[]>([]);
+  const openReview = () => {
+    setView({ k: 'review' });
+    refresh(fail);
+  };
   const [titles, setTitles] = useState<Record<string, string>>({});
   const [sessionsOf, setSessionsOf] = useState<Record<string, Session[]>>({});
   const [busy, setBusy] = useState(false);
@@ -207,23 +238,9 @@ export function MemoryView(props: {
     }
   }
 
-  // Ao abrir: se o hub tem memória, as propostas e os títulos das conversas.
   useEffect(() => {
-    if (!client || !connected) {
-      setInfo(undefined);
-      return;
-    }
-    let active = true;
-    client
-      .call<{ enabled: boolean; external?: boolean }>('memory.info')
-      .then((r) => {
-        if (!active) return;
-        setInfo({ client, enabled: !!r?.enabled, external: r?.external === true });
-        if (!r?.external) setView(v => v.k === 'sharing' || v.k === 'external' ? { k: 'today' } : v);
-      })
-      .catch(() => { if (active) setInfo({ client, enabled: false }); });
-    return () => { active = false; };
-  }, [client, connected]);
+    if (enabled && !info.external) setView(v => v.k === 'sharing' || v.k === 'external' ? { k: 'today' } : v);
+  }, [enabled, info.external]);
   useEffect(() => {
     if (!client || !connected || !enabled) return;
     client
@@ -233,15 +250,8 @@ export function MemoryView(props: {
   }, [client, connected, enabled, tick]);
   const auto = !!extract?.allowed && !!extract.config.enabled;
   useEffect(() => {
-    if (!client || !connected || !enabled) return;
-    client
-      .call<MemProposal[]>('memory.review.list', { status: 'pending' })
-      .then((ps) => {
-        setPending(ps ?? []);
-        onPending((ps ?? []).length);
-      })
-      .catch(fail);
-  }, [client, connected, enabled, tick, onPending, fail]);
+    refresh(fail);
+  }, [refresh, fail, tick, props.startReview]);
   useEffect(() => {
     if (!client || !connected || !enabled) return;
     let cancelled = false;
@@ -284,7 +294,7 @@ export function MemoryView(props: {
           <button className={'item' + (sel({ k: 'today' }) ? ' sel' : '')} onClick={() => setView({ k: 'today' })}>
             Hoje
           </button>
-          <button className={'item' + (sel({ k: 'review' }) ? ' sel' : '')} onClick={() => setView({ k: 'review' })}>
+          <button className={'item' + (sel({ k: 'review' }) ? ' sel' : '')} onClick={openReview}>
             <span>
               Por rever {pending.length > 0 && <span className="state pausado">{pending.length}</span>}
             </span>
@@ -323,7 +333,7 @@ export function MemoryView(props: {
               client={client}
               extract={extract}
               pendingCount={pending.length}
-              openReview={() => setView({ k: 'review' })}
+              openReview={openReview}
               openNote={(project, name) => setView({ k: 'scope', project, open: name })}
               busy={busy}
               act={act}
@@ -366,6 +376,7 @@ export function MemoryView(props: {
               tab={view.tab}
               auto={auto}
               reload={reload}
+              refreshPending={() => refresh(fail)}
               busy={busy}
               act={act}
               who={who}
@@ -827,6 +838,7 @@ function Trash(props: {
 }
 
 interface Correction {
+  proposal?: string;
   applied?: boolean;
   action: 'update' | 'delete' | 'none';
   note: MemNote;
@@ -840,7 +852,7 @@ interface Correction {
  * «Pedir correção»: o utilizador diz o que está errado; o Claude (no hub, só a
  * ler a memória) propõe a nota corrigida.
  */
-function CorrectPanel(props: { client: AgentClient; project: string; note: MemNote; busy: boolean; act: Act; onClose: () => void; reload: () => void }) {
+function CorrectPanel(props: { client: AgentClient; project: string; note: MemNote; busy: boolean; act: Act; onClose: () => void; reload: () => void; refreshPending: () => void }) {
   const [text, setText] = useState('');
   const [asking, setAsking] = useState(false);
   const [error, setError] = useState('');
@@ -851,7 +863,9 @@ function CorrectPanel(props: { client: AgentClient; project: string; note: MemNo
     setError('');
     setC(null);
     try {
-      setC(await props.client.call<Correction>('memory.correct', { project: props.project, name: props.note.name, version: props.note.version, instruction: text }));
+      const result = await props.client.call<Correction>('memory.correct', { project: props.project, name: props.note.name, version: props.note.version, instruction: text });
+      setC(result);
+      if (result.proposal) props.refreshPending();
     } catch (e) {
       setError(errText(e));
     } finally {
@@ -938,6 +952,7 @@ function ScopeView(props: {
   /** A memória automática está ligada (mostra «Ler agora»). */
   auto: boolean;
   reload: () => void;
+  refreshPending: () => void;
   busy: boolean;
   act: Act;
   who: Who;
@@ -1105,7 +1120,7 @@ function ScopeView(props: {
                     </div>
                     <div className="task-desc">{m.description}</div>
                     {n && editing !== m.name && correcting === m.name && (
-                      <CorrectPanel client={props.client} project={pid} note={n} busy={props.busy} act={props.act} reload={props.reload} onClose={() => setCorrecting(null)} />
+                      <CorrectPanel client={props.client} project={pid} note={n} busy={props.busy} act={props.act} reload={props.reload} refreshPending={props.refreshPending} onClose={() => setCorrecting(null)} />
                     )}
                     {n && editing !== m.name && correcting !== m.name && (
                       <>

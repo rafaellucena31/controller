@@ -1,5 +1,6 @@
-import { createHash } from 'node:crypto';
-import { lstat, open, realpath, type FileHandle } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { lstat, open, realpath, rename, unlink, type FileHandle } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import { hostname } from 'node:os';
 import { basename, dirname, isAbsolute, join, normalize, resolve } from 'node:path';
 import type { AgentState, ConversationFile, FileInfo, FileText } from '../shared';
@@ -74,7 +75,7 @@ async function branchCommit(git: string, branch: string) {
     try {
       const info = await file.stat();
       if (!info.isFile() || info.size > 8 * 1024 * 1024) return '';
-      const hit = new RegExp('^([a-f0-9]{40}|[a-f0-9]{64}) refs/heads/' + branch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$', 'mi')
+      const hit = new RegExp('^([a-fA-F0-9]{40}|[a-fA-F0-9]{64}) refs/heads/' + branch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$', 'm')
         .exec(await file.readFile('utf8'));
       return hit ? hit[1].slice(0, 7).toLowerCase() : '';
     } finally { await file.close(); }
@@ -175,30 +176,67 @@ export async function fileInfo(path: string): Promise<FileInfo> {
   } catch (e) { return { repo, kind: missing(e) ? 'missing' : 'unavailable' }; }
 }
 
-// A confirmação vale só para a versão que motivou o aviso. Se voltar
-// a mudar entretanto, o segundo pedido também devolve um conflito.
-export async function saveText(path: string, data: FileText) {
-  const bytes = encodeFile(data);
-  let file: FileHandle;
-  let created = false;
+async function destination(path: string) {
   try {
-    await checked(path);
-    file = await open(path, 'r+');
-  } catch (e) {
-    if (!missing(e)) throw e;
-    if (data.version !== 'missing') return { version: 'missing', conflict: true };
-    if (key(await realpath(dirname(path))) !== key(dirname(path))) throw new Error('Pasta indisponível.');
-    file = await open(path, 'wx+');
-    created = true;
-  }
-  try {
-    if (!created) {
+    const { mode } = await checked(path);
+    const file = await open(path, 'r+');
+    try {
       const current = decodeFile(await readBytes(file));
       if (!current) throw new Error('O ficheiro é binário.');
+      return { version: current.version, mode };
+    } finally { await file.close(); }
+  } catch (e) {
+    if (!missing(e)) throw e;
+    if (key(await realpath(dirname(path))) !== key(dirname(path))) throw new Error('Pasta indisponível.');
+    return { version: 'missing', mode: undefined };
+  }
+}
+
+const saves = new Map<string, Promise<void>>();
+
+export async function saveText(path: string, data: FileText) {
+  const id = key(path);
+  const previous = saves.get(id);
+  let release!: () => void;
+  const done = new Promise<void>(resolve => { release = resolve; });
+  saves.set(id, done);
+  try {
+    await previous;
+    return await saveAtomic(path, data);
+  } finally {
+    release();
+    if (saves.get(id) === done) saves.delete(id);
+  }
+}
+
+async function saveAtomic(path: string, data: FileText) {
+  const bytes = encodeFile(data);
+  const original = await destination(path);
+  if (original.version !== data.version) return { version: original.version, conflict: true };
+  const tmp = join(dirname(path), '.compilot-' + randomUUID() + '.tmp');
+  const file = await open(tmp, 'wx', original.mode === undefined ? 0o666 : 0o600);
+  let saved = false;
+  try {
+    try {
+      await file.writeFile(bytes);
+      if (original.mode !== undefined && process.platform !== 'win32') await file.chmod(original.mode & 0o7777);
+      await file.sync();
+    } finally { await file.close(); }
+    // A confirmação só vale para a versão vista. Conferir também depois de cada espera.
+    for (let attempt = 0; ; attempt++) {
+      const current = await destination(path);
       if (current.version !== data.version) return { version: current.version, conflict: true };
+      try {
+        await rename(tmp, path);
+        saved = true;
+        return { version: hash(bytes), conflict: false };
+      } catch (e) {
+        const code = (e as NodeJS.ErrnoException).code;
+        if (process.platform !== 'win32' || attempt >= 5 || !['EPERM', 'EBUSY', 'EACCES'].includes(code ?? '')) throw e;
+        await delay(10 * 2 ** attempt);
+      }
     }
-    await file.writeFile(bytes);
-    await file.truncate(bytes.length);
-    return { version: hash(bytes), conflict: false };
-  } finally { await file.close(); }
+  } finally {
+    if (!saved) await unlink(tmp);
+  }
 }

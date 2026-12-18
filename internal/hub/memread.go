@@ -31,8 +31,9 @@ const (
 
 // extraction é a resposta do leitor.
 type extraction struct {
-	Summary    string      `json:"summary"`
-	Candidates []candidate `json:"candidates"`
+	Summary    string                `json:"summary"`
+	Candidates []candidate           `json:"candidates"`
+	mark       *memory.ConnectorMark // só o hub a preenche, depois de revalidar
 }
 
 // candidate é uma nota que o leitor acha que devia existir.
@@ -88,6 +89,7 @@ func (h *Hub) readChunk(ctx context.Context, job extractJob) error {
 			mark.Unknown != before.Unknown || !slices.Equal(mark.Sources, before.Sources) {
 			return errExtractionChanged
 		}
+		ex.mark = &mark
 		return h.saveExtraction(job, ex, ask.Engine)
 	})
 }
@@ -246,7 +248,8 @@ func clipBytes(s string, n int) string {
 	return s[:n]
 }
 
-// applyExtraction guarda as candidatas. Quem decide é o hub, não o modelo:
+// applyExtraction guarda as candidatas sob o lock da conversa de readChunk.
+// Quem decide é o hub, não o modelo:
 // só uma nota nova do projeto, com confiança alta e citação confirmada na
 // conversa, é gravada logo (no máximo extractMaxAuto por bocado); tudo o
 // resto vai para «Por rever». Uma candidata igual a uma nota que já existe, ou
@@ -259,15 +262,19 @@ func (h *Hub) applyExtraction(job extractJob, ex extraction) error {
 	}
 	auto := 0
 	guest := h.hadGuest(job.Inst, job.Session)
+	mark := ex.mark
+	if mark == nil {
+		current := h.cfg.Memory.ConnectorMark(job.Inst, job.Session.ID)
+		mark = &current
+	}
+	sources := mark.SourceText()
 	for _, c := range ex.Candidates {
 		p, cur, err := h.proposalFor(job, c)
 		if err != nil {
 			return err
 		}
-		if guest {
-			// Um convidado escreveu nesta conversa: nada grava sozinho.
-			p.Flags = append(p.Flags, memory.FlagGuest)
-		}
+		p.Origin.Sources = sources
+		flagConversation(&p, guest)
 		if cur != nil && sameNote(*cur, p.Note) {
 			continue // a memória já diz isto
 		}

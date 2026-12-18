@@ -16,16 +16,17 @@ import (
 // «Pedir correção» (fase 1.1): o utilizador diz, no módulo Memória, o que está
 // errado numa nota; o hub corre um turno curto do Claude, que só pode ler a
 // memória (para conferir noutras notas e conversas), e devolve a nota
-// corrigida. Nada é gravado aqui: a app mostra as diferenças e o utilizador
-// aplica (memory.write com a versão de base), edita ou descarta.
+// corrigida. A app mostra as diferenças e o utilizador aplica, edita ou
+// descarta. Numa conversa marcada a decisão passa para «Por rever».
 
 // Correction é a resposta de memory.correct.
 type Correction struct {
-	Action string      `json:"action"` // update, delete ou none
-	Note   memory.Note `json:"note"`   // a nota proposta (em update)
-	Reason string      `json:"reason"`
-	Base   string      `json:"base"`   // a versão corrigida: é a que memory.write tem de levar
-	Engine string      `json:"engine"` // quem corrigiu: claude ou codex
+	Action   string      `json:"action"` // update, delete ou none
+	Note     memory.Note `json:"note"`   // a nota proposta (em update)
+	Reason   string      `json:"reason"`
+	Base     string      `json:"base"`               // a versão corrigida: é a que memory.write tem de levar
+	Engine   string      `json:"engine"`             // quem corrigiu: claude ou codex
+	Proposal string      `json:"proposal,omitempty"` // id em «Por rever», sem ação direta
 }
 
 const correctTimeout = 4 * time.Minute
@@ -33,6 +34,7 @@ const correctTimeout = 4 * time.Minute
 func (h *Hub) memCorrect(inst string, data []byte) ([]byte, error) {
 	var req struct {
 		Project     string `json:"project"`
+		Session     string `json:"session"`
 		Name        string `json:"name"`
 		Version     string `json:"version"`
 		Instruction string `json:"instruction"`
@@ -58,6 +60,24 @@ func (h *Hub) memCorrect(inst string, data []byte) ([]byte, error) {
 	if req.Version != "" && req.Version != n.Version {
 		return nil, memory.ErrConflict
 	}
+	// A app antiga só identifica a nota. Usar a conversa que gravou esta
+	// versão, sem atribuir a correção a uma versão ou nota anterior.
+	var session Session
+	if req.Session != "" {
+		var ok bool
+		session, _, ok = h.cfg.Store.SessionIn(req.Session, inst)
+		if !ok || (!sc.IsCompany() && session.Project != sc.Project) {
+			return nil, errors.New("conversa desconhecida neste âmbito")
+		}
+	} else {
+		entries, err := h.cfg.Memory.Journal(inst, memory.Filter{Scope: &sc, Name: n.Name})
+		if err != nil {
+			return nil, err
+		}
+		if len(entries) > 0 && entries[0].Version == n.Version {
+			session, _, _ = h.cfg.Store.SessionIn(entries[0].Origin.Session, inst)
+		}
+	}
 	p := Project{Instance: inst}
 	if req.Project != "" {
 		p, _ = h.cfg.Store.Project(req.Project, inst)
@@ -77,6 +97,33 @@ func (h *Hub) memCorrect(inst string, data []byte) ([]byte, error) {
 		return nil, err
 	}
 	h.cfg.Log.Printf("memória: correção pedida para %s (%s, %s)", n.Name, c.Action, c.Engine)
+	if session.ID != "" && c.Action != "none" {
+		err = h.withConnectorMark(inst, session.ID, func(mark memory.ConnectorMark) error {
+			if !h.sameProject(inst, session.ID, session.Project) {
+				return errExtractionChanged
+			}
+			if !mark.Marked() {
+				return nil
+			}
+			p := memory.Proposal{
+				Scope: sc, Action: c.Action, Note: c.Note, Base: c.Base, Reason: c.Reason,
+				Origin: memory.Origin{Author: c.Engine, Session: session.ID, Why: c.Reason, Sources: mark.SourceText()},
+			}
+			p.Note.Name = n.Name // delete também precisa do nome
+			flagConversation(&p, h.hadGuest(inst, session))
+			saved, err := h.cfg.Memory.Propose(inst, p)
+			if err != nil {
+				return err
+			}
+			// Uma app antiga conhece "none" e não oferece aplicar em duplicado.
+			c.Action, c.Note, c.Proposal = "none", memory.Note{}, saved.ID
+			c.Reason = "A conversa leu memória externa. A correção ficou em «Por rever»."
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
 	return reply(c)
 }
 

@@ -308,6 +308,14 @@ func (s *Store) Delete(inst string, sc Scope, name, base string, o Origin) (Note
 }
 
 func (s *Store) deleteLocked(key string, sc Scope, name, base string, o Origin) (Note, error) {
+	entries, err := s.readJournalLocked(key)
+	if err != nil {
+		return Note{}, err
+	}
+	return s.deleteNoteLocked(key, sc, name, base, o, entries)
+}
+
+func (s *Store) deleteNoteLocked(key string, sc Scope, name, base string, o Origin, entries []Entry) (Note, error) {
 	cur, err := s.readLocked(key, sc, name)
 	if err != nil {
 		return Note{}, err
@@ -315,11 +323,21 @@ func (s *Store) deleteLocked(key string, sc Scope, name, base string, o Origin) 
 	if cur.Version != base {
 		return Note{}, ErrConflict
 	}
-	path, _ := s.notePath(key, sc, name)
+	del := Entry{Scope: sc, Name: cur.Name, Action: ActDelete, Origin: o, PrevVersion: cur.Version, Prev: &cur}
+	for i := len(entries) - 1; i >= 0; i-- {
+		e := &entries[i]
+		if e.Scope == sc && e.Name == cur.Name {
+			if e.Version == cur.Version {
+				del.PrevSources = e.Origin.Sources
+			}
+			break
+		}
+	}
+	path, _ := s.notePath(key, sc, cur.Name)
 	if err := removeFile(path); err != nil {
 		return Note{}, err
 	}
-	return cur, s.appendLocked(key, Entry{Scope: sc, Name: name, Action: ActDelete, Origin: o, PrevVersion: cur.Version, Prev: &cur})
+	return cur, s.appendLocked(key, del)
 }
 
 // DeleteScope apaga todas as notas de um scope (ao apagar um projeto). Cada
@@ -334,8 +352,12 @@ func (s *Store) DeleteScope(inst string, sc Scope, o Origin) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	entries, err := s.readJournalLocked(key)
+	if err != nil {
+		return 0, err
+	}
 	for i, n := range notes {
-		if _, err := s.deleteLocked(key, sc, n.Name, n.Version, o); err != nil {
+		if _, err := s.deleteNoteLocked(key, sc, n.Name, n.Version, o, entries); err != nil {
 			return i, err
 		}
 	}

@@ -22,11 +22,12 @@ const (
 
 // Marcas de uma proposta, para quem a revê.
 const (
-	FlagSecret  = "secret"   // parece ter um segredo
-	FlagNoQuote = "no-quote" // a citação não está na conversa (extração)
-	FlagReread  = "reread"   // de uma conversa relida: pode repetir o que já foi lido
-	FlagPast    = "past"     // de «Processar conversas anteriores»
-	FlagGuest   = "guest"    // de um convidado de coworking: aceita-se uma a uma
+	FlagSecret    = "secret"    // parece ter um segredo
+	FlagNoQuote   = "no-quote"  // a citação não está na conversa (extração)
+	FlagReread    = "reread"    // de uma conversa relida: pode repetir o que já foi lido
+	FlagPast      = "past"      // de «Processar conversas anteriores»
+	FlagGuest     = "guest"     // de um convidado de coworking: aceita-se uma a uma
+	FlagConnector = "connector" // a conversa leu memória externa
 )
 
 // ErrDecided é decidir (aceitar, rejeitar, editar) uma proposta já decidida.
@@ -254,8 +255,8 @@ func (s *Store) AcceptAll(inst string) (accepted []Proposal, failed map[string]e
 	}
 	failed = map[string]error{}
 	for _, p := range all {
-		if p.Status != Pending || slices.Contains(p.Flags, FlagGuest) {
-			continue // as de convidados aceitam-se uma a uma
+		if p.Status != Pending || slices.Contains(p.Flags, FlagGuest) || slices.Contains(p.Flags, FlagConnector) {
+			continue // convidados e conectores exigem aceitação individual
 		}
 		if done, err := s.acceptLocked(key, p.ID); err != nil {
 			failed[p.ID] = err

@@ -36,7 +36,8 @@ type Origin struct {
 	Author  string `json:"author"`
 	Why     string `json:"why,omitempty"`
 	// By é o convidado de coworking em nome de quem o modelo mexeu na memória.
-	By string `json:"by,omitempty"`
+	By      string `json:"by,omitempty"`
+	Sources string `json:"sources,omitempty"` // ConnectorMark.SourceText, mesmo após remover o conector
 }
 
 // Entry é uma linha do diário. Guarda a nota como estava antes (Prev), por
@@ -49,8 +50,10 @@ type Entry struct {
 	Name        string    `json:"name"`
 	Action      string    `json:"action"`
 	Origin      Origin    `json:"origin"`
+	Flags       []string  `json:"flags,omitempty"`
 	Version     string    `json:"version,omitempty"` // depois da ação ("" se a nota deixou de existir)
 	PrevVersion string    `json:"prev_version,omitempty"`
+	PrevSources string    `json:"prev_sources,omitempty"` // no delete, as da versão apagada
 	Prev        *Note     `json:"prev,omitempty"`
 }
 
@@ -79,6 +82,9 @@ func (s *Store) journalPath(key string) string { return filepath.Join(s.instDir(
 
 // appendLocked acrescenta uma entrada ao diário da instância.
 func (s *Store) appendLocked(key string, e Entry) error {
+	if e.Origin.Sources != "" {
+		e.Flags = append(e.Flags, FlagConnector)
+	}
 	if e.ID == "" {
 		e.ID = newID()
 	}
@@ -307,6 +313,7 @@ func (s *Store) Restore(inst, id, name string, o Origin) (Note, error) {
 		return Note{}, ErrNotFound
 	}
 	n := *del.Prev
+	o.Sources = del.PrevSources
 	if strings.TrimSpace(name) != "" {
 		n.Name = name
 	}

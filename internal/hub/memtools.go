@@ -368,11 +368,16 @@ func (m *memSession) call(ctx context.Context, name string, raw json.RawMessage)
 		if role != roleMain && role != roleGuest {
 			return "error: memory is read-only in this request (" + role + "); tell the user what you would save instead", true
 		}
-		if name == "memory_write" {
-			text, err = m.write(a.Scope, memory.Note{Name: a.Name, Description: a.Description, Type: a.Type, Body: a.Body}, a.Version, role, o)
-		} else {
-			text, err = m.remove(a.Scope, a.Name, a.Version, role, o)
-		}
+		err = m.h.withConnectorMark(m.inst, o.Session, func(mark memory.ConnectorMark) error {
+			o.Sources = mark.SourceText()
+			var writeErr error
+			if name == "memory_write" {
+				text, writeErr = m.write(a.Scope, memory.Note{Name: a.Name, Description: a.Description, Type: a.Type, Body: a.Body}, a.Version, role, o)
+			} else {
+				text, writeErr = m.remove(a.Scope, a.Name, a.Version, role, o)
+			}
+			return writeErr
+		})
 	case "search":
 		text, err = m.search(a.Query)
 	case "sessions_list":
@@ -500,13 +505,29 @@ func (m *memSession) describeEntry(sc memory.Scope, e memory.Entry) string {
 			out += " «" + s.Title + "»"
 		}
 	}
+	if e.Origin.Sources != "" {
+		out += " (external memory sources: " + e.Origin.Sources + ")"
+	}
 	if e.Origin.Why != "" {
 		out += " (why: " + clip(e.Origin.Why, 300) + ")"
 	}
 	return out
 }
 
-// write grava ou propõe; role e o são os da chamada (ver who).
+func flagConversation(p *memory.Proposal, guest bool) {
+	if guest {
+		p.Flags = append(p.Flags, memory.FlagGuest)
+	}
+	if p.Origin.Sources != "" {
+		p.Flags = append(p.Flags, memory.FlagConnector)
+	}
+}
+
+func connectorReply(p memory.Proposal) string {
+	return fmt.Sprintf("proposed for review (proposal %s): this conversation read external memory, so the change only takes effect after the owner approves it in \"Por rever\". Tell the user.", p.ID)
+}
+
+// write grava ou propõe com a conversa trancada e as fontes já lidas.
 func (m *memSession) write(scope string, n memory.Note, version, role string, o memory.Origin) (string, error) {
 	sc, _, linked, err := m.scopeArg(scope)
 	if err != nil {
@@ -516,11 +537,9 @@ func (m *memSession) write(scope string, n memory.Note, version, role string, o 
 		return "", errors.New("linked projects are read-only: save it in \"projeto\" or propose it for \"empresa\"")
 	}
 	st, guest := m.h.cfg.Memory, role == roleGuest
-	if sc.IsCompany() || guest {
+	if sc.IsCompany() || guest || o.Sources != "" {
 		p := memory.Proposal{Scope: sc, Action: memory.ActCreate, Note: n, Origin: o}
-		if guest {
-			p.Flags = []string{memory.FlagGuest}
-		}
+		flagConversation(&p, guest)
 		cur, err := st.Read(m.inst, sc, n.Name)
 		switch {
 		case err == nil && version == "":
@@ -535,6 +554,9 @@ func (m *memSession) write(scope string, n memory.Note, version, role string, o 
 		p, err = st.Propose(m.inst, p)
 		if err != nil {
 			return "", err
+		}
+		if o.Sources != "" {
+			return connectorReply(p), nil
 		}
 		if guest {
 			return fmt.Sprintf("proposed (proposal %s): a coworking guest wrote in this request, so changes to the memory only take effect after the owner approves them in \"Por rever\". Tell the user.", p.ID), nil
@@ -562,14 +584,15 @@ func (m *memSession) remove(scope, name, version, role string, o memory.Origin) 
 		return "", errors.New("linked projects are read-only")
 	}
 	st := m.h.cfg.Memory
-	if guest := role == roleGuest; sc.IsCompany() || guest {
+	if guest := role == roleGuest; sc.IsCompany() || guest || o.Sources != "" {
 		p := memory.Proposal{Scope: sc, Action: memory.ActDelete, Note: memory.Note{Name: name}, Base: version, Origin: o}
-		if guest {
-			p.Flags = []string{memory.FlagGuest}
-		}
+		flagConversation(&p, guest)
 		p, err := st.Propose(m.inst, p)
 		if err != nil {
 			return "", err
+		}
+		if o.Sources != "" {
+			return connectorReply(p), nil
 		}
 		if guest {
 			return fmt.Sprintf("proposed removing it (proposal %s): a coworking guest wrote in this request, so changes to the memory only take effect after the owner approves them in \"Por rever\". Tell the user.", p.ID), nil

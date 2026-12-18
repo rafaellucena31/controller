@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -24,6 +25,19 @@ type ConnectorMark struct {
 }
 
 func (m ConnectorMark) Marked() bool { return m.Unknown || len(m.Sources) != 0 }
+
+// SourceText identifica as fontes consultadas pela conversa, não a origem
+// de cada frase. Escapar os componentes mantém inequívocos os separadores.
+func (m ConnectorMark) SourceText() string {
+	var sources []string
+	for _, s := range m.Sources[:min(10, len(m.Sources))] {
+		sources = append(sources, url.PathEscape(s.ID)+"/"+url.PathEscape(s.Alias)+"/"+url.PathEscape(s.Project))
+	}
+	if m.Unknown {
+		sources = append(sources, "fonte desconhecida")
+	}
+	return strings.Join(sources, ", ")
+}
 
 func (m ConnectorMark) valid() bool {
 	for _, src := range m.Sources {

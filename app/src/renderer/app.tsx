@@ -5,7 +5,7 @@ import { AgentClient, type AdminStatus, type AttachResult, type CodexInfo, type 
 import { settleAgents, toolDetail, toolName, type AgentRun } from './agents';
 import { AgentsBadge, AgentsCtx } from './agents-ui';
 import { EFFORTS, EngineCtx, MAX_ATTACHMENTS, MAX_ATTACH_BYTES, MODELS, MessageView, appendText, applyClaudeEvent, closeReply, fmtSize, fromPhone, replayText, splitForInject, textMsg, tidyPrompt, toBase64, upsertTool, type Att, type Engine, type Msg } from './chat';
-import { CoworkDialog, IconPeople, type Share, type ShareList } from './coworking';
+import { CoworkDialog, IconPeople, type Share, useCoworkLinks } from './coworking';
 import { IconLock, LockScreen, lockBackgroundStyle, lockImageUrl } from './lock';
 import { EnvView } from './envvars';
 import { AssessmentView } from './assessment';
@@ -2465,40 +2465,18 @@ function App() {
 
   // Links de coworking. O hub manda a lista sempre que muda; em cada ligação, os
   // links voltam a receber as ferramentas desta máquina. null: o hub não os tem.
-  const [cowork, setCowork] = useState<ShareList | null>(null);
   const [showCowork, setShowCowork] = useState(false);
   /** O que cada link leva desta máquina: a pasta principal do projeto e os modelos por omissão. */
-  const shareOwner = (s: { project: string; engine?: string }) => ({
+  const shareOwner = useCallback((s: { project: string; engine?: string }) => ({
     root: folders[s.project] || settings?.roots[0] || undefined,
     model: (s.engine === 'codex' ? options.codexModel : model) || undefined,
     effort: (s.engine === 'codex' ? options.codexEffort : effort) || undefined,
-  });
-  const given = useRef(new Map<string, string>()); // o que cada link já levou nesta ligação
-  useEffect(() => {
-    given.current.clear();
-    if (!client || !connected) return;
-    let stale = false;
-    client
-      .call('cowork.watch', {}, (l: ShareList) => {
-        if (stale) return;
-        setCowork(l);
-        saveHasShares(l.shares.length > 0);
-      })
-      .catch(() => !stale && setCowork(null)); // hub anterior aos links, ou a ligação caiu
-    return () => {
-      stale = true;
-    };
-  }, [client, connected]);
+  }), [folders, settings, options, model, effort]);
+  const cowork = useCoworkLinks(connected ? client : null, settings ? shareOwner : null, saveHasShares, fail);
   useEffect(() => {
     if (!client || !connected || !cowork || !settings) return;
     for (const s of cowork.shares) {
       if (s.pending) continue;
-      const own = shareOwner(s);
-      const key = JSON.stringify(own);
-      if (given.current.get(s.id) !== key) {
-        given.current.set(s.id, key);
-        client.call('cowork.attach', { id: s.id, ...own }).catch(fail);
-      }
       // Um pedido feito pelo link aparece aqui como se tivesse sido feito nesta janela.
       if (s.turn && !following.current.has(s.session) && !skipTurns.current.has(s.turn) && !chats.current.get(s.session)?.busy) {
         client

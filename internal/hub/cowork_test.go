@@ -688,6 +688,9 @@ func TestCoworkPendingRegistration(t *testing.T) {
 		t.Fatalf("link pendente perdido: %v", err)
 	}
 	own = r.owner(t.TempDir())
+	if err := call(t, own, "cowork.attach", map[string]string{"id": saved.ID}, nil, nil); err == nil || !strings.Contains(err.Error(), "link desconhecido") {
+		t.Fatalf("attach de link pendente: %v", err)
+	}
 	var out struct{ Revoked bool }
 	if err := call(t, own, "cowork.revoke", map[string]string{"id": saved.ID}, &out, nil); err != nil || !out.Revoked {
 		t.Fatalf("revogação durante o registo: %v", err)
@@ -811,6 +814,10 @@ func TestCoworkCreateReservation(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("a vaga não foi reservada")
 	}
+	if len(h.coworkListing(cwInst).Shares) != 0 {
+		close(release)
+		t.Fatal("reserva provisória visível")
+	}
 	if err := call(t, own, "session.delete", map[string]string{"session": s.ID}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -826,5 +833,54 @@ func TestCoworkCreateReservation(t *testing.T) {
 	defer h.cowork.mu.Unlock()
 	if len(h.cowork.shares) != maxShares-1 {
 		t.Fatal("não libertou a vaga")
+	}
+}
+
+func TestCoworkRestoreRetry(t *testing.T) {
+	r := newCoworkRig(t, &fakeBackend{})
+	own := r.owner(t.TempDir())
+	saved := r.create(own, r.session(own).ID, ShareFull)
+	h := r.newHub(&fakeBackend{})
+	listen := h.cfg.ShareListen
+	first := true
+	h.cfg.ShareListen = func(ctx context.Context, id, secret string) (net.Listener, error) {
+		if first {
+			first = false
+			return nil, net.ErrClosed
+		}
+		return listen(ctx, id, secret)
+	}
+	start := h.LoadCowork()
+	changed := h.cowork.wait()
+	old := shareRetry
+	if old != 30*time.Second {
+		t.Fatalf("intervalo de repetição: %v", old)
+	}
+	defer func() { shareRetry = old }()
+	shareRetry = time.Millisecond
+	start()
+	select {
+	case <-changed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("não voltou a tentar o registo")
+	}
+	if list := h.coworkListing(cwInst).Shares; len(list) != 1 || list[0].Pending || list[0].URL != saved.URL {
+		t.Fatal("link sem confirmação após repetir")
+	}
+}
+
+func TestCoworkCreateListenerFailure(t *testing.T) {
+	r := newCoworkRig(t, &fakeBackend{})
+	own := r.owner(t.TempDir())
+	s := r.session(own)
+	r.h.cfg.ShareListen = func(context.Context, string, string) (net.Listener, error) { return nil, net.ErrClosed }
+	req := map[string]string{"session": s.ID, "level": ShareFull, "password": cwPass}
+	if err := call(t, own, "cowork.create", req, nil, nil); err == nil {
+		t.Fatal("criou o link sem escuta")
+	}
+	r.h.cowork.mu.Lock()
+	defer r.h.cowork.mu.Unlock()
+	if len(r.h.cowork.shares) != 0 {
+		t.Fatal("reserva mantida após falha do registo")
 	}
 }

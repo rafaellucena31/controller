@@ -222,3 +222,30 @@ func TestGuestHandshakeError(t *testing.T) {
 		}
 	}
 }
+
+func TestGuestOpeningTimeout(t *testing.T) {
+	old := guestOpenTimeout
+	if old != 30*time.Second {
+		t.Fatalf("prazo de abertura: %v", old)
+	}
+	defer func() { guestOpenTimeout = old }()
+	guestOpenTimeout = 250 * time.Millisecond
+	// Reter o upgrade até o cliente desistir.
+	arrived := make(chan struct{})
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(arrived)
+		<-r.Context().Done()
+	}))
+	defer ts.Close()
+	sum := sha256.Sum256(ts.Certificate().Raw)
+	start := time.Now()
+	err := runGuest(ts.URL+"/#"+strings.Repeat("x", 43), relay.Options{Pin: hex.EncodeToString(sum[:])}, "teste", "agent", "", "", false, 4*time.Second)
+	if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) >= 3*time.Second {
+		t.Fatalf("prazo da abertura: %v após %v", err, time.Since(start))
+	}
+	select {
+	case <-arrived:
+	default:
+		t.Fatal("não chegou ao relay")
+	}
+}

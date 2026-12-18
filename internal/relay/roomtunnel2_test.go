@@ -685,7 +685,7 @@ func TestTunnelUnknownWithUnread(t *testing.T) {
 }
 
 func TestListenRegistrationBarrier(t *testing.T) {
-	for _, mode := range []string{"cancelar", "prazo", "antes de Accept", "emparelhamento"} {
+	for _, mode := range []string{"cancelar", "prazo", "antes de Accept", "cancelar antes do 200", "já entregue", "emparelhamento"} {
 		t.Run(mode, func(t *testing.T) {
 			arrived, closed := make(chan struct{}), make(chan struct{})
 			pair := make(chan struct{})
@@ -701,11 +701,18 @@ func TestListenRegistrationBarrier(t *testing.T) {
 					return
 				}
 				close(arrived)
-				if mode == "antes de Accept" || mode == "emparelhamento" {
+				if mode != "cancelar" && mode != "prazo" {
 					sc.WriteMessage(tunnelwire.RoomControl(201))
-					if mode == "emparelhamento" {
+					if mode != "antes de Accept" {
 						<-pair
 						sc.WriteMessage(tunnelwire.RoomControl(200))
+						if mode == "já entregue" {
+							b, err := tunnelwire.ReadRoom(sc)
+							if err != nil {
+								return
+							}
+							sc.WriteMessageV([]byte{tunnelwire.RoomData}, b)
+						}
 					}
 				}
 				sc.ReadMessage()
@@ -742,20 +749,42 @@ func TestListenRegistrationBarrier(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					if mode == "emparelhamento" {
+					if mode != "antes de Accept" {
+						var c net.Conn
 						go func() {
-							c, e := l.Accept()
-							if c != nil {
-								c.Close()
-							}
+							var e error
+							c, e = l.Accept()
 							done <- e
 						}()
+						if mode == "cancelar antes do 200" {
+							cancel()
+						}
 						close(pair)
-						cancel()
-						select {
-						case <-done:
-						case <-time.After(3 * time.Second):
-							t.Fatal("Accept preso")
+						if mode == "emparelhamento" {
+							cancel()
+						}
+						err := receive(t, done)
+						switch mode {
+						case "cancelar antes do 200":
+							if c != nil || !errors.Is(err, net.ErrClosed) {
+								t.Fatalf("Accept após cancelamento: %v", err)
+							}
+						case "já entregue":
+							if err != nil || c == nil {
+								t.Fatalf("Accept: %v", err)
+							}
+							cancel()
+							c.SetDeadline(time.Now().Add(3 * time.Second))
+							if _, err := io.WriteString(c, "ping"); err != nil {
+								t.Fatal(err)
+							}
+							var buf [4]byte
+							if _, err := io.ReadFull(c, buf[:]); err != nil || string(buf[:]) != "ping" {
+								t.Fatalf("eco após cancelar: %q, %v", buf, err)
+							}
+						}
+						if c != nil {
+							c.Close()
 						}
 					}
 					l.Close()

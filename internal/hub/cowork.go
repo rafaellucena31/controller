@@ -50,6 +50,7 @@ var (
 	// shareLock é a primeira espera depois de maxShareFails; dobra a cada nova.
 	shareLock    = 30 * time.Second
 	maxShareLock = time.Hour
+	shareRetry   = 30 * time.Second
 )
 
 // Share é um link de coworking, como fica guardado no hub. A password não é
@@ -240,12 +241,12 @@ func (h *Hub) LoadCowork() func() {
 	}
 	return func() {
 		for _, s := range saved {
-			go h.restoreShare(s)
+			go h.restoreShare(s, shareRetry)
 		}
 	}
 }
 
-func (h *Hub) restoreShare(s *share) {
+func (h *Hub) restoreShare(s *share, retry time.Duration) {
 	for s.ctx.Err() == nil {
 		if err := h.openShare(s); err == nil {
 			h.cowork.bump()
@@ -256,7 +257,7 @@ func (h *Hub) restoreShare(s *share) {
 		select {
 		case <-s.ctx.Done():
 			return
-		case <-time.After(30 * time.Second):
+		case <-time.After(retry):
 		}
 	}
 }

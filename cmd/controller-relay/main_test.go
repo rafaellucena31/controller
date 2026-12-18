@@ -1,10 +1,21 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"errors"
+	"flag"
 	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"strings"
 	"testing"
+	"time"
+
+	"app/internal/relay"
 )
 
 func TestAcmePolicy(t *testing.T) {
@@ -67,4 +78,68 @@ func TestAcmePolicyInvalid(t *testing.T) {
 			t.Errorf("%q: aceite", spec)
 		}
 	}
+}
+
+func TestOldRoutesHTTP(t *testing.T) {
+	// O próprio main escolhe o porto e os valores por omissão das opções.
+	if os.Getenv("TEST_RELAY_CHILD") == "1" {
+		flag.CommandLine = flag.NewFlagSet("controller-relay", flag.ExitOnError)
+		os.Args = []string{"controller-relay", "--listen=127.0.0.1:0", "--tls=off"}
+		main()
+		return
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestOldRoutesHTTP$")
+	cmd.Env = append(os.Environ(), "TEST_RELAY_CHILD=1", relay.EnvToken+"=token-de-teste-do-relay-com-32-caracteres")
+	logs, err := cmd.StderrPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { cancel(); cmd.Wait() }()
+	scanner := bufio.NewScanner(logs)
+	var addr string
+	for scanner.Scan() {
+		if _, tail, ok := strings.Cut(scanner.Text(), " a escutar em "); ok {
+			addr, _, _ = strings.Cut(tail, " ")
+			break
+		}
+	}
+	if addr == "" {
+		t.Fatal("o relay não arrancou", scanner.Err())
+	}
+	request := func(path string) []byte {
+		c, err := net.DialTimeout("tcp", addr, 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		c.SetDeadline(time.Now().Add(2 * time.Second))
+		if _, err := fmt.Fprintf(c, "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", path, addr); err != nil {
+			t.Fatal(err)
+		}
+		b, err := io.ReadAll(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	const id = "0123456789abcdef0123456789abcdef"
+	// Repetir se o cabeçalho Date puder ter mudado entre pedidos.
+	for range 3 {
+		start := time.Now().Unix()
+		want := request("/desconhecida")
+		a, b := request("/s/"+id), request("/v1/guest/"+id)
+		if time.Now().Unix() != start {
+			continue
+		}
+		if !bytes.HasPrefix(want, []byte("HTTP/1.1 404 ")) || !bytes.Equal(a, want) || !bytes.Equal(b, want) {
+			t.Fatalf("respostas diferentes: %q, %q, referência %q", a, b, want)
+		}
+		return
+	}
+	t.Fatal("não conseguiu comparar respostas no mesmo segundo")
 }

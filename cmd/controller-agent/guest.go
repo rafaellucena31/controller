@@ -38,6 +38,8 @@ func guestOptions(door string, configured relay.Options) relay.Options {
 	return o
 }
 
+var guestOpenTimeout = 30 * time.Second
+
 // runGuest faz um pedido pelo link e espera pelo fim dele. mode é "",
 // "readonly" ou "plan".
 func runGuest(rawLink string, configured relay.Options, password, device, prompt, mode string, raw bool, timeout time.Duration) error {
@@ -49,7 +51,7 @@ func runGuest(rawLink string, configured relay.Options, password, device, prompt
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	opening, finish := context.WithTimeout(ctx, 30*time.Second)
+	opening, finish := context.WithTimeout(ctx, guestOpenTimeout)
 	defer finish()
 	nc, err := relay.DialGuest(opening, guestOptions(door, configured), secret)
 	if errors.Is(err, context.DeadlineExceeded) {

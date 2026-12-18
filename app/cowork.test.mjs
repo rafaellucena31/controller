@@ -25,7 +25,7 @@ function page() {
 }
 
 for (const event of ['hashchange', 'popstate', 'pagehide', 'exit']) {
-  test(event + ' interrompe a sessão antes de sair', async () => {
+  test(event + ' interrompe a sessão antes de sair', { timeout: 2000 }, async t => {
     const p = page();
     api.connect = async () => ({
       hello: '{}',
@@ -34,7 +34,8 @@ for (const event of ['hashchange', 'popstate', 'pagehide', 'exit']) {
     });
     const { session } = await Session.open('a', 'p', p.signal);
     const running = session.run();
-    const pending = session.call('guest.send');
+    t.after(() => session.close());
+    const pending = assert.rejects(session.call('guest.send'));
     if (event === 'exit') p.exit();
     else window.dispatchEvent(new Event(event));
     if (event === 'pagehide') {
@@ -43,12 +44,12 @@ for (const event of ['hashchange', 'popstate', 'pagehide', 'exit']) {
     }
     assert.deepEqual(p.events, ['forget 1', 'close', 'unmount', 'reload']);
     await running;
-    await assert.rejects(pending);
+    await pending;
     await assert.rejects(session.call('guest.send'));
   });
 }
 
-test('mudar de link durante a abertura descarta uma resposta atrasada', async () => {
+test('mudar de link durante a abertura descarta uma resposta atrasada', { timeout: 2000 }, async () => {
   const p = page();
   let resolve;
   api.connect = () => new Promise(r => { resolve = r; });
@@ -109,3 +110,21 @@ for (const code of ['sem-link', 'password', 'incerta']) {
     }
   });
 }
+
+test('a queda rejeita os pedidos mesmo antes de o túnel responder', { timeout: 2000 }, async t => {
+  const p = page();
+  const watch = Promise.withResolvers();
+  api.connect = async () => ({
+    hello: '{}',
+    call: method => method === 'guest.watch' ? watch.promise : new Promise(() => {}),
+    close() {},
+  });
+  const { session } = await Session.open('a', 'p', p.signal);
+  const running = session.run();
+  t.after(() => { p.exit(); return running; });
+  const pending = assert.rejects(session.call('guest.send'), /ligação caiu/);
+  watch.reject(new Error('queda'));
+  await tick();
+  assert.equal(session.pending.size, 0);
+  await pending;
+});

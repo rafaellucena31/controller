@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http/httptest"
 	"testing"
 	"time"
@@ -16,15 +17,19 @@ func TestShareListenerGuestKey(t *testing.T) {
 	ts := httptest.NewServer(relay.NewHub(relay.HubConfig{Token: token, DialWait: 2 * time.Second}))
 	defer ts.Close()
 	listen := shareListener(relay.Options{URL: ts.URL, Room: "compilot", Token: token}, nil)
-	ln, err := listen(t.Context(), id, secret)
+	life, stop := context.WithCancel(t.Context())
+	defer stop()
+	ln, err := listen(life, id, secret)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer ln.Close()
+	ended := make(chan error, 1)
 	go func() {
 		for {
 			c, err := ln.Accept()
 			if err != nil {
+				ended <- err
 				return
 			}
 			io.Copy(c, c)
@@ -53,5 +58,15 @@ func TestShareListenerGuestKey(t *testing.T) {
 	var buf [4]byte
 	if _, err := io.ReadFull(c, buf[:]); err != nil || string(buf[:]) != "ping" {
 		t.Fatalf("eco do convidado: %q, %v", buf, err)
+	}
+	c.Close()
+	stop()
+	select {
+	case err := <-ended:
+		if !errors.Is(err, net.ErrClosed) {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("a escuta ignorou o cancelamento")
 	}
 }

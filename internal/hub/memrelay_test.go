@@ -136,7 +136,7 @@ func TestMemoryRelayRefused(t *testing.T) {
 	}{
 		{bad, "token"},
 		{MemRelay{URL: down, Token: memRelayToken}, "relay"},
-		{MemRelay{URL: bad.URL, Pin: bad.Pin}, "token"},
+		{MemRelay{URL: bad.URL, Pin: bad.Pin}, "indica o token"},
 		{MemRelay{URL: cur.URL + "/caminho", Pin: cur.Pin}, "endereço"},
 		{MemRelay{URL: cur.URL, Pin: "errado"}, "pin"},
 		{*memRelayTLS(t, false, nil), "memória externa"},
@@ -301,6 +301,9 @@ func TestMemoryRelayRestartDuringMove(t *testing.T) {
 	}
 	if err = h.saveMemoryRelay(cfg); err != nil {
 		t.Fatal(err)
+	}
+	if err := call(t, r.lc, "memory.conn.list", nil, nil, nil); err == nil || !strings.Contains(err.Error(), "por concluir") {
+		t.Fatalf("RPC durante a mudança: %v", err)
 	}
 	m := cfg.Move
 	// O processo cai entre as duas gravações de connectors.json.
@@ -601,8 +604,15 @@ func TestMemoryRelayRevision(t *testing.T) {
 	if err := call(t, r.lc, "memory.relay.set", req, &pv, nil); err != nil || pv.Moving != 1 || pv.Revision == "" {
 		t.Fatal("pré-visualização", err)
 	}
-	r.revoking(a.Connector.ID)
+	for _, op := range []string{"revoke", "delete"} {
+		if err := call(t, r.lc, "memory.conn."+op, connReq{ID: a.Connector.ID}, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
 	r.create(map[string]any{"name": "B", "company": true})
+	if all, err := r.f.mem.AllConnectors(); err != nil || len(all) != 1 || all[0].ID == a.Connector.ID {
+		t.Fatal("a substituição não manteve um único registo", err)
+	}
 	req["preview"], req["revision"] = false, pv.Revision
 	if err := call(t, r.lc, "memory.relay.set", req, nil, nil); err == nil || upgradesOf(next.URL) != 0 || readRelay(t, r.lc).Connectors != 1 {
 		t.Fatal("trocou um conector com a mesma contagem")
@@ -703,5 +713,112 @@ func TestMemoryRelayCleanupAfterDelete(t *testing.T) {
 	r.tick(0)
 	if m, _ := published(t, out.Link, out.Password); len(m.Projects) != 0 || len(r.f.h.memRelays.Cleanup) != 0 {
 		t.Fatal("limpeza dependente do registo local")
+	}
+}
+
+func TestMemoryRelayRevokeBeforePublish(t *testing.T) {
+	for _, op := range []string{"manter", "apagar"} {
+		t.Run(op, func(t *testing.T) {
+			r := newSyncRig(t)
+			out := r.create(map[string]any{"name": "A", "company": true})
+			r.tick(0)
+			id := out.Connector.ID
+			reserved := r.conn(id).Seq + 1
+			setRelay(t, r.lc, memRelayTLS(t, true, nil))
+			r.revoking(id)
+			r.f.h.retryRelayCleanup(t.Context())
+			if m, _ := published(t, out.Link, out.Password); len(m.Projects) == 0 {
+				t.Fatal("limpou com revogação por confirmar")
+			}
+			if err := call(t, r.lc, "memory.conn.revoke", connReq{ID: id}, nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			if c := r.conn(id); c.State != memory.ConnRevoked || !c.Published.IsZero() || c.Seq != reserved {
+				t.Fatal("esperava revogação antes de publicar")
+			}
+			if op == "apagar" {
+				if err := call(t, r.lc, "memory.conn.delete", connReq{ID: id}, nil, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r.restart()
+			h := r.f.h
+			if len(h.memRelays.Cleanup) != 1 || op == "apagar" && !h.memRelays.Cleanup[0].Confirmed {
+				t.Fatal("não gravou autorização")
+			}
+			h.StartConnectors(t.Context())
+			deadline := time.Now().Add(4 * time.Second)
+			for {
+				h.relayMu.RLock()
+				done := len(h.memRelays.Cleanup) == 0
+				h.relayMu.RUnlock()
+				if done {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("ciclo não confirmou a limpeza")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if m, _ := published(t, out.Link, out.Password); len(m.Projects) != 0 || m.Seq != reserved {
+				t.Fatal("publicação antiga não foi esvaziada na geração reservada")
+			}
+		})
+	}
+}
+
+func TestMemoryRelayReturnPending(t *testing.T) {
+	r := newSyncRig(t)
+	out := r.create(map[string]any{"name": "A", "company": true})
+	r.tick(0)
+	setRelay(t, r.lc, memRelayTLS(t, true, nil))
+	r.mode.Store(rigDropCommit)
+	r.tick(0)
+	p := r.f.h.memRelays.Cleanup[0]
+	if p.Fails == 0 || !p.Next.After(r.clock) {
+		t.Fatal("sem repetição agendada")
+	}
+	r.restart()
+	lc := dialHub(t, r.f.h, memInstA)
+	var pv struct{ Revision string }
+	if err := call(t, lc, "memory.relay.set", map[string]any{"preview": true}, &pv, nil); err != nil {
+		t.Fatal(err)
+	}
+	r.tick(time.Minute)
+	if q := r.f.h.memRelays.Cleanup[0]; q.Fails <= p.Fails || !q.Next.After(p.Next) {
+		t.Fatal("não repetiu a limpeza")
+	}
+	r.mode.Store(rigUp)
+	setRelay(t, lc, map[string]any{"revision": pv.Revision})
+	r.restart()
+	r.clock = r.clock.Add(time.Hour)
+	r.f.h.retryRelayCleanup(t.Context())
+	if m, _ := published(t, out.Link, out.Password); len(m.Projects) == 0 || m.Seq >= p.Seq {
+		t.Fatal("esvaziou o relay retomado")
+	}
+	r.tick(0)
+	if m, _ := published(t, out.Link, out.Password); len(m.Projects) == 0 || m.Seq <= p.Seq || len(r.f.h.memRelays.Cleanup) != 0 {
+		t.Fatal("não retomou a publicação")
+	}
+}
+
+func TestMemoryRelayOldRevoked(t *testing.T) {
+	r := newSyncRig(t)
+	out := r.create(map[string]any{"name": "A", "company": true})
+	r.tick(0)
+	c := r.conn(out.Connector.ID)
+	client, err := r.f.h.memClient(c.Relay, c.Pin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setRelay(t, r.lc, memRelayTLS(t, true, nil))
+	write, _ := hex.DecodeString(c.WriteToken)
+	if err := client.Revoke(t.Context(), c.ID, write); err != nil {
+		t.Fatal(err)
+	}
+	r.tick(0)
+	r.restart()
+	if len(r.f.h.memRelays.Cleanup) != 0 {
+		t.Fatal("repete a limpeza de um conector já revogado na origem")
 	}
 }

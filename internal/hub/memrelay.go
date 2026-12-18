@@ -326,7 +326,7 @@ func (h *Hub) backupRelay() error {
 func (h *Hub) relayRevision(target *MemRelay, own bool, all []memory.Connector) string {
 	sum := sha256.New()
 	enc := json.NewEncoder(sum)
-	enc.Encode([]any{target, own, h.memoryRelayLocked(), h.memRelays, h.relayErr != nil})
+	enc.Encode([]any{target, own, h.cfg.MemRelay, h.memRelays.Own, h.memRelays.Revoking, h.relayErr != nil})
 	for _, c := range all {
 		enc.Encode([]string{c.Instance, c.ID, c.State, c.Relay, c.Pin})
 	}
@@ -452,21 +452,22 @@ func (h *Hub) pruneRevocations() {
 	}
 }
 
-func (p relayCleanup) published(c memory.Connector) bool {
-	return p.Instance == c.Instance && p.ID == c.ID && !c.Published.IsZero() && c.Seq > p.Seq && !relay.SameRelay(c.Relay, "", p.Old.URL, "")
+func (p relayCleanup) authorized(c memory.Connector) bool {
+	if p.Instance != c.Instance || p.ID != c.ID || relay.SameRelay(c.Relay, "", p.Old.URL, "") {
+		return false
+	}
+	// A revogação definitiva também autoriza a limpeza, mesmo que o
+	// destino nunca tenha publicado depois da geração reservada.
+	return c.State == memory.ConnRevoked || !c.Published.IsZero() && c.Seq > p.Seq
 }
 
-// Antes de apagar um registo local já revogado, conservar a prova
-// de publicação no destino para as limpezas que ainda faltam.
+// Gravar a autorização antes de apagar o registo local revogado.
 func (h *Hub) preserveCleanup(c memory.Connector) error {
-	if c.Published.IsZero() {
-		return nil
-	}
 	cfg := h.memRelays
 	cfg.Cleanup = slices.Clone(cfg.Cleanup)
 	changed := false
 	for i, p := range cfg.Cleanup {
-		if !p.Confirmed && p.published(c) {
+		if !p.Confirmed && p.authorized(c) {
 			cfg.Cleanup[i].Confirmed = true
 			changed = true
 		}
@@ -531,7 +532,7 @@ func (h *Hub) tryRelayCleanup(ctx context.Context, p relayCleanup) (bool, error)
 	// (ou a reconciliação pelo State) a preenche no destino.
 	if !p.Confirmed {
 		c, err := h.connFind(p.Instance, p.ID)
-		if err != nil || !p.published(c) {
+		if err != nil || !p.authorized(c) {
 			return false, nil
 		}
 	}

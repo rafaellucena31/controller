@@ -235,3 +235,35 @@ func TestExport(t *testing.T) {
 		t.Fatal("exportação incompleta aceite")
 	}
 }
+
+func TestMoveConnector(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := newConn("ALS-1")
+	c.Seq = 7
+	if err := s.AddConnector(c.Instance, c); err != nil {
+		t.Fatal(err)
+	}
+	const dest = "https://novo.exemplo"
+	got, err := s.MoveConnector(c.Instance, c.ID, dest, "", 3)
+	if err != nil || got.Seq != 7 || got.Relay != dest {
+		t.Fatalf("geração após mudança: %d, %v", got.Seq, err)
+	}
+	if _, err := s.UpdateConnector(c.Instance, c.ID, setState(ConnPublished)); err != nil {
+		t.Fatal(err)
+	}
+	got, err = s.MoveConnector(c.Instance, c.ID, dest, "", 3)
+	if err != nil || got.State != ConnPublished || got.Seq != 7 {
+		t.Fatalf("repetição: %s, %d, %v", got.State, got.Seq, err)
+	}
+	for _, state := range []string{ConnRevoking, ConnRevoked} {
+		if _, err := s.UpdateConnector(c.Instance, c.ID, setState(state)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.MoveConnector(c.Instance, c.ID, c.Relay, c.Pin, 8); !errors.Is(err, ErrNoConnector) {
+			t.Fatalf("mudança em %s: %v", state, err)
+		}
+	}
+}

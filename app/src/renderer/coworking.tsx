@@ -1,7 +1,7 @@
 // Links de coworking de uma conversa: criar, copiar, ver quem está ligado e
 // revogar. O link e a password abrem a conversa no browser de outra máquina ou
 // do telemóvel (a página está em src/cowork); quem trata de tudo é o hub.
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import type { AgentClient } from './agent';
 
 export interface Share {
@@ -28,6 +28,53 @@ export interface ShareList {
   /** O hub está ligado a um relay: pode criar links. */
   enabled: boolean;
   shares: Share[];
+}
+
+// Cada watch começa sem lista e com um registo próprio de pedidos de attach.
+export function useCoworkLinks(
+  client: AgentClient | null,
+  owner: ((s: Share) => object) | null,
+  saveHasShares: (on: boolean) => void,
+  fail: (e: unknown) => void,
+) {
+  type Given = Map<string, { key: string }>;
+  const [current, setCurrent] = useState<{ client: AgentClient; list: ShareList; given: Given } | null>(null);
+  useEffect(() => {
+    setCurrent(null);
+    if (!client) return;
+    const given: Given = new Map();
+    let stale = false;
+    client
+      .call('cowork.watch', {}, (list: ShareList) => {
+        if (stale) return;
+        setCurrent({ client, list, given });
+        saveHasShares(list.shares.length > 0);
+      })
+      .catch(() => !stale && setCurrent(null));
+    return () => {
+      stale = true;
+      given.clear();
+    };
+  }, [client, saveHasShares]);
+
+  useEffect(() => {
+    if (!client || current?.client !== client || !owner) return;
+    const { given, list } = current;
+    for (const s of list.shares) {
+      if (s.pending) continue;
+      const own = owner(s);
+      const key = JSON.stringify(own);
+      if (given.get(s.id)?.key === key) continue;
+      const request = { key };
+      given.set(s.id, request);
+      client.call('cowork.attach', { id: s.id, ...own }).catch((e) => {
+        if (given.get(s.id) !== request) return;
+        given.delete(s.id);
+        fail(e);
+      });
+    }
+  }, [client, current, owner, fail]);
+  return current?.client === client ? current.list : null;
 }
 
 const MIN_PASSWORD = 8;

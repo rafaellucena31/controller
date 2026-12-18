@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
@@ -557,9 +558,80 @@ func TestCoworkSession(t *testing.T) {
 	if exec.Command(node, "--experimental-strip-types", "-e", "").Run() != nil {
 		t.Skip("Node sem suporte para TypeScript")
 	}
-	cmd := exec.CommandContext(t.Context(), node, "--experimental-strip-types", "cowork.test.mjs")
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, node, "--experimental-strip-types", "cowork.test.mjs")
 	cmd.Dir = "../../app"
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("%v: %s", err, out)
+	}
+}
+
+func TestRelayUI(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("sem Node")
+	}
+	check := exec.Command(node, "-e", `for (const name of ["typescript","react","react-dom"]) require.resolve(name)`)
+	check.Dir = "../../app"
+	if check.Run() != nil {
+		t.Skip("sem dependências da app")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, node, "relay.test.mjs")
+	cmd.Dir = check.Dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+}
+
+// Compilar a partir das fontes para testar também alterações ainda fora da página embebida.
+func TestCoworkWASMSources(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil || exec.Command(node, "-e", "process.exit(typeof WebSocket === 'function' ? 0 : 1)").Run() != nil {
+		t.Skip("sem Node com WebSocket")
+	}
+	ts, _ := fakeTunnelServer(t, func(_ *websocket.Conn, raw net.Conn) {
+		sc, err := secure.Server(raw, tunnelwire.GuestKey("teste"))
+		if err == nil {
+			err = sc.WriteMessage(tunnelwire.RoomControl(404))
+		}
+		if err != nil {
+			t.Errorf("resposta do túnel: %v", err)
+		}
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	wasmGo := func(args ...string) []byte {
+		t.Helper()
+		cmd := exec.CommandContext(ctx, "go", args...)
+		cmd.Env = append(os.Environ(), "GOOS=js", "GOARCH=wasm")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("go %v: %v: %s", args, err, out)
+		}
+		return out
+	}
+	// Os testes nativos do relay usam opções de WebSocket ausentes em js.
+	files := strings.Fields(string(wasmGo("list", "-f", `{{join .GoFiles " "}}`, ".")))
+	for _, pkg := range [][]string{append(files, "roomtunnel_js_test.go"), {"../../cmd/cowork-wasm"}} {
+		wasm := filepath.Join(t.TempDir(), "test.wasm")
+		wasmGo(append([]string{"test", "-c", "-o", wasm}, pkg...)...)
+		const script = `
+require(process.argv[1]);
+setInterval(() => {}, 1000);
+const go = new Go();
+go.argv = ["test.wasm", "-test.v", "-test.timeout=10s"];
+go.env.TEST_RELAY_URL = process.argv[3];
+go.exit = code => process.exit(code);
+WebAssembly.instantiate(require("node:fs").readFileSync(process.argv[2]),go.importObject)
+  .then(({instance}) => go.run(instance));
+`
+		glue := filepath.Join(runtime.GOROOT(), "lib", "wasm", "wasm_exec.js")
+		cmd := exec.CommandContext(ctx, node, "-e", script, glue, wasm, ts.URL)
+		if out, err := cmd.CombinedOutput(); err != nil || !bytes.Contains(out, []byte("PASS")) {
+			t.Fatalf("testes WASM: %v: %s", err, out)
+		}
 	}
 }

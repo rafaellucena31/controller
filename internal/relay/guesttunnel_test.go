@@ -515,3 +515,16 @@ func TestGuestTunnelTLSOrigin(t *testing.T) {
 		}
 	}
 }
+
+func TestListenerClonesGuestKey(t *testing.T) {
+	key := tunnelwire.GuestKey("teste")
+	l, err := NewListener(Options{URL: "https://relay.exemplo", Token: testToken, Room: ShareRoom(testShare), GuestKey: key}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	clear(key)
+	if !bytes.Equal(l.o.GuestKey, tunnelwire.GuestKey("teste")) {
+		t.Fatal("a escuta conservou a chave do chamador por referência")
+	}
+}

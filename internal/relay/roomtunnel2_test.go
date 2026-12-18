@@ -20,6 +20,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/rafaellucena31/controller/internal/memshare"
 	"github.com/rafaellucena31/controller/internal/secure"
+	"github.com/rafaellucena31/controller/internal/tunnelwire"
 )
 
 // legacyWS é o WebSocket de uma ponta pelo caminho antigo (um cliente por
@@ -521,6 +522,7 @@ func TestRoomRefuseWithUnread(t *testing.T) {
 		sc.WriteMessage(mustPacket(t, tunnelHead{ID: 1, Method: tunnelRoomMethod, Path: "/v1/room/vazia?role=dial"}, nil))
 		go func() {
 			junk := make([]byte, 32<<10)
+			junk[0] = tunnelwire.RoomData
 			for range 200 {
 				if sc.WriteMessage(junk) != nil {
 					return
@@ -533,7 +535,7 @@ func TestRoomRefuseWithUnread(t *testing.T) {
 		if err != nil {
 			t.Fatalf("a recusa perdeu-se: %v", err)
 		}
-		if h, _, _ := decodePacket(m); h.Status != http.StatusNotFound {
+		if h := tunnelwire.RoomCode(m); h != http.StatusNotFound {
 			t.Fatalf("resposta: %+v", h)
 		}
 		raw.Close()

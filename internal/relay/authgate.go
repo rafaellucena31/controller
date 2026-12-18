@@ -3,6 +3,7 @@ package relay
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -23,6 +24,7 @@ import (
 //     começou antes dela (um sucesso atrasado, outra recusa da mesma vaga)
 //     já não mexe no estado.
 type authGate struct {
+	refs      int // sob gatesMu, inclui quem ainda espera pela vez
 	mu        sync.Mutex
 	fails     int
 	until     time.Time
@@ -58,11 +60,13 @@ var (
 
 func init() { authBackoff.Store(int64(30 * time.Second)) }
 
-// gateFor dá a porta de um relay. A chave do mapa é um hash: a chave do
-// túnel não fica guardada noutra forma. Quem a usa procura-a a cada
-// tentativa (não guarda o ponteiro), por isso há sempre uma só por relay.
-// Quando há muitas, saem as que não têm nada a lembrar além da chave
-// aceite (perdê-la só volta a pôr a primeira tentativa em fila).
+const maxGates = 256
+
+var errGateFull = errors.New("relay: demasiadas chaves em uso ou recusadas há pouco")
+
+// gateFor reserva a porta até release, incluindo a espera e as tentativas
+// em paralelo. Sem lugar, recusa localmente a chave nova: nunca abre uma
+// segunda porta que contorne uma espera.
 func gateFor(u, pin string, psk []byte) *authGate {
 	h := sha256.New()
 	for _, p := range [][]byte{[]byte(u), []byte(normalizePin(pin)), psk} {
@@ -75,42 +79,54 @@ func gateFor(u, pin string, psk []byte) *authGate {
 	defer gatesMu.Unlock()
 	g := gates[k]
 	if g == nil {
-		if len(gates) >= 256 {
+		if len(gates) >= maxGates {
 			for key, old := range gates {
-				if old.idle() {
+				// Sem referências ninguém altera a porta. Guardar também
+				// a progressão das recusas por mais uma espera máxima.
+				if old.refs == 0 && (old.fails == 0 || time.Since(old.until) >= 30*time.Minute) {
 					delete(gates, key)
+					break
 				}
+			}
+			if len(gates) >= maxGates {
+				return nil
 			}
 		}
 		g = &authGate{}
 		gates[k] = g
 	}
+	g.refs++
 	return g
 }
 
-// idle diz se a porta não tem nada para lembrar (nem recusa recente, nem
-// tentativa por confirmar em curso).
-func (g *authGate) idle() bool {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return !g.trying && time.Now().After(g.until)
+func (g *authGate) release() {
+	gatesMu.Lock()
+	g.refs--
+	gatesMu.Unlock()
 }
 
-// wait diz quanto falta para se poder tentar outra vez (0: já se pode).
-func (g *authGate) wait() time.Duration {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return max(time.Until(g.until), 0)
+func beginGate(ctx context.Context, u, pin string, psk []byte) (func(int), error) {
+	g := gateFor(u, pin, psk)
+	if g == nil {
+		return nil, errGateFull
+	}
+	end, err := g.begin(ctx)
+	if err != nil {
+		g.release()
+		return nil, err
+	}
+	return func(r int) { end(r); g.release() }, nil
 }
 
 // begin pede a vez de tentar; end diz o resultado (uma vez). Depois de uma
 // recusa dá *gateWaitError; à espera da vez, desiste pelo ctx.
 func (g *authGate) begin(ctx context.Context) (end func(result int), err error) {
 	for {
-		if err := ctx.Err(); err != nil {
-			return nil, err // a vez não vai para quem já desistiu
-		}
 		g.mu.Lock()
+		if err := ctx.Err(); err != nil {
+			g.mu.Unlock()
+			return nil, err
+		}
 		if w := time.Until(g.until); w > 0 {
 			g.mu.Unlock()
 			return nil, &gateWaitError{w}

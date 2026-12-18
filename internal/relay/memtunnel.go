@@ -77,10 +77,6 @@ func (h *Hub) memInner(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// statusTunnelAuth é o código de fecho do WebSocket quando o handshake do
-// túnel falha pela chave: o cliente distingue-o de uma ligação que caiu.
-const statusTunnelAuth websocket.StatusCode = 4401
-
 var errTunnelBudget = errors.New("relay: sem memória para o pacote")
 
 // tunBudget limita a memória dos pacotes da memória externa em todos os
@@ -196,6 +192,7 @@ func (h *Hub) serveTunnel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	end.grace = h.cfg.grace
 	raw := end.hard(websocket.NetConn(ctx, end.ws, websocket.MessageBinary))
 	end.ws.SetReadLimit(maxFrame) // depois do NetConn, que o tira
 	// No fim, tudo o que tinha de sair já saiu (e com o fecho limpo).
@@ -210,7 +207,7 @@ func (h *Hub) serveTunnel(w http.ResponseWriter, r *http.Request) {
 			} else {
 				h.cfg.Log.Printf("túnel: chave errada de %s", ip)
 			}
-			end.close(statusTunnelAuth)
+			end.close(websocket.StatusNormalClosure)
 		}
 		return
 	}

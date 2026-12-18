@@ -7,7 +7,6 @@ import (
 	"net"
 	"os"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/rafaellucena31/controller/internal/secure"
@@ -28,11 +27,12 @@ type Conn struct {
 	raw  net.Conn
 	name net.Addr
 
-	msgs  chan []byte   // as mensagens lidas, uma de cada vez
-	rdone chan struct{} // fechado quando a leitura acaba (rerr diz porquê)
-	rerr  error
-	quit  chan struct{} // fechado por Close
-	once  sync.Once
+	msgs      chan []byte   // as mensagens lidas, uma de cada vez
+	rdone     chan struct{} // fechado quando a leitura acaba (rerr diz porquê)
+	rerr      error
+	quit      chan struct{} // fechado por Close
+	once      sync.Once
+	abortOnce sync.Once
 
 	rmu sync.Mutex
 	buf []byte
@@ -40,7 +40,10 @@ type Conn struct {
 
 	wmu  sync.Mutex
 	werr error
-	wdl  atomic.Int64 // o prazo de escrita (UnixNano; 0: nenhum)
+	// dmu serializa a instalação do prazo sem esperar pela escrita.
+	dmu              sync.Mutex
+	wdl              time.Time
+	writing, expired bool
 }
 
 // NewConn cria a ligação de uma sala sobre sc; raw é a ligação por baixo do
@@ -52,16 +55,28 @@ func NewConn(sc *secure.Conn, raw net.Conn, name net.Addr) *Conn {
 	return c
 }
 
+// ReadRoom só dá EOF perante um fim normal autenticado. Mesmo um fecho
+// WebSocket 1000 entre dois registos pode esconder a perda do resto.
+func ReadRoom(sc *secure.Conn) ([]byte, error) {
+	m, err := sc.ReadMessage()
+	if err == nil {
+		if len(m) > 1 && m[0] == RoomData {
+			return m[1:], nil
+		}
+		if RoomCode(m) == RoomEnd {
+			return nil, io.EOF
+		}
+	}
+	return nil, ErrDropped
+}
+
 func (c *Conn) reader() {
 	defer close(c.rdone)
 	for {
-		m, err := c.sc.ReadMessage()
+		m, err := ReadRoom(c.sc)
 		if err != nil {
-			c.rerr = clean(err)
+			c.rerr = err
 			return
-		}
-		if len(m) == 0 {
-			continue
 		}
 		select {
 		case c.msgs <- m:
@@ -116,16 +131,10 @@ func (c *Conn) Write(p []byte) (int, error) {
 	n := 0
 	for len(p) > 0 {
 		k := min(len(p), Chunk)
-		if err := c.sc.WriteMessage(p[:k]); err != nil {
-			c.werr = c.writeErr(err)
-			// O canal ficou a meio de uma mensagem: corta já (o fecho limpo
-			// já não serve). A leitura dá o que já tinha lido e depois o fim.
-			if a, ok := c.raw.(interface{ Abort() }); ok {
-				go a.Abort()
-			} else {
-				go c.raw.Close()
-			}
-			return n, c.werr
+		if err := c.write(p[:k]); err != nil {
+			c.werr = err
+			c.abort()
+			return n, err
 		}
 		n += k
 		p = p[k:]
@@ -133,20 +142,67 @@ func (c *Conn) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-// writeErr é o erro de uma escrita: o prazo, se já passou (o WebSocket por
-// baixo dá-o como um cancelamento), ou a categoria do erro.
-func (c *Conn) writeErr(err error) error {
-	if d := c.wdl.Load(); d != 0 && time.Now().UnixNano() >= d {
-		return os.ErrDeadlineExceeded
-	}
-	return clean(err)
+func (c *Conn) past() bool {
+	return !c.wdl.IsZero() && !time.Now().Before(c.wdl)
 }
 
-// Close fecha a ligação (o fecho por baixo pode demorar: não espera por ele).
+func (c *Conn) write(p []byte) error {
+	c.dmu.Lock()
+	if c.past() {
+		c.dmu.Unlock()
+		return os.ErrDeadlineExceeded
+	}
+	c.writing, c.expired = true, false
+	c.dmu.Unlock()
+	err := c.sc.WriteMessageV([]byte{RoomData}, p)
+	c.dmu.Lock()
+	defer c.dmu.Unlock()
+	c.writing = false
+	if err != nil {
+		if c.expired || c.past() {
+			return os.ErrDeadlineExceeded
+		}
+		return clean(err)
+	}
+	return nil
+}
+
+// abort regista o corte antes de devolver o erro. Close já não envia
+// o fim normal, mesmo que o transporte ainda esteja a fechar.
+func (c *Conn) abort() {
+	c.abortOnce.Do(func() {
+		if a, ok := c.raw.(interface{ Abort() }); ok {
+			a.Abort()
+		} else {
+			go c.raw.Close()
+		}
+	})
+}
+
+// Close não espera pela rede. Se houver uma escrita presa, corta-a:
+// ainda não se sabe se a mensagem chegou inteira.
 func (c *Conn) Close() error {
 	c.once.Do(func() {
 		close(c.quit)
-		go c.raw.Close()
+		c.rdl.set(time.Time{})
+		if !c.wmu.TryLock() {
+			c.abort()
+			return
+		}
+		defer c.wmu.Unlock()
+		if c.werr != nil {
+			return
+		}
+		go func() {
+			c.dmu.Lock()
+			err := c.raw.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			c.dmu.Unlock()
+			if err != nil || c.sc.WriteMessage(RoomControl(RoomEnd)) != nil {
+				c.abort()
+				return
+			}
+			c.raw.Close()
+		}()
 	})
 	return nil
 }
@@ -160,28 +216,35 @@ func (c *Conn) SetDeadline(t time.Time) error {
 }
 func (c *Conn) SetReadDeadline(t time.Time) error { c.rdl.set(t); return nil }
 func (c *Conn) SetWriteDeadline(t time.Time) error {
-	var d int64
-	if !t.IsZero() {
-		d = t.UnixNano()
+	c.dmu.Lock()
+	defer c.dmu.Unlock()
+	if isClosed(c.quit) {
+		return net.ErrClosed
 	}
-	c.wdl.Store(d)
-	return c.raw.SetWriteDeadline(t)
+	// A biblioteca pode sinalizar a expiração como cancelamento. Guardá-la
+	// antes de renovar ou retirar o prazo da escrita que ainda decorre.
+	err := c.raw.SetWriteDeadline(t)
+	if c.writing && c.past() {
+		c.expired = true
+	}
+	if err != nil {
+		return err
+	}
+	c.wdl = t
+	if c.writing && c.past() {
+		c.expired = true
+	}
+	return nil
 }
 
 // ErrDropped: a ligação à sala caiu (o texto de quem está no caminho, como
 // a razão de um fecho, não passa para os erros).
 var ErrDropped = errors.New("a ligação à sala caiu")
 
-// clean reduz um erro da ligação a categorias: o fim (io.EOF), o fecho
-// (net.ErrClosed), o prazo (os.ErrDeadlineExceeded) e ErrDropped. O fim
-// é só o io.EOF exato (o fecho limpo do WebSocket, entre mensagens); um
-// EOF embrulhado é a ligação que caiu sem o fecho (um corte, ou um proxy
-// que a fechou), e é ErrDropped.
+// clean reduz os erros de escrita a categorias sem texto externo.
 func clean(err error) error {
 	var ne net.Error
 	switch {
-	case err == io.EOF:
-		return io.EOF
 	case errors.Is(err, net.ErrClosed), errors.Is(err, io.ErrClosedPipe), errors.Is(err, context.Canceled):
 		return net.ErrClosed
 	case errors.Is(err, os.ErrDeadlineExceeded), errors.Is(err, context.DeadlineExceeded), errors.As(err, &ne) && ne.Timeout():

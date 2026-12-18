@@ -2,8 +2,8 @@ package relay
 
 import (
 	"bufio"
+	"bytes"
 	"context"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -11,21 +11,16 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/coder/websocket"
 	"github.com/rafaellucena31/controller/internal/tunnelwire"
 )
-
-// shortGrace põe closeGrace curto durante o teste.
-func shortGrace(t *testing.T, d time.Duration) {
-	old := closeGrace
-	closeGrace = d
-	t.Cleanup(func() { closeGrace = old })
-}
 
 // waitFree espera que o relay liberte todas as vagas de ligação.
 func waitFree(t *testing.T, h *Hub, within time.Duration) {
@@ -39,29 +34,28 @@ func waitFree(t *testing.T, h *Hub, within time.Duration) {
 	}
 }
 
-// TestTunnelLibraryCloseBounded: uma mensagem de texto (o tipo errado) a
-// meio do handshake faz a biblioteca fechar sozinha, à espera do resto de
-// uma trama que nunca chega; o prazo na ligação por baixo solta-a e a vaga
-// do relay volta.
+// Uma trama de texto incompleta leva a biblioteca a tentar fechar com
+// 1003. O túnel corta a ligação sem deixar sair esse fecho nem reter a vaga.
 func TestTunnelLibraryCloseBounded(t *testing.T) {
-	shortGrace(t, 300*time.Millisecond)
-	tr := startTunnel(t, HubConfig{handshake: 300 * time.Millisecond})
-	client, under := recordDial(&http.Client{Transport: &http.Transport{}})
+	tr := startTunnel(t, HubConfig{grace: 300 * time.Millisecond, handshake: 300 * time.Millisecond})
+	client, under := recordDial(context.Background(), &http.Client{Transport: &http.Transport{}})
 	ws, _, err := websocket.Dial(context.Background(), "ws"+strings.TrimPrefix(tr.ts.URL, "http")+TunnelPath,
 		&websocket.DialOptions{HTTPClient: client})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer ws.CloseNow()
-	// Uma trama de texto de 100 bytes (com a máscara do cliente), só com 10.
-	if _, err := under().Write(append([]byte{0x81, 0x80 | 100, 1, 2, 3, 4}, make([]byte, 10)...)); err != nil {
-		t.Fatal(err)
-	}
-	time.Sleep(50 * time.Millisecond)
 	if len(tr.hub.sem) != 1 {
 		t.Fatalf("%d vagas ocupadas a meio", len(tr.hub.sem))
 	}
+	if _, err := under().Write(append([]byte{0x81, 0x80 | 100, 1, 2, 3, 4}, make([]byte, 10)...)); err != nil {
+		t.Fatal(err)
+	}
 	waitFree(t, tr.hub, 3*time.Second)
+	_, out := tr.tap.bytes()
+	if data := afterUpgrade(t, out); len(data) != 0 {
+		t.Fatalf("saíram dados após o upgrade: %x", data)
+	}
 }
 
 // TestTunnelUpgradeWithBody: um upgrade com corpo (que nunca acaba) é
@@ -76,9 +70,17 @@ func TestTunnelUpgradeWithBody(t *testing.T) {
 	fmt.Fprintf(c, "GET %s HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"+
 		"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nContent-Length: 100\r\n\r\n0123456789", TunnelPath)
 	c.SetReadDeadline(time.Now().Add(3 * time.Second))
-	resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+	br := bufio.NewReader(c)
+	resp, err := http.ReadResponse(br, nil)
 	if err != nil || resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("upgrade com corpo: %v %v", resp, err)
+	}
+	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if _, err := br.ReadByte(); err != io.EOF {
+		t.Fatalf("a ligação não terminou: %v", err)
 	}
 	waitFree(t, tr.hub, 3*time.Second)
 }
@@ -93,12 +95,12 @@ func TestRoomPeerDroppedPropagates(t *testing.T) {
 		l := listen(t, o)
 		lc := make(chan net.Conn, 1)
 		go func() { c, _ := l.Accept(); lc <- c }()
-		time.Sleep(150 * time.Millisecond)
+
 		ws, err := legacyWS(o, roleDial)
 		if err != nil {
 			t.Fatal(err)
 		}
-		lconn := <-lc
+		lconn := receive(t, lc)
 		if lconn == nil {
 			t.Fatal("a escuta falhou")
 		}
@@ -132,22 +134,21 @@ func TestRoomsMapCleared(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := range 30 {
 		name := fmt.Sprintf("sala-%d", i)
-		a := &fakeLink{in: make(chan []byte)}
-		b := &fakeLink{in: make(chan []byte)}
+		a := &fakeLink{in: make(chan []byte), entered: make(chan struct{})}
+		b := &fakeLink{in: make(chan []byte), entered: make(chan struct{})}
 		run := func(l *fakeLink, role string) {
-			ctx, cancel := context.WithCancel(context.Background())
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			wg.Go(func() {
 				defer cancel()
 				h.meet(ctx, cancel, l, name, name, role, "127.0.0.1", 5*time.Second)
 			})
 		}
 		run(a, roleListen)
-		for h.waiting(name) == 0 {
-			time.Sleep(time.Millisecond)
-		}
 		run(b, roleDial)
-		for h.waiting(name) != 0 { // emparelhou: a sala já saiu do mapa
-			time.Sleep(time.Millisecond)
+		receive(t, a.entered)
+		receive(t, b.entered)
+		if h.waiting(name) != 0 {
+			t.Fatal("sala emparelhada ainda no mapa")
 		}
 		close(a.in)
 		close(b.in)
@@ -238,7 +239,7 @@ func TestRoomROOMStrict(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", c.name, err)
 		}
-		if h, _, _ := decodePacket(m); h.Status != http.StatusBadRequest {
+		if h := tunnelwire.RoomCode(m); h != http.StatusBadRequest {
 			t.Fatalf("%s: %+v", c.name, h)
 		}
 		raw.Close()
@@ -250,7 +251,9 @@ func TestRoomROOMStrict(t *testing.T) {
 func TestTunnelSmallAnswerLimit(t *testing.T) {
 	tr := startTunnel(t, HubConfig{MemWrap: func(http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Write(make([]byte, tunnelSmallAnswer+1))
+			n, _ := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/v1/mem/"))
+			w.Write(bytes.Repeat([]byte{7}, n/2))
+			w.Write(bytes.Repeat([]byte{7}, n-n/2))
 		})
 	}})
 	sc, raw, err := rawTunnel(context.Background(), tr.ts.URL, tunnelKey(testToken), nil)
@@ -258,18 +261,26 @@ func TestTunnelSmallAnswerLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer raw.Close()
-	for i, m := range []string{http.MethodPost, http.MethodGet} {
-		if err := sc.WriteMessage(mustPacket(t, tunnelHead{ID: uint64(i + 1), Method: m, Path: "/v1/mem/x"}, nil)); err != nil {
-			t.Fatal(err)
-		}
-		raw.SetReadDeadline(time.Now().Add(5 * time.Second))
-		msg, err := sc.ReadMessage()
-		if err != nil {
-			t.Fatal(err)
-		}
-		h, body, _ := decodePacket(msg)
-		if want := m == http.MethodPost; h.Big != want || (want && len(body) != 0) {
-			t.Fatalf("%s: Big=%v, %d bytes", m, h.Big, len(body))
+	for _, n := range []int{65535, 65536, 65537} {
+		for i, m := range []string{http.MethodPost, http.MethodGet} {
+			id := uint64(2*n + i)
+			if err := sc.WriteMessage(mustPacket(t, tunnelHead{ID: id, Method: m, Path: fmt.Sprintf("/v1/mem/%d", n)}, nil)); err != nil {
+				t.Fatal(err)
+			}
+			raw.SetReadDeadline(time.Now().Add(5 * time.Second))
+			msg, err := sc.ReadMessage()
+			if err != nil {
+				t.Fatal(err)
+			}
+			h, body, err := decodePacket(msg)
+			big := m == http.MethodPost && n > 65536
+			want := n
+			if big {
+				want = 0
+			}
+			if err != nil || h.ID != id || h.Status != 200 || h.Big != big || !bytes.Equal(body, bytes.Repeat([]byte{7}, want)) {
+				t.Fatalf("%s %d: %+v, %d bytes, %v", m, n, h, len(body), err)
+			}
 		}
 	}
 }
@@ -281,21 +292,33 @@ func TestRoomWriteDeadline(t *testing.T) {
 	l := listen(t, o)
 	lc := make(chan net.Conn, 1)
 	go func() { c, _ := l.Accept(); lc <- c }()
-	time.Sleep(150 * time.Millisecond)
+
 	dc := dialT(t, o)
-	lconn := <-lc
+	lconn := receive(t, lc)
 	if lconn == nil {
 		t.Fatal("a escuta falhou")
 	}
 	defer lconn.Close() // nunca lê
-	dc.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
-	chunk := make([]byte, 1<<20)
 	start := time.Now()
-	var err error
-	for time.Since(start) < 20*time.Second {
-		if _, err = dc.Write(chunk); err != nil {
-			break
+	dc.SetWriteDeadline(start.Add(500 * time.Millisecond))
+	result := make(chan error, 1)
+	go func() {
+		chunk := make([]byte, 1<<20)
+		for {
+			if _, err := dc.Write(chunk); err != nil {
+				result <- err
+				return
+			}
 		}
+	}()
+	var err error
+	select {
+	case err = <-result:
+		if d := time.Since(start); d < 450*time.Millisecond || d > 1500*time.Millisecond {
+			t.Fatalf("prazo de 500 ms demorou %s", d)
+		}
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatal("escrita presa depois do prazo")
 	}
 	var ne net.Error
 	if !errors.Is(err, os.ErrDeadlineExceeded) || !errors.As(err, &ne) || !ne.Timeout() {
@@ -303,48 +326,90 @@ func TestRoomWriteDeadline(t *testing.T) {
 	}
 }
 
-// TestWSEndCloseStuckTLS: o mesmo que TestWSEndCloseStuck, com o TLS do
-// relay: a ligação cortada é a TCP por baixo do TLS.
+// No TLS, depois da trama de fecho WebSocket, bloquear o close_notify
+// até o temporizador cortar a TCP.
+type stuckListener struct{ net.Listener }
+type stuckConn struct {
+	net.Conn
+	armed        atomic.Bool
+	blocked, cut chan struct{}
+	once         sync.Once
+}
+
+func (l stuckListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &stuckConn{Conn: c, blocked: make(chan struct{}), cut: make(chan struct{})}, nil
+}
+
+func (c *stuckConn) Write(b []byte) (int, error) {
+	if c.armed.Load() {
+		close(c.blocked)
+		select {
+		case <-c.cut:
+			return 0, net.ErrClosed
+		case <-time.After(4 * time.Second):
+			return 0, os.ErrDeadlineExceeded
+		}
+	}
+	return c.Conn.Write(b)
+}
+
+func (c *stuckConn) Close() error {
+	c.once.Do(func() { close(c.cut) })
+	return c.Conn.Close()
+}
+
 func TestWSEndCloseStuckTLS(t *testing.T) {
-	shortGrace(t, 300*time.Millisecond)
-	took := make(chan time.Duration, 1)
-	var under net.Conn
-	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	under := make(chan *stuckConn, 1)
+	done := make(chan time.Duration, 1)
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		end, err := acceptWS(w, r)
 		if err != nil {
 			return
 		}
-		under = end.conn
-		time.Sleep(200 * time.Millisecond)
+		c, ok := end.conn.(*stuckConn)
+		if !ok {
+			t.Errorf("ligação por baixo: %T", end.conn)
+			return
+		}
+		under <- c
+		end.grace = 500 * time.Millisecond
 		start := time.Now()
 		end.close(websocket.StatusNormalClosure)
-		took <- time.Since(start)
+		done <- time.Since(start)
 	}))
+	ts.Listener = stuckListener{ts.Listener}
+	ts.StartTLS()
 	defer ts.Close()
-	cfg := ts.Client().Transport.(*http.Transport).TLSClientConfig
-	var tc *tls.Conn
-	tr := &http.Transport{DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-		c, err := tls.Dial(network, addr, cfg)
-		tc = c
-		return c, err
-	}}
-	ws, _, err := websocket.Dial(context.Background(), "wss"+strings.TrimPrefix(ts.URL, "https"), &websocket.DialOptions{HTTPClient: &http.Client{Transport: tr}})
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	// Ler a trama de fecho à mão para só depois armar o bloqueio e
+	// responder. A próxima escrita do servidor já é a do TLS.
+	req, _ := http.NewRequestWithContext(ctx, "GET", ts.URL, nil)
+	req.Header.Set("Connection", "Upgrade")
+	req.Header.Set("Upgrade", "websocket")
+	req.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+	req.Header.Set("Sec-WebSocket-Version", "13")
+	resp, err := ts.Client().Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ws.CloseNow()
-	if _, err := tc.Write(append([]byte{0x82, 0x80 | 100, 1, 2, 3, 4}, make([]byte, 10)...)); err != nil {
+	defer resp.Body.Close()
+	c := receive(t, under)
+	frame := make([]byte, 4)
+	if _, err := io.ReadFull(resp.Body, frame); err != nil || !bytes.Equal(frame, []byte{0x88, 2, 3, 232}) {
+		t.Fatalf("fecho: %x %v", frame, err)
+	}
+	c.armed.Store(true)
+	if _, err := resp.Body.(io.Writer).Write([]byte{0x88, 130, 0, 0, 0, 0, 3, 232}); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case d := <-took:
-		if d > 2*time.Second {
-			t.Fatalf("o fecho demorou %s", d)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("o fecho ficou preso")
+	receive(t, c.blocked)
+	if d := receive(t, done); d < 450*time.Millisecond || d > 2*time.Second {
+		t.Fatalf("corte depois de %s", d)
 	}
-	if _, isTLS := under.(*tls.Conn); isTLS || under == nil {
-		t.Fatalf("a ligação a cortar é %T; quero a TCP por baixo do TLS", under)
-	}
+	receive(t, c.cut)
 }

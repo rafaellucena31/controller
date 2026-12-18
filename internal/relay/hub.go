@@ -19,8 +19,8 @@ import (
 // aparece na sala dentro do prazo.
 const statusNoListener websocket.StatusCode = 4404
 
-// statusPeerDropped fecha uma ponta cuja outra caiu (não acabou com o fecho
-// limpo): quem lê fica a saber que a sessão não chegou ao fim.
+// statusPeerDropped só existe no caminho antigo. No túnel, a queda
+// segue cifrada numa mensagem de controlo.
 const statusPeerDropped websocket.StatusCode = 4502
 
 // HubConfig define os limites do servidor de relay.
@@ -52,6 +52,7 @@ type HubConfig struct {
 	pingTimeout    time.Duration
 	tunnelWrite    time.Duration // prazo de uma escrita no túnel
 	budgetWait     time.Duration // quanto o início de um pacote espera por memória
+	grace          time.Duration // margem do fecho (testes)
 	handshake      time.Duration // prazo do handshake do túnel (0: tunnelHandshake)
 }
 
@@ -124,17 +125,18 @@ type room struct {
 }
 
 type peer struct {
-	link    peerLink
-	role    string
-	room    string
-	ctx     context.Context
-	cancel  context.CancelFunc
-	in      chan []byte   // mensagens recebidas desta ponta
-	matched chan struct{} // fechado quando other fica definido
-	ready   chan struct{} // fechado depois de "ready" ser enviado a esta ponta
-	drained chan struct{} // fechado quando a outra ponta acabou de lhe escrever e a fechou
-	other   *peer
-	ended   atomic.Bool // a leitura acabou com o fecho limpo da ponta (escrito antes de fechar in)
+	link     peerLink
+	role     string
+	room     string
+	ctx      context.Context
+	cancel   context.CancelFunc
+	in       chan []byte   // mensagens recebidas desta ponta
+	matched  chan struct{} // fechado quando other fica definido
+	ready    chan struct{} // fechado depois de "ready" ser enviado a esta ponta
+	readyErr error         // publicado antes de fechar ready
+	drained  chan struct{} // fechado quando a outra ponta acabou de lhe escrever e a fechou
+	other    *peer
+	ended    atomic.Bool // a leitura acabou com o fecho limpo da ponta (escrito antes de fechar in)
 }
 
 // NewHub cria o servidor de relay.
@@ -156,13 +158,19 @@ func NewHub(cfg HubConfig) *Hub {
 }
 
 func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Abrange também as recusas anteriores ao upgrade. Hijack retira
+	// estes prazos quando o WebSocket toma a ligação.
+	rc := http.NewResponseController(w)
+	dl := time.Now().Add(30 * time.Second)
+	rc.SetReadDeadline(dl)
+	rc.SetWriteDeadline(dl)
 	if r.URL.Path == "/healthz" {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Write([]byte("ok\n"))
 		return
 	}
 	ip := h.clientIP(r)
-	if r.URL.Path == TunnelPath {
+	if r.URL.Path == TunnelPath && r.Method == http.MethodGet && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") && hasUpgrade(r.Header) {
 		h.serveTunnel(w, r)
 		return
 	}
@@ -204,6 +212,17 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	label := h.roomLabel(name)
 	h.cfg.Log.Printf("%s: %s pelo caminho antigo, com o token à vista (%s): atualiza esse cliente", label, role, ip)
 	h.attend(w, r, name, label, role, ip, h.cfg.DialWait)
+}
+
+func hasUpgrade(h http.Header) bool {
+	for _, v := range h.Values("Connection") {
+		for token := range strings.SplitSeq(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(token), "upgrade") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // attend põe uma ligação já autorizada na sala, espera pela outra ponta e
@@ -328,28 +347,30 @@ func (h *Hub) meet(ctx context.Context, cancel context.CancelFunc, l peerLink, n
 
 	// Emparelhado. Avisa esta ponta e só depois deixa a outra escrever-lhe.
 	q := p.other
-	err := l.ready(ctx)
+	p.readyErr = l.ready(ctx)
 	close(p.ready)
+	<-q.ready // nem o fim pode sair antes do aviso ao destino
 	start := time.Now()
 	var n int64
-	if err == nil {
+	var drained bool
+	if p.readyErr == nil && q.readyErr == nil {
 		if role == roleDial {
 			h.cfg.Log.Printf("%s: emparelhado (%s)", label, ip)
 		}
-		n = p.pumpTo(q)
+		n, drained = p.pumpTo(q)
 	}
 	// Quando uma ponta termina, a outra é fechada: com o fecho limpo, para
 	// o que já lhe foi escrito (as escritas são síncronas) lá chegar. Se esta
 	// ponta não acabou com o seu fecho limpo (caiu, mandou lixo, não recebeu
 	// o aviso), a outra fica a saber que a sessão não acabou bem.
-	if err == nil && p.ended.Load() {
+	if drained && p.ended.Load() {
 		q.link.close()
 	} else {
 		q.link.drop()
 	}
 	q.cancel()
 	close(q.drained)
-	if err == nil && role == roleDial {
+	if p.readyErr == nil && role == roleDial {
 		h.cfg.Log.Printf("%s: sessão terminada (%s, %s, %d bytes enviados pelo dial)",
 			label, ip, time.Since(start).Round(time.Second), n)
 	}
@@ -376,27 +397,21 @@ func (p *peer) readLoop() {
 	}
 }
 
-// pumpTo copia o que esta ponta envia para a outra. Devolve os bytes copiados.
-// Espera que a outra ponta esteja pronta, ou que caia; o fim desta ponta
-// não interrompe: o que ela já mandou (em p.in) segue até ao fim.
-func (p *peer) pumpTo(q *peer) (n int64) {
-	select {
-	case <-q.ready:
-	case <-q.ctx.Done():
-		return 0
-	}
+// pumpTo entrega a fila até ao fim, mesmo se a origem já terminou.
+// Uma falha de escrita ou a saída do destino interrompe o escoamento.
+func (p *peer) pumpTo(q *peer) (n int64, drained bool) {
 	for {
 		select {
 		case data, ok := <-p.in:
 			if !ok {
-				return n
+				return n, q.ctx.Err() == nil
 			}
-			if err := q.link.write(q.ctx, data); err != nil {
-				return n
+			if q.ctx.Err() != nil || q.link.write(q.ctx, data) != nil {
+				return n, false
 			}
 			n += int64(len(data))
 		case <-q.ctx.Done():
-			return n
+			return n, false
 		}
 	}
 }

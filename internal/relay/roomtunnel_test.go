@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/rafaellucena31/controller/internal/tunnelwire"
 )
 
 // logBuf junta o log do relay, para o teste o ler.
@@ -188,7 +189,7 @@ func TestRoomRefusals(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", p, err)
 		}
-		if h, _, _ := decodePacket(m); h.Status != http.StatusBadRequest {
+		if h := tunnelwire.RoomCode(m); h != http.StatusBadRequest {
 			t.Fatalf("%s: %+v", p, h)
 		}
 	}

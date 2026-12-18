@@ -18,7 +18,7 @@ import (
 
 const (
 	// Path é o único caminho do túnel.
-	Path = "/v1/ws"
+	Path = "/"
 	// MaxHead é o maior cabeçalho de um pacote.
 	MaxHead = 16 << 10
 	// Chunk é o maior bocado de dados por mensagem numa sala.
@@ -90,4 +90,26 @@ func Key(token string) []byte {
 		panic(err) // só com um tamanho impossível
 	}
 	return k
+}
+
+// Na sala, os dados levam um byte de tipo. O aviso de emparelhamento
+// e todos os fins (incluindo as recusas) têm três bytes, seja qual for
+// a causa: tipo 0 e um código em big endian. Antes do emparelhamento o
+// código é o estado do pedido ROOM (200 ou a recusa). Depois só há estes
+// dois fins. Cada mensagem é autenticada pelo canal, nos dois sentidos.
+const (
+	RoomData    byte = 1
+	RoomEnd          = 0
+	RoomDropped      = 1
+)
+
+func RoomControl(code int) []byte {
+	return []byte{0, byte(code >> 8), byte(code)}
+}
+
+func RoomCode(m []byte) int {
+	if len(m) != 3 || m[0] != 0 {
+		return -1
+	}
+	return int(binary.BigEndian.Uint16(m[1:]))
 }

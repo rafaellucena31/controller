@@ -211,7 +211,8 @@ func TestTunnelWrongToken(t *testing.T) {
 	old := authBackoff.Load()
 	authBackoff.Store(0)
 	defer authBackoff.Store(old)
-	g := bad.gate()
+	g := gateFor(bad.ws, bad.pin, bad.psk)
+	defer g.release()
 	g.mu.Lock()
 	g.until = time.Time{} // a espera já passou
 	g.mu.Unlock()
@@ -359,10 +360,8 @@ func TestTunnelReopen(t *testing.T) {
 // seguinte.
 func TestTunnelIdle(t *testing.T) {
 	tr := startTunnel(t, HubConfig{})
-	old := memTunIdle
-	memTunIdle = 100 * time.Millisecond // lido só ao criar o cliente
 	c := tr.client(t, testToken)
-	memTunIdle = old
+	c.idle = 100 * time.Millisecond
 	ctx := context.Background()
 	if _, err := c.Caps(ctx); err != nil {
 		t.Fatal(err)

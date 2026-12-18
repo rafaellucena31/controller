@@ -55,7 +55,7 @@ const memTimeout = time.Minute
 
 // memTunIdle: o cliente fecha um túnel sem pedidos há tanto tempo (antes do
 // relay, que espera tunnelIdle).
-var memTunIdle = time.Minute
+const memTunIdle = time.Minute
 
 // memAllowHTTP deixa usar http:// e ws:// para localhost. Só os testes o
 // ligam: em produção os tokens nunca vão em claro.
@@ -68,14 +68,15 @@ var memAllowHTTP = false
 // MemClientFor devolve sempre o mesmo para o mesmo relay, pin e token.
 type MemClient struct {
 	base string // https://host[:porta]
-	ws   string // wss://host[:porta]/v1/ws
+	ws   string // wss://host[:porta]/
 	psk  []byte
 	hc   *http.Client // só para o upgrade: o pin
 
-	idle  time.Duration // fecha o túnel parado há tanto tempo
-	wto   time.Duration // prazo de uma escrita no túnel
-	pin   string        // a porta das recusas é procurada a cada abertura (gateFor)
-	relay string        // base e pin: os clientes do mesmo relay com outro token saem
+	grace, pingEvery time.Duration // só para testes
+	idle             time.Duration // fecha o túnel parado há tanto tempo
+	wto              time.Duration // prazo de uma escrita no túnel
+	pin              string        // a porta das recusas é procurada a cada abertura (gateFor)
+	relay            string        // base e pin: os clientes do mesmo relay com outro token saem
 
 	mu      sync.Mutex
 	tun     *memTun
@@ -92,7 +93,7 @@ var (
 )
 
 // memDialTimeout limita uma abertura partilhada (o upgrade e o handshake).
-var memDialTimeout = 45 * time.Second
+const memDialTimeout = 45 * time.Second
 
 // ErrTunnelAuth: o relay fechou a ligação no handshake do túnel. Quase
 // sempre é o token do relay a não conferir.
@@ -328,10 +329,6 @@ func (c *MemClient) tunnel(ctx context.Context) (*memTun, error) {
 		}
 		d := c.dialing
 		if d == nil {
-			if w := c.gate().wait(); w > 0 {
-				c.mu.Unlock()
-				return nil, &gateWaitError{w}
-			}
 			dctx, cancel := context.WithTimeout(context.Background(), memDialTimeout)
 			d = &memDialWait{done: make(chan struct{}), cancel: cancel}
 			c.dialing = d
@@ -355,7 +352,7 @@ func (c *MemClient) tunnel(ctx context.Context) (*memTun, error) {
 func (c *MemClient) dialShared(ctx context.Context, d *memDialWait) {
 	defer d.cancel()
 	var t *memTun
-	end, err := c.gate().begin(ctx)
+	end, err := beginGate(ctx, c.ws, c.pin, c.psk)
 	if err == nil {
 		t, err = c.dial(ctx)
 		switch {
@@ -366,9 +363,13 @@ func (c *MemClient) dialShared(ctx context.Context, d *memDialWait) {
 		default:
 			end(gateOther)
 		}
-	} else if !errors.Is(err, ErrTunnelAuth) {
+	} else if !errors.Is(err, ErrTunnelAuth) && err != errGateFull {
 		err = c.netErr(err)
 	}
+	c.finishDial(d, t, err)
+}
+
+func (c *MemClient) finishDial(d *memDialWait, t *memTun, err error) {
 	c.mu.Lock()
 	c.dialing = nil
 	var stale *memTun
@@ -388,13 +389,9 @@ func (c *MemClient) dialShared(ctx context.Context, d *memDialWait) {
 	}
 }
 
-// gate é a porta das recusas da chave deste relay (partilhada com as
-// salas). Procurada a cada abertura: nunca fica uma cópia antiga.
-func (c *MemClient) gate() *authGate { return gateFor(c.ws, c.pin, c.psk) }
-
 // dial abre um túnel (sem pedidos contados).
 func (c *MemClient) dial(ctx context.Context) (*memTun, error) {
-	sc, raw, err := openTunnel(ctx, c.ws, c.hc, c.psk)
+	sc, raw, err := openTunnel(ctx, c.ws, c.hc, c.psk, c.grace, c.pingEvery)
 	if err != nil {
 		var se *tunnelStatusError
 		switch {
@@ -427,7 +424,8 @@ type memTun struct {
 	sc        *secure.Conn
 	raw       net.Conn
 	idleAfter time.Duration
-	wto       time.Duration // prazo de uma escrita
+	wto       time.Duration                            // prazo de uma escrita
+	encode    func(tunnelHead, []byte) ([]byte, error) // só para testes
 	queue     chan memTunWrite
 	slots     chan struct{} // vagas de pacotes montados (na fila ou a sair)
 
@@ -454,12 +452,10 @@ type memTunWrite struct {
 // sair, ou a sair): quem vem a seguir espera antes de montar o seu.
 const memTunQueue = tunnelParallel * 4
 
-var (
-	errTunnelIdle = errors.New("túnel parado")
-	// memTunWriteTimeout: uma escrita que não acaba neste prazo fecha o
-	// túnel (lido ao criar o cliente).
-	memTunWriteTimeout = 30 * time.Second
-)
+var errTunnelIdle = errors.New("túnel parado")
+
+// Uma escrita que não acaba neste prazo fecha o túnel.
+const memTunWriteTimeout = 30 * time.Second
 
 // acquire conta mais um pedido, se o túnel ainda estiver aberto.
 func (t *memTun) acquire() bool {
@@ -515,13 +511,15 @@ func (t *memTun) read() {
 
 // deliver entrega uma resposta ao seu pedido, se o túnel ainda estiver
 // aberto (ver fail). O canal tem lugar para ela: nunca bloqueia.
-func (t *memTun) deliver(head tunnelHead, body []byte) {
+func (t *memTun) deliver(head tunnelHead, body []byte) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if ch := t.pending[head.ID]; ch != nil && t.err == nil {
 		delete(t.pending, head.ID)
 		ch <- memTunResp{head, body}
+		return true
 	}
+	return false
 }
 
 // write manda os pacotes da fila. Um pedido que desistiu antes de a sua vez
@@ -540,6 +538,7 @@ func (t *memTun) write() {
 		if w.ctx.Err() == nil {
 			t.raw.SetWriteDeadline(time.Now().Add(t.wto))
 			err = t.sc.WriteMessage(w.pkt)
+			t.raw.SetWriteDeadline(time.Time{})
 		}
 		<-t.slots
 		if err != nil {
@@ -612,7 +611,11 @@ func (t *memTun) roundTrip(ctx context.Context, head tunnelHead, body []byte) (t
 	case <-ctx.Done():
 		return tunnelHead{}, nil, ctx.Err()
 	}
-	pkt, err := encodePacket(head, body)
+	encode := t.encode
+	if encode == nil {
+		encode = encodePacket
+	}
+	pkt, err := encode(head, body)
 	if err != nil {
 		<-t.slots
 		return tunnelHead{}, nil, err

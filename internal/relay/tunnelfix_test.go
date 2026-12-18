@@ -9,10 +9,13 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/coder/websocket"
@@ -20,75 +23,85 @@ import (
 	"github.com/rafaellucena31/controller/internal/secure"
 )
 
+func receive[T any](t *testing.T, ch <-chan T) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(5 * time.Second):
+		t.Fatal("a espera não terminou")
+		var zero T
+		return zero
+	}
+}
+
 // TestAuthGateBegin: enquanto a chave não foi aceite, só há uma tentativa
 // de cada vez (as outras esperam pelo resultado); depois de aceite,
 // correm em paralelo; depois de uma recusa, ninguém tenta antes da espera.
 func TestAuthGateBegin(t *testing.T) {
-	g := &authGate{}
-	ctx := context.Background()
-	end1, err := g.begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var waiting atomic.Int32
-	got := make(chan func(int), 5)
-	for range 5 {
-		go func() {
-			waiting.Add(1)
-			end, err := g.begin(ctx)
-			if err != nil {
-				t.Error(err)
-			}
-			got <- end
-		}()
-	}
-	for waiting.Load() != 5 { // todos a caminho da vez
-		time.Sleep(time.Millisecond)
-	}
-	time.Sleep(100 * time.Millisecond)
-	if len(got) != 0 {
-		t.Fatal("outra tentativa começou antes de a primeira acabar")
-	}
-	end1(gateOther) // nada se sabe da chave: a vez passa a um dos outros
-	var second func(int)
-	select {
-	case second = <-got:
-	case <-time.After(2 * time.Second):
-		t.Fatal("ninguém ficou com a vez")
-	}
-	time.Sleep(100 * time.Millisecond)
-	if len(got) != 0 {
-		t.Fatal("duas tentativas por confirmar ao mesmo tempo")
-	}
-	second(gateOK) // a chave foi aceite: os restantes seguem todos
-	for range 4 {
-		select {
-		case end := <-got:
-			end(gateOK)
-		case <-time.After(2 * time.Second):
-			t.Fatal("depois de aceite, as tentativas não seguiram")
+	synctest.Test(t, func(t *testing.T) {
+		g := &authGate{}
+		ctx := context.Background()
+		end1, err := g.begin(ctx)
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	if end, err := g.begin(ctx); err != nil {
-		t.Fatal(err)
-	} else {
-		end(gateRefused)
-	}
-	_, err = g.begin(ctx)
-	var we *gateWaitError
-	if !errors.As(err, &we) || !errors.Is(err, ErrTunnelAuth) || we.d <= 0 {
-		t.Fatalf("depois da recusa: %v", err)
-	}
 
-	// Quem espera pela vez desiste pelo seu ctx.
-	h := &authGate{}
-	endH, _ := h.begin(ctx)
-	defer endH(gateOther)
-	cctx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
-	defer cancel()
-	if _, err := h.begin(cctx); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("à espera da vez: %v", err)
-	}
+		got := make(chan func(int), 5)
+		for range 5 {
+			go func() {
+				end, err := g.begin(ctx)
+				if err != nil {
+					t.Error(err)
+				}
+				got <- end
+			}()
+		}
+		synctest.Wait()
+		if len(got) != 0 {
+			t.Fatal("outra tentativa começou antes de a primeira acabar")
+		}
+		end1(gateOther) // nada se sabe da chave: a vez passa a um dos outros
+		var second func(int)
+		select {
+		case second = <-got:
+		case <-time.After(2 * time.Second):
+			t.Fatal("ninguém ficou com a vez")
+		}
+		synctest.Wait()
+		if len(got) != 0 {
+			t.Fatal("duas tentativas por confirmar ao mesmo tempo")
+		}
+		second(gateOK) // a chave foi aceite: os restantes seguem todos
+		for range 4 {
+			select {
+			case end := <-got:
+				end(gateOK)
+			case <-time.After(2 * time.Second):
+				t.Fatal("depois de aceite, as tentativas não seguiram")
+			}
+		}
+		if end, err := g.begin(ctx); err != nil {
+			t.Fatal(err)
+		} else {
+			end(gateRefused)
+		}
+		_, err = g.begin(ctx)
+		var we *gateWaitError
+		if !errors.As(err, &we) || !errors.Is(err, ErrTunnelAuth) || we.d <= 0 {
+			t.Fatalf("depois da recusa: %v", err)
+		}
+
+		// Quem espera pela vez desiste pelo seu ctx.
+		h := &authGate{}
+		endH, _ := h.begin(ctx)
+		defer endH(gateOther)
+		cctx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		defer cancel()
+		if _, err := h.begin(cctx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("à espera da vez: %v", err)
+		}
+	})
 }
 
 // TestRoomFirstWave: vários listeners e a memória a arrancar ao mesmo
@@ -111,7 +124,9 @@ func TestRoomFirstWave(t *testing.T) {
 			auth.Add(1)
 		}
 	})
-	wg.Wait()
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	receive(t, done)
 	if n := tr.upgrades.Load(); n != 1 || auth.Load() != 7 {
 		t.Fatalf("%d upgrades (quero 1), %d de 7 com o token recusado", n, auth.Load())
 	}
@@ -127,7 +142,7 @@ func (c flipConn) Write(p []byte) (int, error) {
 }
 
 // TestBadHandshakeNoWait: uma resposta ao handshake estragada (sem o
-// código de recusa do relay) não é «token recusado» e não põe ninguém à
+// fecho antes da resposta) não é «token recusado» e não põe ninguém à
 // espera: a tentativa seguinte vai ao relay.
 func TestBadHandshakeNoWait(t *testing.T) {
 	ts, n := fakeTunnelServer(t, func(ws *websocket.Conn, raw net.Conn) {
@@ -157,16 +172,18 @@ func TestBadHandshakeNoWait(t *testing.T) {
 // quem esperava por ela recebe logo «a configuração mudou», e o cliente
 // antigo não volta a ligar.
 func TestMemClientRetire(t *testing.T) {
-	release := make(chan struct{})
-	closed := make(chan struct{})
+	started := make(chan struct{})
+	closed := make(chan error, 1)
 	ts, n := fakeTunnelServer(t, func(ws *websocket.Conn, raw net.Conn) {
-		<-release
-		if _, err := secure.Server(raw, tunnelKey(testToken)); err != nil {
+		raw.SetReadDeadline(time.Now().Add(4 * time.Second))
+		var b [1]byte
+		if _, err := io.ReadFull(raw, b[:]); err != nil {
+			closed <- err
 			return
 		}
-		raw.SetReadDeadline(time.Now().Add(10 * time.Second))
-		io.Copy(io.Discard, raw) // até o cliente fechar
-		close(closed)
+		close(started)
+		_, err := io.Copy(io.Discard, raw)
+		closed <- err
 	})
 	old, err := MemClientFor(ts.URL, "", testToken)
 	if err != nil {
@@ -177,9 +194,7 @@ func TestMemClientRetire(t *testing.T) {
 		_, err := old.Caps(context.Background())
 		res <- err
 	}()
-	for n.Load() == 0 {
-		time.Sleep(5 * time.Millisecond)
-	}
+	receive(t, started)
 	start := time.Now()
 	if _, err := MemClientFor(ts.URL, "", "outro-token-qualquer-com-tamanho"); err != nil {
 		t.Fatal(err)
@@ -195,73 +210,103 @@ func TestMemClientRetire(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("a abertura antiga não foi cancelada")
 	}
-	close(release)
+	var ne net.Error
+	if err := receive(t, closed); errors.As(err, &ne) && ne.Timeout() {
+		t.Fatal(err)
+	}
 	old.mu.Lock()
 	tun := old.tun
 	old.mu.Unlock()
 	if tun != nil {
 		t.Fatal("o túnel antigo ficou instalado")
 	}
-	var _ = closed
+
 	if _, err := old.Caps(context.Background()); !errors.Is(err, errClientRetired) || n.Load() != 1 {
 		t.Fatalf("depois: %v, %d ligações ao relay (quero 1: o retirado não volta a ligar)", err, n.Load())
 	}
+}
+
+// Se o handshake acabou antes da retirada, mas a publicação só ocorre
+// depois, também esse túnel é fechado.
+func TestMemClientRetireAfterHandshake(t *testing.T) {
+	tr := startTunnel(t, HubConfig{})
+	c := tr.client(t, testToken)
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	d := &memDialWait{done: make(chan struct{}), cancel: cancel}
+	c.dialing = d
+	tun, err := c.dial(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.retire()
+	go c.finishDial(d, tun, nil)
+	receive(t, d.done)
+	if d.err != errClientRetired || d.t != nil || c.tun != nil {
+		t.Fatalf("publicação após retirada: %+v", d)
+	}
+	receive(t, tun.done)
+	waitFree(t, tr.hub, 4*time.Second)
 }
 
 // TestMemTunSlots: com o escritor parado, só memTunQueue pedidos montam o
 // pacote; os outros esperam antes de o montar. Quando o túnel cai, as
 // vagas e os pacotes da fila são largados.
 func TestMemTunSlots(t *testing.T) {
-	queue := make(chan memTunWrite, memTunQueue)
-	tun, _ := pipeTunQ(t, queue, true) // o outro lado nunca lê: a 1.ª escrita fica presa
-	const n = 3 * memTunQueue
-	var wg sync.WaitGroup
-	for range n {
-		tun.acquire()
-		wg.Go(func() {
-			tun.roundTrip(context.Background(), tunnelHead{Method: http.MethodPost, Path: "/x"}, make([]byte, 64<<10))
-		})
-	}
-	deadline := time.Now().Add(5 * time.Second)
-	for len(tun.slots) < memTunQueue {
-		if time.Now().After(deadline) {
-			t.Fatalf("%d vagas ocupadas", len(tun.slots))
+	synctest.Test(t, func(t *testing.T) {
+		queue := make(chan memTunWrite, memTunQueue)
+		tun, _ := pipeTunQ(t, queue, true) // o outro lado nunca lê: a 1.ª escrita fica presa
+		var mounted atomic.Int32
+		tun.encode = func(h tunnelHead, b []byte) ([]byte, error) { mounted.Add(1); return encodePacket(h, b) }
+		const n = 3 * memTunQueue
+		var wg sync.WaitGroup
+		for range n {
+			tun.acquire()
+			wg.Go(func() {
+				tun.roundTrip(context.Background(), tunnelHead{Method: http.MethodPost, Path: "/x"}, make([]byte, 64<<10))
+			})
 		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	time.Sleep(100 * time.Millisecond)
-	if len(tun.slots) != memTunQueue || len(queue) != memTunQueue-1 {
-		t.Fatalf("%d vagas, %d na fila", len(tun.slots), len(queue))
-	}
-	tun.fail(errors.New("caiu"))
-	done := make(chan struct{})
-	go func() { wg.Wait(); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("os pedidos não acabaram")
-	}
-	deadline = time.Now().Add(5 * time.Second)
-	for len(tun.slots) != 0 || len(queue) != 0 {
-		if time.Now().After(deadline) {
+		synctest.Wait()
+		if mounted.Load() != memTunQueue {
+			t.Fatalf("%d codificações", mounted.Load())
+		}
+		if len(tun.slots) != memTunQueue || len(queue) != memTunQueue-1 {
+			t.Fatalf("%d vagas, %d na fila", len(tun.slots), len(queue))
+		}
+		tun.fail(errors.New("caiu"))
+		done := make(chan struct{})
+		go func() { wg.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("os pedidos não acabaram")
+		}
+		synctest.Wait()
+		if len(tun.slots) != 0 || len(queue) != 0 {
 			t.Fatalf("ficaram %d vagas e %d pacotes", len(tun.slots), len(queue))
 		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	})
 }
 
 // fakeLink é uma ponta de sala falsa: lê de in (fechado: EOF), guarda o
 // que lhe escrevem, e ready espera por gate (se houver).
 type fakeLink struct {
-	in      chan []byte
-	gate    chan struct{}
-	mu      sync.Mutex
-	got     [][]byte
-	dropped atomic.Bool // fechada com «a outra caiu»
+	in        chan []byte
+	gate      chan struct{}
+	entered   chan struct{}
+	failReady bool
+	failAt    int
+	closed    atomic.Bool
+	done      chan struct{}
+	mu        sync.Mutex
+	got       [][]byte
+	dropped   atomic.Bool // fechada com «a outra caiu»
 }
 
 func (l *fakeLink) read(ctx context.Context) ([]byte, error) {
 	select {
+	case <-l.done:
+		return nil, net.ErrClosed
 	case b, ok := <-l.in:
 		if !ok {
 			return nil, io.EOF
@@ -275,11 +320,17 @@ func (l *fakeLink) read(ctx context.Context) ([]byte, error) {
 func (l *fakeLink) write(_ context.Context, b []byte) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.closed.Load() || len(l.got)+1 == l.failAt {
+		return net.ErrClosed
+	}
 	l.got = append(l.got, b)
 	return nil
 }
 
 func (l *fakeLink) ready(ctx context.Context) error {
+	if l.entered != nil {
+		close(l.entered)
+	}
 	if l.gate != nil {
 		select {
 		case <-l.gate:
@@ -287,14 +338,21 @@ func (l *fakeLink) ready(ctx context.Context) error {
 			return ctx.Err()
 		}
 	}
+	if l.failReady {
+		return net.ErrClosed
+	}
 	return nil
 }
 
 func (l *fakeLink) refuse(context.Context, bool) {}
 func (l *fakeLink) ping(context.Context) error   { return nil }
-func (l *fakeLink) close()                       {}
-func (l *fakeLink) drop()                        { l.dropped.Store(true) }
-func (l *fakeLink) closeNow()                    {}
+func (l *fakeLink) close() {
+	if l.closed.CompareAndSwap(false, true) && l.done != nil {
+		close(l.done)
+	}
+}
+func (l *fakeLink) drop()     { l.dropped.Store(true); l.close() }
+func (l *fakeLink) closeNow() { l.close() }
 
 func (l *fakeLink) received() [][]byte {
 	l.mu.Lock()
@@ -316,46 +374,50 @@ func (h *Hub) waiting(name string) int {
 // emparelhamento, enquanto o aviso à outra ainda não acabou, não perde o
 // que escreveu: segue quando a outra fica pronta.
 func TestPumpKeepsQueue(t *testing.T) {
-	h := NewHub(HubConfig{Token: testToken, DialWait: 5 * time.Second})
-	a := &fakeLink{in: make(chan []byte, 1)}
-	b := &fakeLink{in: make(chan []byte), gate: make(chan struct{})}
-	run := func(l peerLink, role string) chan struct{} {
-		done := make(chan struct{})
-		ctx, cancel := context.WithCancel(context.Background())
-		go func() {
-			defer close(done)
-			defer cancel()
-			h.meet(ctx, cancel, l, "sala", "sala x", role, "127.0.0.1", 5*time.Second)
-		}()
-		return done
-	}
-	da := run(a, roleListen)
-	for h.waiting("sala") == 0 {
-		time.Sleep(5 * time.Millisecond)
-	}
-	db := run(b, roleDial) // emparelha; o aviso a b fica preso
-	time.Sleep(100 * time.Millisecond)
-	a.in <- []byte("últimas palavras")
-	close(a.in) // a sai
-	time.Sleep(200 * time.Millisecond)
-	close(b.gate) // só agora b fica pronta
-	for _, d := range []chan struct{}{da, db} {
-		select {
-		case <-d:
-		case <-time.After(5 * time.Second):
-			t.Fatal("a sala não acabou")
-		}
-	}
-	if got := b.received(); len(got) != 1 || string(got[0]) != "últimas palavras" {
-		t.Fatalf("b recebeu %q", got)
-	}
-	if b.dropped.Load() {
-		t.Fatal("a fechou limpo, mas b soube de uma queda")
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if len(h.rooms) != 0 {
-		t.Fatal("a sala ficou no mapa")
+	for _, test := range []struct {
+		name      string
+		failAt    int
+		failReady bool
+		want      int
+	}{
+		{"normal", 0, false, 2}, {"erro na segunda escrita", 2, false, 1}, {"falha do aviso", 0, true, 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			h := NewHub(HubConfig{Token: testToken})
+			a := &fakeLink{done: make(chan struct{}), in: make(chan []byte, 2), entered: make(chan struct{})}
+			b := &fakeLink{done: make(chan struct{}), in: make(chan []byte), entered: make(chan struct{}), gate: make(chan struct{}), failAt: test.failAt, failReady: test.failReady}
+			var wg sync.WaitGroup
+			run := func(l *fakeLink, role string) context.Context {
+				ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+				wg.Go(func() {
+					defer cancel()
+					h.meet(ctx, cancel, l, "sala", "sala x", role, "127.0.0.1", 5*time.Second)
+				})
+				return ctx
+			}
+			eof := run(a, roleListen)
+			run(b, roleDial)
+			receive(t, a.entered)
+			receive(t, b.entered)
+			a.in <- []byte("últimas ")
+			a.in <- []byte("palavras")
+			close(a.in)
+			receive(t, eof.Done()) // readLoop já fechou a fila antes de b ficar pronta
+			if eof.Err() != context.Canceled {
+				t.Fatal("a origem não chegou ao fim")
+			}
+			close(b.gate)
+			done := make(chan struct{})
+			go func() { wg.Wait(); close(done) }()
+			receive(t, done)
+			got := b.received()
+			if len(got) != test.want || (len(got) > 0 && string(got[0]) != "últimas ") || (len(got) > 1 && string(got[1]) != "palavras") {
+				t.Fatalf("b recebeu %q", got)
+			}
+			if !b.closed.Load() || b.dropped.Load() != (test.want != 2) || (test.failReady && !a.dropped.Load()) {
+				t.Fatalf("fecho de b=%v, quedas a=%v b=%v", b.closed.Load(), a.dropped.Load(), b.dropped.Load())
+			}
+		})
 	}
 }
 
@@ -364,8 +426,12 @@ func TestPumpKeepsQueue(t *testing.T) {
 // esgotado) sai na mesma, para o hub saber o que aconteceu.
 func TestTunnelBudgetReadsOnly(t *testing.T) {
 	tr := startTunnel(t, HubConfig{TunnelMemory: 1 << 20, budgetWait: 100 * time.Millisecond,
-		MemWrap: func(http.Handler) http.Handler {
+		MemWrap: func(next http.Handler) http.Handler {
 			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v1/mem" {
+					next.ServeHTTP(w, r)
+					return
+				}
 				w.Write([]byte("feito: " + r.Method))
 			})
 		}})
@@ -373,12 +439,22 @@ func TestTunnelBudgetReadsOnly(t *testing.T) {
 		t.Fatal("orçamento")
 	}
 	defer tr.hub.tunBudget.give(1 << 20)
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	c := tr.client(t, testToken)
+	id, read := memshare.NewID(), memshare.NewToken()
+	if err := c.Register(ctx, testToken, id, read, memshare.NewToken()); err != nil {
+		t.Fatal(err)
+	}
+	state, err := os.ReadFile(filepath.Join(tr.hub.cfg.Mem.cfg.Dir, id, memStateFile))
+	if err != nil || !bytes.Contains(state, []byte(memshare.TokenHash(read))) {
+		t.Fatalf("registo não persistiu: %v", err)
+	}
 	for _, c := range []struct {
 		method string
 		status int
 	}{{http.MethodPost, http.StatusOK}, {http.MethodPut, http.StatusOK}, {http.MethodDelete, http.StatusOK},
-		{http.MethodGet, http.StatusServiceUnavailable}} {
+		{http.MethodGet, http.StatusServiceUnavailable}, {http.MethodHead, http.StatusServiceUnavailable}} {
 		sc, raw, err := rawTunnel(ctx, tr.ts.URL, tunnelKey(testToken), nil)
 		if err != nil {
 			t.Fatal(err)
@@ -410,7 +486,7 @@ func TestTunnelBudgetRoomOpens(t *testing.T) {
 	defer tr.hub.tunBudget.give(1 << 20)
 	o := Options{URL: "ws" + strings.TrimPrefix(tr.ts.URL, "http"), Room: "cheia", Token: testToken}
 	echoRoom(t, o)
-	time.Sleep(150 * time.Millisecond)
+
 	c := dialT(t, o)
 	msg := bytes.Repeat([]byte("eco "), 50<<10) // 200 KiB
 	go c.Write(msg)
@@ -475,13 +551,13 @@ func TestRoomBigLegacyMessage(t *testing.T) {
 	l := listen(t, o)
 	lc := make(chan net.Conn, 1)
 	go func() { c, _ := l.Accept(); lc <- c }()
-	time.Sleep(150 * time.Millisecond)
+
 	ws, err := legacyWS(o, roleDial)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer ws.CloseNow()
-	lconn := <-lc
+	lconn := receive(t, lc)
 	if lconn == nil {
 		t.Fatal("a escuta falhou")
 	}
@@ -526,32 +602,30 @@ func TestTunnelURLSchemes(t *testing.T) {
 func TestTunnelDeliverFailConcurrent(t *testing.T) {
 	for range 300 {
 		tun, _ := pipeTunQ(t, make(chan memTunWrite), false)
-		go func() {
-			w := <-tun.queue
-			<-tun.slots
-			h, _, _ := decodePacket(w.pkt)
-			var wg sync.WaitGroup
-			wg.Go(func() { tun.deliver(tunnelHead{ID: h.ID, Status: 200}, []byte("ok")) })
-			wg.Go(func() { tun.fail(errors.New("fechou")) })
-			wg.Wait()
-		}()
 		tun.acquire()
 		res := make(chan error, 1)
 		go func() {
-			rh, body, err := tun.roundTrip(context.Background(), tunnelHead{Method: http.MethodPost, Path: "/v1/mem/x/commit"}, nil)
+			rh, body, err := tun.roundTrip(t.Context(), tunnelHead{Method: http.MethodPost, Path: "/v1/mem/x/commit"}, nil)
 			if err == nil && (rh.Status != 200 || string(body) != "ok") {
-				res <- fmt.Errorf("resposta trocada: %+v %q", rh, body)
-				return
+				err = fmt.Errorf("resposta trocada: %+v %q", rh, body)
 			}
-			res <- nil // um erro (o túnel fechou) também é um fim certo
+			res <- err
 		}()
-		select {
-		case err := <-res:
-			if err != nil {
-				t.Fatal(err)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("o pedido ficou preso")
+		w := receive(t, tun.queue)
+		<-tun.slots
+		h, _, _ := decodePacket(w.pkt)
+		failure := errors.New("fechou")
+		delivered := make(chan bool, 1)
+		start := make(chan struct{})
+		go func() { <-start; delivered <- tun.deliver(tunnelHead{ID: h.ID, Status: 200}, []byte("ok")) }()
+		go func() { <-start; tun.fail(failure) }()
+		close(start)
+		var want error
+		if !receive(t, delivered) {
+			want = failure
+		}
+		if err := receive(t, res); err != want {
+			t.Fatalf("resultado %v, quero %v", err, want)
 		}
 	}
 }
@@ -560,22 +634,25 @@ func TestTunnelDeliverFailConcurrent(t *testing.T) {
 // (que nunca acaba) não fica preso: passado closeGrace, a ligação é
 // cortada.
 func TestWSEndCloseStuck(t *testing.T) {
-	old := closeGrace
-	closeGrace = 300 * time.Millisecond
-	defer func() { closeGrace = old }()
+	sent := make(chan struct{})
 	took := make(chan time.Duration, 1)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		end, err := acceptWS(w, r)
 		if err != nil {
 			return
 		}
-		time.Sleep(200 * time.Millisecond) // a trama a meio já chegou
+		select {
+		case <-sent:
+		case <-time.After(3 * time.Second):
+			return
+		}
+		end.grace = 300 * time.Millisecond
 		start := time.Now()
 		end.close(websocket.StatusNormalClosure)
 		took <- time.Since(start)
 	}))
 	defer ts.Close()
-	client, under := recordDial(&http.Client{Transport: &http.Transport{}})
+	client, under := recordDial(context.Background(), &http.Client{Transport: &http.Transport{}})
 	ws, _, err := websocket.Dial(context.Background(), "ws"+strings.TrimPrefix(ts.URL, "http"), &websocket.DialOptions{HTTPClient: client})
 	if err != nil {
 		t.Fatal(err)
@@ -586,6 +663,7 @@ func TestWSEndCloseStuck(t *testing.T) {
 	if _, err := under().Write(append([]byte{0x82, 0x80 | 100, 1, 2, 3, 4}, make([]byte, 10)...)); err != nil {
 		t.Fatal(err)
 	}
+	close(sent)
 	select {
 	case d := <-took:
 		if d > 2*time.Second {

@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/rafaellucena31/controller/internal/secure"
@@ -22,6 +23,7 @@ type slowConn struct {
 	net.Conn
 	n         atomic.Int32
 	slowAt    int32
+	onWrite   func() error
 	closeWait time.Duration // Close demora tanto (um fecho limpo lento)
 }
 
@@ -31,6 +33,9 @@ func (c *slowConn) Close() error {
 }
 
 func (c *slowConn) Write(p []byte) (int, error) {
+	if c.onWrite != nil {
+		return 0, c.onWrite()
+	}
 	if c.n.Add(1) != c.slowAt || len(p) < 2 {
 		return c.Conn.Write(p)
 	}
@@ -144,21 +149,21 @@ func TestConnWriteErrorSticks(t *testing.T) {
 	if _, err2 := a.Write([]byte("x")); !errors.Is(err2, err) && err2.Error() != err.Error() {
 		t.Fatalf("segunda escrita: %v (primeira: %v)", err2, err)
 	}
-	if _, err := a.Read(make([]byte, 1)); !errors.Is(err, net.ErrClosed) {
+	if _, err := a.Read(make([]byte, 1)); !errors.Is(err, ErrDropped) {
 		t.Fatalf("leitura depois do fecho: %v", err)
 	}
 }
 
 // TestConnEOF: o fim da outra ponta chega depois dos dados.
 func TestConnEOF(t *testing.T) {
-	a, b, braw := pair(t, 0)
+	a, b, _ := pair(t, 0)
 	go func() {
 		b.Write([]byte("últimos"))
-		braw.Close()
+		b.Close()
 	}()
 	a.SetReadDeadline(time.Now().Add(5 * time.Second))
 	got, err := io.ReadAll(a)
-	if string(got) != "últimos" || (err != nil && !errors.Is(err, io.ErrClosedPipe)) {
+	if string(got) != "últimos" || (err != nil) {
 		t.Fatalf("%q %v", got, err)
 	}
 }
@@ -203,7 +208,7 @@ func TestConnErrorsClean(t *testing.T) {
 		in   error
 		want error
 	}{
-		{io.EOF, io.EOF},
+		{io.EOF, ErrDropped},
 		{fmt.Errorf("failed to read frame header: %w", io.EOF), ErrDropped}, // caiu sem o fecho
 		{io.ErrUnexpectedEOF, ErrDropped},
 		{fmt.Errorf("x: %w", net.ErrClosed), net.ErrClosed},
@@ -250,5 +255,167 @@ func TestPacket(t *testing.T) {
 	hb, _ := EncodeHead(h)
 	if !bytes.Equal(append(hb, "corpo"...), p) {
 		t.Fatal("EncodeHead + corpo não é o pacote")
+	}
+}
+
+func TestRoomControlSize(t *testing.T) {
+	for _, code := range []int{RoomEnd, RoomDropped, 200, 400, 404, 429} {
+		m := RoomControl(code)
+		if len(m) != 3 || RoomCode(m) != code {
+			t.Fatalf("controlo %d: %x", code, m)
+		}
+	}
+}
+
+// O transporte separa a decisão de abortar da conclusão do corte.
+type abortProbe struct {
+	net.Conn
+	aborted, release chan struct{}
+	clean            atomic.Bool
+}
+
+func (c *abortProbe) Abort() {
+	close(c.aborted)
+	go func() { <-c.release; c.Conn.Close() }()
+}
+func (c *abortProbe) Close() error {
+	c.clean.Store(true)
+	return c.Conn.Close()
+}
+
+func TestConnCloseAfterExpiredWrite(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, b, _ := pair(t, 0)
+		raw := a.raw.(*slowConn)
+		probe := &abortProbe{Conn: raw, aborted: make(chan struct{}), release: make(chan struct{})}
+		a.raw = probe
+		if err := a.SetWriteDeadline(time.Now().Add(-time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if n, err := a.Write([]byte("x")); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("escrita fora de prazo: %d bytes, %v", n, err)
+		}
+		if raw.n.Load() != 0 {
+			t.Fatal("a escrita chegou ao transporte")
+		}
+		a.Close()
+		// Antes de deixar o corte avançar, dar tempo a qualquer RoomEnd
+		// lançado por Close para chegar à outra ponta.
+		synctest.Wait()
+		close(probe.release)
+		b.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if n, err := b.Read(make([]byte, 1)); n != 0 || !errors.Is(err, ErrDropped) {
+			t.Fatalf("leitura depois do corte: %d bytes, %v", n, err)
+		}
+	})
+}
+
+func TestWriteDeadlineAndAbort(t *testing.T) {
+	for _, immediate := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			a, _, _ := pair(t, 0)
+			raw := a.raw.(*slowConn)
+			probe := &abortProbe{Conn: raw, aborted: make(chan struct{}), release: make(chan struct{})}
+			a.raw = probe
+			defer close(probe.release)
+			var writes atomic.Int32
+			unblock := make(chan struct{})
+			raw.onWrite = func() error {
+				writes.Add(1)
+				if !immediate {
+					<-unblock
+				}
+				return context.Canceled
+			}
+			if immediate {
+				a.SetWriteDeadline(time.Now().Add(-time.Second))
+			} else {
+				a.SetWriteDeadline(time.Now().Add(time.Second))
+			}
+			result := make(chan error, 1)
+			go func() { _, err := a.Write([]byte("x")); result <- err }()
+			synctest.Wait()
+			if immediate {
+				if writes.Load() != 0 {
+					t.Fatal("escreveu com o prazo passado")
+				}
+			} else {
+				if writes.Load() != 1 {
+					t.Fatal("a escrita não começou")
+				}
+				// Renovação durante a escrita, seguida da expiração do
+				// novo prazo e da retirada antes de o erro chegar.
+				a.SetWriteDeadline(time.Now().Add(2 * time.Second))
+				time.Sleep(3 * time.Second)
+				a.SetWriteDeadline(time.Time{})
+				close(unblock)
+			}
+			select {
+			case err := <-result:
+				if !errors.Is(err, os.ErrDeadlineExceeded) {
+					t.Fatalf("prazo: %v", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("escrita presa")
+			}
+			select {
+			case <-probe.aborted:
+			default:
+				t.Fatal("o erro saiu antes do corte")
+			}
+			a.Close()
+			synctest.Wait()
+			if probe.clean.Load() {
+				t.Fatal("fecho limpo depois do corte")
+			}
+		})
+	}
+}
+
+type deadlineProbe struct {
+	net.Conn
+	entered, release chan struct{}
+	first, last      time.Time
+}
+
+func (c *deadlineProbe) SetWriteDeadline(d time.Time) error {
+	if d == c.first {
+		close(c.entered)
+		<-c.release
+	}
+	c.last = d
+	return nil
+}
+
+func TestConcurrentWriteDeadlines(t *testing.T) {
+	p := &deadlineProbe{entered: make(chan struct{}), release: make(chan struct{}), first: time.Now()}
+	c := &Conn{raw: p, quit: make(chan struct{})}
+	done := make(chan error, 2)
+	go func() { done <- c.SetWriteDeadline(p.first) }()
+	select {
+	case <-p.entered:
+	case <-time.After(time.Second):
+		t.Fatal("o primeiro prazo não chegou ao transporte")
+	}
+	if c.dmu.TryLock() {
+		c.dmu.Unlock()
+		close(p.release)
+		t.Fatal("instalação do prazo sem exclusão mútua")
+	}
+	next := p.first.Add(time.Hour)
+	go func() { done <- c.SetWriteDeadline(next) }()
+	close(p.release)
+	for range 2 {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("prazo preso")
+		}
+	}
+	if p.last != next || c.wdl != next {
+		t.Fatalf("prazos diferentes: %v, %v", p.last, c.wdl)
 	}
 }

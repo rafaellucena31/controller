@@ -52,7 +52,7 @@ func TestAgentGuestOldLink(t *testing.T) {
 }
 
 func TestAgentGuestPin(t *testing.T) {
-	for configured, want := range map[string]string{"": "pin", "https://relay/": "pin", "wss://outro": ""} {
+	for configured, want := range map[string]string{"": "pin", "https://relay/": "pin", "wss://RELAY:443": "pin", "https://relay:8443": "", "wss://outro": ""} {
 		o := guestOptions("wss://relay", relay.Options{URL: configured, Pin: "pin", Token: "token"})
 		if o.URL != "wss://relay" || o.Pin != want || o.Token != "" {
 			t.Errorf("configuração %s: %+v", configured, o)
@@ -75,14 +75,8 @@ func TestAgentGuestWatchError(t *testing.T) {
 	}
 	defer ln.Close()
 
-	// O primeiro par serve apenas para esperar pelo registo da chave.
 	key := secure.DeriveShareKey(password, secret)
 	go func() {
-		probe, err := ln.Accept()
-		if err != nil {
-			return
-		}
-		probe.Close()
 		c, err := ln.Accept()
 		if err != nil {
 			return
@@ -106,14 +100,6 @@ func TestAgentGuestWatchError(t *testing.T) {
 		})
 		h.Serve()
 	}()
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	probe, err := relay.Dial(ctx, opts)
-	if err != nil {
-		t.Fatal(err)
-	}
-	probe.Close()
-
 	err = runGuest(ts.URL+"/#"+secret, opts, password, "agent", "teste", "", false, 5*time.Second)
 	if err == nil || err.Error() != "guest.watch: histórico indisponível" {
 		t.Fatalf("esperava o erro do histórico, recebi %v", err)
@@ -200,13 +186,6 @@ func TestAgentGuestTunnel(t *testing.T) {
 	if err := json.Unmarshal(out, &share); err != nil {
 		t.Fatal(err)
 	}
-	// A criação devolve antes do primeiro ROOM. Um dial normal aguarda o
-	// registo sem gastar uma tentativa de autenticação do convidado.
-	probe, err := relay.Dial(ctx, relay.Options{URL: local.URL, Room: relay.ShareRoom(share.ID), Token: token})
-	if err != nil {
-		t.Fatal(err)
-	}
-	probe.Close()
 	run := func(url, pw, mode string) error {
 		t.Helper()
 		attempts.Store(0)
@@ -233,5 +212,13 @@ func TestAgentGuestTunnel(t *testing.T) {
 	call("cowork.revoke", map[string]string{"id": share.ID})
 	if err := run(share.URL, password, "plan"); !errors.Is(err, relay.ErrNoListener) {
 		t.Fatalf("revogado, ainda na margem: %v", err)
+	}
+}
+
+func TestGuestHandshakeError(t *testing.T) {
+	for err, want := range map[error]string{context.DeadlineExceeded: "a tempo", tunnelwire.ErrDropped: "caiu", secure.ErrRejected: "link indisponível ou password errada"} {
+		if got := guestHandshakeError(t.Context(), err); !strings.Contains(got.Error(), want) {
+			t.Errorf("%v: %v", err, got)
+		}
 	}
 }

@@ -266,3 +266,22 @@ func TestValidateGuestKey(t *testing.T) {
 		t.Error("aceitou sala sem cw-")
 	}
 }
+
+func TestListenRegistered(t *testing.T) {
+	tr := startTunnel(t, HubConfig{})
+	o := Options{URL: tr.ts.URL, Token: testToken, Room: ShareRoom(testShare), GuestKey: tunnelwire.GuestKey("link")}
+	l := listen(t, o)
+	// Ainda sem Accept: já há chave e sala e o convidado pode entrar.
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	g, err := DialGuest(ctx, Options{URL: o.URL}, "link")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+	c, err := l.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+}

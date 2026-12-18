@@ -1,18 +1,19 @@
 // A ligação de um convidado ao hub. O canal cifrado é feito pelo WebAssembly
 // (cmd/cowork-wasm), o mesmo código do COMPILOT; aqui carrega-se esse código,
 // dá-se-lhe a password uma vez e mantém-se a ligação de pé.
-import 'wasm-exec'; // o wasm_exec.js do Go que compilou o app.wasm (ver cowork.mjs)
 
 declare const Go: new () => { importObject: WebAssembly.Imports; run(i: WebAssembly.Instance): Promise<void> };
 
 export interface Wire {
+  hello: string;
   call(method: string, json: string, onChunk?: (json: string) => void): Promise<string>;
   close(): void;
 }
 
 interface Api {
   derive(password: string, secret: string): Promise<number>;
-  connect(url: string, key: number): Promise<Wire>;
+  connect(url: string, key: number, hello: string, timeout: number): Promise<Wire>;
+  forget(key: number): void;
 }
 
 /** Carrega o WebAssembly. Chama-se ao abrir a página, para estar pronto quando for preciso. */
@@ -73,6 +74,28 @@ export interface Hello {
 
 export type LinkState = 'on' | 'retry' | { refused: string };
 
+/** O documento e a fila pertencem a um único link, incluindo no histórico. */
+export function pageLifetime(unmount: () => void) {
+  const life = new AbortController();
+  const close = () => {
+    if (life.signal.aborted) return;
+    life.abort();
+    unmount();
+  };
+  const exit = () => {
+    if (life.signal.aborted) return;
+    close();
+    location.reload();
+  };
+  window.addEventListener('hashchange', exit);
+  window.addEventListener('popstate', exit);
+  window.addEventListener('pagehide', close);
+  window.addEventListener('pageshow', (e) => {
+    if (e.persisted) location.reload();
+  });
+  return { signal: life.signal, exit };
+}
+
 const CHECK = 20000; // de quanto em quanto tempo se confirma que a ligação está viva
 const ANSWER = 8000; // quanto se espera pela resposta
 
@@ -96,26 +119,39 @@ export class Session {
   /** De onde retomar: o pedido em curso e quantos eventos dele já chegaram. */
   resume: () => { turn?: string; from?: number } = () => ({});
 
-  private constructor(
-    private api: Api,
-    private key: number,
-  ) {}
+  private api: Api;
+  private key: number;
 
-  /** Abre o link pela primeira vez. Falha com error.code se não der. */
-  static async open(secret: string, password: string): Promise<{ session: Session; hello: Hello }> {
+  private constructor(a: Api, key: number) {
+    this.api = a;
+    this.key = key;
+  }
+
+  /** A saída também cancela uma entrada ainda a decorrer. */
+  static async open(secret: string, password: string, signal: AbortSignal): Promise<{ session: Session; hello: Hello }> {
     const a = await api();
+    signal.throwIfAborted();
     const key = await a.derive(password, secret);
     const s = new Session(a, key);
-    const hello = await s.dial();
-    return { session: s, hello };
+    const close = () => s.close();
+    signal.addEventListener('abort', close, { once: true });
+    try {
+      signal.throwIfAborted();
+      const hello = await s.dial();
+      return { session: s, hello };
+    } catch (e) {
+      signal.removeEventListener('abort', close);
+      s.close();
+      throw e;
+    }
   }
 
   private async dial(): Promise<Hello> {
-    const w = await this.api.connect(location.origin, this.key);
+    const w = await this.api.connect(location.origin, this.key, JSON.stringify({ device: deviceName() }), 30000);
     try {
-      const hello = JSON.parse(await w.call('guest.hello', JSON.stringify({ device: deviceName() }))) as Hello;
-      if (this.ended) w.close();
-      else this.wire = w;
+      if (this.ended) throw new Error('Sessão terminada.');
+      const hello = JSON.parse(w.hello) as Hello;
+      this.wire = w;
       return hello;
     } catch (e) {
       w.close();
@@ -133,6 +169,7 @@ export class Session {
     window.addEventListener('online', poke);
     const timer = setInterval(poke, CHECK);
     let delay = 1000;
+    let uncertain = 0;
     while (!this.ended) {
       const w = this.wire;
       if (w) {
@@ -157,14 +194,17 @@ export class Session {
       delay = Math.min(delay * 2, 15000);
       try {
         await this.dial();
+        uncertain = 0;
       } catch (e: any) {
         if (this.ended) break;
         // Cada chave recusada conta no limite do IP. Nem o relógio nem
         // voltar a pôr a página em primeiro plano autorizam outra tentativa.
+        if (e?.code === 'incerta' && ++uncertain < 3) continue;
         if (e?.code !== 'rede') {
           this.onState({ refused: e?.message || 'Não foi possível voltar a entrar.' });
           await new Promise<void>((resolve) => (this.wake = resolve));
           this.wake = null;
+          uncertain = 0;
           delay = 1000;
         }
       }
@@ -213,8 +253,14 @@ export class Session {
   }
 
   close(): void {
+    if (this.ended) return;
     this.ended = true;
-    this.wire?.close();
+    const w = this.wire;
+    this.wire = null;
+    this.api.forget(this.key);
+    w?.close();
+    this.onEvent = this.onState = () => {};
+    this.resume = () => ({});
     this.drop();
     this.wake?.();
   }

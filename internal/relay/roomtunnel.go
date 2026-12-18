@@ -3,8 +3,8 @@ package relay
 // Salas pelo túnel cifrado (ver memtunnel.go). Quem tem o token do relay
 // (hub, servidor, agent, cliente) abre o túnel em TunnelPath e manda um só
 // pacote: {m: "ROOM", p: "/v1/room/<sala>?role=listen|dial"}. O relay
-// responde quando a outra ponta chega (200), ou recusa (404: ninguém à
-// escuta; 429: sala cheia; 400: pedido inválido; 501: um relay que não
+// confirma o registo da escuta (201), avisa quando a outra ponta chega
+// (200), ou recusa (404: ninguém à escuta; 429: sala cheia; 400: pedido inválido; 501: um relay que não
 // conhece o pedido). O aviso e os fins vão em mensagens de controlo
 // (tunnelwire.RoomControl). O relay decifra os dados e volta a cifrá-los
 // para a outra ponta. Por fora vê-se só o upgrade
@@ -36,6 +36,9 @@ const tunnelRoomMethod = tunnelwire.MethodRoom
 
 // roomChunk é o maior bocado de dados por mensagem do túnel numa sala.
 const roomChunk = tunnelwire.Chunk
+
+// Uma escrita de tunLink por registo: tipo, flag, etiqueta e comprimento.
+const roomFrame = roomChunk + 1 + 1 + 16 + 2
 
 // roomOpenTimeout limita a abertura do túnel de uma sala (o upgrade e o
 // handshake); a espera pela outra ponta não tem prazo.
@@ -197,10 +200,10 @@ func connect(ctx context.Context, o Options, role string) (net.Conn, error) {
 }
 
 // ErrRoomFull indica que o relay recusou a entrada por falta de vaga.
-var ErrRoomFull = errors.New("relay: sala cheia; tente mais tarde")
+var ErrRoomFull = errors.New("relay: sem vaga para a ligação, tente mais tarde")
 
 // ErrGuestAuth indica que o relay fechou antes de responder à chave do link.
-var ErrGuestAuth = errors.New("relay: link inválido ou revogado")
+var ErrGuestAuth = errors.New("relay: link indisponível ou password errada")
 
 // DialGuest entra na sala que o relay identifica pela chave do link. Não
 // precisa de sala nem de token. Uma recusa conta no limite do IP no relay:
@@ -232,6 +235,22 @@ func openTokenRoom(ctx context.Context, u string, o Options) (*secure.Conn, net.
 }
 
 func connectRoom(ctx context.Context, o Options, role string, guestPSK []byte) (net.Conn, error) {
+	r, err := requestRoom(ctx, o, role, guestPSK)
+	if err != nil {
+		return nil, err
+	}
+	return r.pair()
+}
+
+type pendingRoom struct {
+	ctx  context.Context
+	stop func() bool
+	sc   *secure.Conn
+	raw  net.Conn
+	name addr
+}
+
+func requestRoom(ctx context.Context, o Options, role string, guestPSK []byte) (*pendingRoom, error) {
 	u, err := o.tunnelURL()
 	if err != nil {
 		return nil, err
@@ -249,7 +268,6 @@ func connectRoom(ctx context.Context, o Options, role string, guestPSK []byte) (
 	} else {
 		sc, raw, err = openTokenRoom(octx, u, o)
 	}
-	ocancel()
 	if err != nil {
 		var se *tunnelStatusError
 		var gw *gateWaitError
@@ -281,56 +299,76 @@ func connectRoom(ctx context.Context, o Options, role string, guestPSK []byte) (
 			raw.SetWriteDeadline(time.Now().Add(tunnelHandshake))
 			err = sc.WriteMessage(req)
 			raw.SetWriteDeadline(time.Time{})
-		}
-	}
-	var status int
-	if err == nil {
-		var msg []byte
-		if msg, err = sc.ReadMessage(); err == nil {
-			status = tunnelwire.RoomCode(msg)
-			// Um relay que não conhece ROOM responde como a qualquer
-			// método desconhecido, com um pacote 501.
-			if status < 0 {
-				if h, _, e := decodePacket(msg); e == nil && h.ID == 1 && h.Method == "" && h.Status == http.StatusNotImplemented {
-					status = h.Status
-				}
+			if err != nil {
+				err = fmt.Errorf("relay: envio do pedido de sala: %w", tunnelErr(err))
 			}
-		} else {
-			err = tunnelwire.ErrDropped
 		}
 	}
-	if !stop() && err == nil {
-		err = ctx.Err()
+	if err == nil && role == roleListen {
+		// O registo ainda faz parte da abertura. Só a espera pela outra
+		// ponta é ilimitada.
+		timeout := context.AfterFunc(octx, func() { abortConn(raw) })
+		err = roomAnswer(sc, http.StatusCreated)
+		if !timeout() || octx.Err() != nil {
+			err = octx.Err()
+		}
 	}
 	if err != nil {
+		stop()
 		abortConn(raw)
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if err == tunnelwire.ErrDropped {
+		return nil, err
+	}
+	return &pendingRoom{ctx, stop, sc, raw, addr(o.Room)}, nil
+}
+
+func (r *pendingRoom) pair() (net.Conn, error) {
+	err := roomAnswer(r.sc, http.StatusOK)
+	if !r.stop() || r.ctx.Err() != nil {
+		abortConn(r.raw)
+		return nil, r.ctx.Err()
+	}
+	if err != nil {
+		if errors.Is(err, tunnelwire.ErrDropped) {
+			abortConn(r.raw)
 			return nil, err
 		}
-		return nil, fmt.Errorf("relay: à espera do emparelhamento: %w", tunnelErr(err))
+		stop := context.AfterFunc(r.ctx, func() { abortConn(r.raw) })
+		r.raw.Close()
+		stop()
+		return nil, err
+	}
+	r.sc.MaxMessage = roomChunk + 1
+	return tunnelwire.NewConn(r.sc, r.raw, r.name), nil
+}
+
+func roomAnswer(sc *secure.Conn, want int) error {
+	msg, err := sc.ReadMessage()
+	if err != nil {
+		return tunnelwire.ErrDropped
+	}
+	status := tunnelwire.RoomCode(msg)
+	if status < 0 {
+		if h, _, e := decodePacket(msg); e == nil && h.ID == 1 && h.Method == "" && h.Status == http.StatusNotImplemented {
+			status = h.Status
+		}
 	}
 	switch {
-	case status < 0:
-		err = errors.New("relay: resposta inesperada do relay")
-	case status == http.StatusOK:
-		sc.MaxMessage = roomChunk + 1
-		return tunnelwire.NewConn(sc, raw, addr(o.Room)), nil
+	case status == want:
+		return nil
+	case status < 0 || status == http.StatusOK || status == http.StatusCreated:
+		return errors.New("relay: resposta inesperada do relay")
 	case status == http.StatusNotFound:
-		err = ErrNoListener
+		return ErrNoListener
 	case status == http.StatusTooManyRequests:
-		err = ErrRoomFull
+		return ErrRoomFull
 	case status == http.StatusNotImplemented:
-		err = errors.New("relay: este relay não tem as salas pelo túnel (é uma versão antiga: atualiza-o)")
+		return errors.New("relay: este relay não tem as salas pelo túnel (é uma versão antiga: atualiza-o)")
 	default:
-		err = fmt.Errorf("relay: o relay recusou a sala (%d)", status)
+		return fmt.Errorf("relay: o relay recusou a sala (%d)", status)
 	}
-	stop = context.AfterFunc(ctx, func() { abortConn(raw) }) // o fecho limpo não passa do prazo de quem chamou
-	raw.Close()
-	stop()
-	return nil, err
 }
 
 // tunnelRoom trata o pedido de uma sala que chegou pelo túnel: valida-o e

@@ -197,14 +197,17 @@ func memBase(relay string) (string, error) {
 	if err != nil || u.Host == "" || u.User != nil {
 		return "", ErrAddress
 	}
+	u.Host = strings.ToLower(u.Host)
 	switch u.Scheme {
 	case "https", "wss":
+		u.Host = strings.TrimSuffix(u.Host, ":443")
 		u.Scheme = "https"
 	case "http", "ws":
 		if h := u.Hostname(); !memAllowHTTP || (h != "localhost" && h != "127.0.0.1" && h != "::1") {
 			return "", ErrAddress
 		}
 		u.Scheme = "http"
+		u.Host = strings.TrimSuffix(u.Host, ":80")
 	default:
 		return "", ErrAddress
 	}

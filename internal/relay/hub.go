@@ -332,6 +332,18 @@ func (h *Hub) meet(ctx context.Context, cancel context.CancelFunc, l peerLink, n
 		l.refuse(status)
 		return
 	}
+	// O registo é visível em join, mesmo quando houve emparelhamento
+	// imediato. O outro lado só escreve depois de p.ready.
+	if tl, ok := l.(*tunLink); ok && role == roleListen {
+		if err := tl.answer(http.StatusCreated); err != nil {
+			cancel()
+			// Se já emparelhou, participar na barreira de ready e drained.
+			if h.leave(p) {
+				return
+			}
+			p.readyErr = err
+		}
+	}
 	h.cfg.Log.Printf("%s: %s entrou (%s)", label, role, ip)
 
 	var wait <-chan time.Time
@@ -359,7 +371,9 @@ func (h *Hub) meet(ctx context.Context, cancel context.CancelFunc, l peerLink, n
 
 	// Emparelhado. Avisa esta ponta e só depois deixa a outra escrever-lhe.
 	q := p.other
-	p.readyErr = l.ready(ctx)
+	if p.readyErr == nil {
+		p.readyErr = l.ready(ctx)
+	}
 	close(p.ready)
 	<-q.ready // nem o fim pode sair antes do aviso ao destino
 	start := time.Now()

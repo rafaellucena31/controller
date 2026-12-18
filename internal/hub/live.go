@@ -74,7 +74,9 @@ type ctlReply struct {
 	err  error
 }
 
-// errLiveBusy: a conversa já tem um pedido do COMPILOT a correr.
+var errLiveGuestMode = errors.New("o controlo remoto não permite garantir os modos Só leitura e Plan. Pede ao dono que desligue o controlo remoto")
+
+// errLiveBusy: a conversa já tem um pedido do dono a correr.
 var errLiveBusy = errors.New("esta sessão já tem um pedido em curso")
 
 // startLive lança o processo vivo de uma conversa e liga o Remote Control.
@@ -662,6 +664,11 @@ func (h *Hub) remoteWatch(ctx context.Context, lc *link.Conn, inst string, data 
 // liveChat é um chat.send numa conversa em controlo remoto: a mensagem vai
 // para o processo vivo e o pedido recebe os eventos até ao resultado dela.
 func (h *Hub) liveChat(ctx context.Context, lc *link.Conn, inst string, lv *liveSession, req ChatRequest, stream func([]byte) error) ([]byte, error) {
+	// O modo e as ferramentas pertencem ao processo (startLive).
+	// Uma mensagem individual não pode trocar o âmbito pelo de leitura.
+	if req.guestRO {
+		return nil, errLiveGuestMode
+	}
 	if _, err := attachmentBlocks(req.Attachments); err != nil {
 		return nil, err
 	}

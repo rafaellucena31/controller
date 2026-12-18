@@ -216,31 +216,57 @@ func (h *Hub) StartCowork() {
 		h.cfg.Log.Printf("coworking: não consegui ler os links: %v", err)
 		return
 	}
-	n := 0
+	// Reservar também os links ainda sem confirmação. Uma gravação
+	// concorrente (ou uma falha de rede) não pode apagá-los do disco.
+	var saved []*share
 	for _, x := range list {
-		if _, ok := h.cfg.Store.Session(x.Session); !ok || len(x.Key) != 32 {
-			continue
+		if _, ok := h.cfg.Store.Session(x.Session); ok && len(x.Key) == 32 {
+			saved = append(saved, &share{Share: x, guests: map[*guest]struct{}{}})
 		}
-		if _, err := h.openShare(x, nil, ShareOwner{}); err != nil {
-			h.cfg.Log.Printf("coworking: o link %s não abriu: %v", shortInstance(x.ID), err)
-			continue
-		}
-		n++
 	}
-	if n > 0 {
-		h.cfg.Log.Printf("coworking: %d link(s) em vigor", n)
+	h.cowork.mu.Lock()
+	for _, s := range saved {
+		h.cowork.shares[s.ID] = s
 	}
+	h.cowork.mu.Unlock()
+	// Um relay inacessível custa no máximo um prazo de abertura,
+	// mesmo que haja vários links guardados.
+	var wg sync.WaitGroup
+	for _, s := range saved {
+		wg.Go(func() { h.restoreShare(s) })
+	}
+	wg.Wait()
 }
 
-// openShare põe um link à escuta, já com a máquina do dono se ele estiver ligado.
-func (h *Hub) openShare(x Share, owner *link.Conn, give ShareOwner) (*share, error) {
-	ln, err := h.cfg.ShareListen(x.ID, x.Secret)
-	if err != nil {
-		return nil, err
-	}
-	s := &share{Share: x, ln: ln, owner: owner, give: give, guests: map[*guest]struct{}{}}
+func (h *Hub) restoreShare(s *share) {
 	h.cowork.mu.Lock()
-	h.cowork.shares[x.ID] = s
+	revoked := s.revoked
+	h.cowork.mu.Unlock()
+	if revoked {
+		return
+	}
+	if err := h.openShare(s); err != nil {
+		h.cfg.Log.Printf("coworking: o link %s não abriu: %v", shortInstance(s.ID), err)
+		time.AfterFunc(30*time.Second, func() { h.restoreShare(s) })
+		return
+	}
+	h.cowork.bump()
+}
+
+// ShareListen só devolve a escuta depois do registo no relay.
+func (h *Hub) openShare(s *share) error {
+	ln, err := h.cfg.ShareListen(s.ID, s.Secret)
+	if err != nil {
+		return err
+	}
+	h.cowork.mu.Lock()
+	if s.revoked {
+		h.cowork.mu.Unlock()
+		ln.Close()
+		return nil
+	}
+	s.ln = ln
+	h.cowork.shares[s.ID] = s
 	h.cowork.mu.Unlock()
 	go func() {
 		for {
@@ -251,7 +277,7 @@ func (h *Hub) openShare(x Share, owner *link.Conn, give ShareOwner) (*share, err
 			go h.serveGuest(s, c)
 		}
 	}()
-	return s, nil
+	return nil
 }
 
 // shareInfo descreve um link ao dono.
@@ -289,7 +315,7 @@ func (h *Hub) coworkListing(inst string) coworkList {
 	h.cowork.mu.Lock()
 	var mine []*share
 	for _, s := range h.cowork.shares {
-		if s.Instance == inst {
+		if s.Instance == inst && s.ln != nil {
 			mine = append(mine, s)
 		}
 	}
@@ -326,7 +352,7 @@ func (h *Hub) coworkWatch(ctx context.Context, inst string, stream func([]byte) 
 func (h *Hub) shareOf(id, inst string) *share {
 	h.cowork.mu.Lock()
 	defer h.cowork.mu.Unlock()
-	if s := h.cowork.shares[id]; s != nil && s.Instance == inst {
+	if s := h.cowork.shares[id]; s != nil && s.ln != nil && s.Instance == inst {
 		return s
 	}
 	return nil
@@ -379,12 +405,12 @@ func (h *Hub) coworkCreate(lc *link.Conn, inst string, data []byte) ([]byte, err
 		Session: s.ID, Instance: inst, Level: req.Level, Created: time.Now(), MemoryWrite: req.MemoryWrite,
 	}
 	x.Key = secure.DeriveShareKey(req.Password, x.Secret)
-	sh, err := h.openShare(x, lc, req.ShareOwner)
-	if err != nil {
+	sh := &share{Share: x, owner: lc, give: req.ShareOwner, guests: map[*guest]struct{}{}}
+	if err := h.openShare(sh); err != nil {
 		return nil, err
 	}
 	h.cowork.mu.Lock()
-	err = h.saveShares()
+	err := h.saveShares()
 	h.cowork.mu.Unlock()
 	if err != nil {
 		h.dropShare(sh)
@@ -434,8 +460,12 @@ func (h *Hub) coworkRevoke(inst string, data []byte) ([]byte, error) {
 	if err := decode(data, &req); err != nil {
 		return nil, err
 	}
-	s := h.shareOf(req.ID, inst)
-	if s == nil {
+	// O dono pode revogar pelo id mesmo enquanto a escuta guardada
+	// ainda espera pela confirmação do relay.
+	h.cowork.mu.Lock()
+	s := h.cowork.shares[req.ID]
+	h.cowork.mu.Unlock()
+	if s == nil || s.Instance != inst {
 		return reply(map[string]bool{"revoked": false})
 	}
 	if err := h.dropShare(s); err != nil {
@@ -504,7 +534,9 @@ func (h *Hub) dropShare(s *share) error {
 	}
 	err := h.saveShares()
 	h.cowork.mu.Unlock()
-	s.ln.Close()
+	if s.ln != nil {
+		s.ln.Close()
+	}
 	for _, c := range conns {
 		c.Close()
 	}

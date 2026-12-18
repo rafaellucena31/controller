@@ -441,6 +441,9 @@ func TestRoomAuthenticatedEnd(t *testing.T) {
 				if err := sc.WriteMessage(mustPacket(t, tunnelHead{ID: 1, Method: tunnelRoomMethod, Path: "/v1/room/" + o.Room + "?role=" + src}, nil)); err != nil {
 					t.Fatal(err)
 				}
+				if src == roleListen {
+					guestControl(t, sc, 201)
+				}
 				var c net.Conn
 				if test.legacy {
 					w, err := legacyWS(o, dst)
@@ -523,6 +526,7 @@ func TestRoomCloseAfterExpiredWrite(t *testing.T) {
 	if err := sc.WriteMessage(mustPacket(t, tunnelHead{ID: 1, Method: tunnelRoomMethod, Path: "/v1/room/" + o.Room + "?role=listen"}, nil)); err != nil {
 		t.Fatal(err)
 	}
+	guestControl(t, sc, 201)
 	b := dialT(t, o)
 	if m, err := sc.ReadMessage(); err != nil || tunnelwire.RoomCode(m) != 200 {
 		t.Fatalf("emparelhamento: %x %v", m, err)

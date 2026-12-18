@@ -49,7 +49,12 @@ func runGuest(rawLink string, configured relay.Options, password, device, prompt
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	nc, err := relay.DialGuest(ctx, guestOptions(door, configured), secret)
+	opening, finish := context.WithTimeout(ctx, 30*time.Second)
+	defer finish()
+	nc, err := relay.DialGuest(opening, guestOptions(door, configured), secret)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("o relay não abriu o link a tempo: %w", err)
+	}
 	if err != nil {
 		return fmt.Errorf("o relay não abriu o link: %w", err)
 	}
@@ -64,14 +69,16 @@ func runGuest(rawLink string, configured relay.Options, password, device, prompt
 			nc.Close()
 		}
 	}()
-	deadline, _ := ctx.Deadline()
+	stop := context.AfterFunc(opening, func() { nc.Close() })
+	defer stop()
+	deadline, _ := opening.Deadline()
 	if limit := time.Now().Add(15 * time.Second); limit.Before(deadline) {
 		deadline = limit
 	}
 	nc.SetDeadline(deadline)
 	sc, err := secure.Client(nc, key)
 	if err != nil {
-		return errors.New("password errada (ou link revogado)")
+		return guestHandshakeError(opening, err)
 	}
 	nc.SetDeadline(time.Time{})
 	lc := link.New(sc)
@@ -93,7 +100,12 @@ func runGuest(rawLink string, configured relay.Options, password, device, prompt
 		Engine string `json:"engine"`
 		Level  string `json:"level"`
 	}
-	if err := ask(ctx, "guest.hello", map[string]string{"device": device}, &hello, nil); err != nil {
+	err = ask(opening, "guest.hello", map[string]string{"device": device}, &hello, nil)
+	if !stop() || opening.Err() != nil {
+		return fmt.Errorf("a abertura do link não terminou a tempo: %w", opening.Err())
+	}
+	finish()
+	if err != nil {
 		return fmt.Errorf("guest.hello: %w", err)
 	}
 	fmt.Fprintf(os.Stderr, "[convidado %q: motor %s, nível %s]\n", device, hello.Engine, hello.Level)
@@ -203,4 +215,17 @@ func runGuest(rawLink string, configured relay.Options, password, device, prompt
 	case <-ctx.Done():
 		return errors.New("o pedido não acabou a tempo")
 	}
+}
+
+func guestHandshakeError(ctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		err = ctx.Err()
+	}
+	if errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("o hub não respondeu a tempo: %w", err)
+	}
+	if errors.Is(err, secure.ErrAuth) || errors.Is(err, secure.ErrRejected) {
+		return errors.New("link indisponível ou password errada")
+	}
+	return fmt.Errorf("a ligação ao hub caiu: %w", err)
 }

@@ -171,6 +171,15 @@ func (b *tunBudget) inUse() int64 {
 // fim normal fecha o WebSocket com o fecho limpo: o que foi escrito chega à
 // outra ponta antes do fecho.
 func (h *Hub) serveTunnel(w http.ResponseWriter, r *http.Request) {
+	// Sem TLS local a origem externa pode ser HTTPS. Nesse caso fica
+	// a verificação de autoridade do websocket.Accept.
+	if r.TLS != nil {
+		origins := r.Header.Values("Origin")
+		if len(origins) > 1 || len(origins) == 1 && !strings.EqualFold(origins[0], "https://"+r.Host) {
+			http.Error(w, "origem inválida", http.StatusForbidden)
+			return
+		}
+	}
 	if !beforeUpgrade(w, r, h.cfg.handshake) {
 		return
 	}

@@ -756,6 +756,13 @@ func TestConnSyncHeld(t *testing.T) {
 	out := r.create(map[string]any{"name": "ALS", "projects": []string{r.f.gel.ID}, "password": syncPW})
 	r.tick(0)
 	r.note(gel, "docs", "password: hunter2hunter2")
+	secret := strings.Repeat("aZ_-0", 8) + "abA"
+	for name, link := range map[string]string{"link": "ver https://relay#" + secret, "codificado": "ver https%3A%2F%2Frelay%3F%23" + secret} {
+		if memory.LooksSecret(link) {
+			t.Fatal("o filtro genérico mascararia a falta do filtro de links")
+		}
+		r.note(gel, name, link)
+	}
 	r.tick(5 * time.Minute)
 	r.expect("passou a retida", [4]int32{0, 1, 1, 0})
 	if _, notes := published(t, out.Link, syncPW); len(notes[r.f.gel.ID]) != 1 || notes[r.f.gel.ID]["build"] != "msbuild" {

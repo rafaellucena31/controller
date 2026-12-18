@@ -100,6 +100,21 @@ func TestCoworkPageHTTP(t *testing.T) {
 	if w := request("GET", root, "identity"); w.Code != http.StatusNotAcceptable {
 		t.Errorf("identity = %d", w.Code)
 	}
+	for encoding, want := range map[string]int{"": 406, "gzip;q=1.0": 200, "gzip;q=0, *": 406, "*;q=0": 406, "br, *": 200, "*;q=0, Gzip; q=0.1": 200} {
+		w := request("HEAD", root, encoding)
+		if w.Code != want || w.Body.Len() != 0 {
+			t.Errorf("%q: %d, %d bytes", encoding, w.Code, w.Body.Len())
+		}
+	}
+	for _, v := range []string{"*", "W/" + etag, `"outro", W/` + etag, etag + `, "outro"`} {
+		r := httptest.NewRequest("GET", root, nil)
+		r.Header.Set("If-None-Match", v)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != 304 || w.Body.Len() != 0 {
+			t.Errorf("%s: %d", v, w.Code)
+		}
+	}
 	post := request("POST", root, "gzip")
 	unknown := request("POST", root+"desconhecido", "gzip")
 	if post.Code != unknown.Code || !reflect.DeepEqual(post.Header(), unknown.Header()) || !bytes.Equal(post.Body.Bytes(), unknown.Body.Bytes()) {
@@ -317,48 +332,47 @@ func TestCoworkWASM(t *testing.T) {
 		})
 		return ts.URL
 	}
-	limit, over := control(maxFrame), control(maxFrame+1)
+	limit, over := control(roomFrame), control(roomFrame+1)
+	cut, _ := fakeTunnelServer(t, func(_ *websocket.Conn, raw net.Conn) {
+		io.ReadFull(raw, make([]byte, 50)) // corte depois da primeira mensagem
+	})
 	l := listen(t, o)
 	done := make(chan error, 1)
 	go func() {
-		c, err := l.Accept()
-		if err != nil {
-			done <- err
-			return
-		}
-		defer c.Close()
 		dl, _ := ctx.Deadline()
-		c.SetDeadline(dl)
-		sc, err := secure.Server(c, key)
-		if err != nil {
-			done <- err
-			return
+		// Cinco fechos limpos, uma queda, dois hello sem resposta e uma saída.
+		for i := range 9 {
+			c, err := l.Accept()
+			if err != nil {
+				done <- err
+				return
+			}
+			c.SetDeadline(dl)
+			sc, err := secure.Server(c, key)
+			if err != nil {
+				c.Close()
+				done <- err
+				return
+			}
+			lc := link.New(sc)
+			lc.Handle("guest.hello", func(ctx context.Context, b []byte, _ func([]byte) error) ([]byte, error) {
+				if string(b) == "espera" {
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				return b, nil
+			})
+			lc.Handle("guest.watch", func(context.Context, []byte, func([]byte) error) ([]byte, error) {
+				time.Sleep(650 * time.Millisecond) // para além do prazo da abertura
+				return []byte("{}"), nil
+			})
+			err = lc.Serve()
+			c.Close()
+			if i < 5 && err != nil {
+				done <- err
+				return
+			}
 		}
-		lc := link.New(sc)
-		lc.Handle("guest.hello", func(_ context.Context, b []byte, _ func([]byte) error) ([]byte, error) { return b, nil })
-		if err := lc.Serve(); err != nil {
-			done <- err
-			return
-		}
-		c.Close()
-		// Outra ligação perde o transporte antes de tentar escrever.
-		dropped, err := l.Accept()
-		if err != nil {
-			done <- err
-			return
-		}
-		defer dropped.Close()
-		dropped.SetDeadline(dl)
-		second, err := secure.Server(dropped, key)
-		if err != nil {
-			done <- err
-			return
-		}
-		if _, err := second.ReadMessage(); err == nil {
-			done <- errors.New("chegou uma escrita depois do fecho")
-			return
-		}
-		dropped.Close()
 		// Entrada com o segredo certo mas password errada.
 		bad, err := l.Accept()
 		if err != nil {
@@ -381,15 +395,25 @@ func TestCoworkWASM(t *testing.T) {
 	waitGuestRoom(t, tr.hub, o.Room, 1)
 	const script = `
 const assert = require("node:assert/strict");
-const [glue, url, secret, limit, over, closedError] = process.argv.slice(1);
+const [glue, url, secret, limit, over, cut, closedError] = process.argv.slice(1);
 // Os temporizadores pendentes do runtime Go não prolongam o teste.
 const keepAlive = setInterval(() => {}, 1000);
 const timer = globalThis.setTimeout;
 globalThis.setTimeout = (...args) => timer(...args).unref();
-let closed, socket;
+let closed, socket, blocked = false;
+const pause = ms => new Promise(resolve => timer(resolve, ms));
 globalThis.WebSocket = class extends WebSocket {
+    send(data) {
+        super.send(data);
+        this.writes = (this.writes || 0) + 1;
+    }
+    get bufferedAmount() { return blocked ? 1<<20 : super.bufferedAmount; }
+    close(code, reason) {
+        this.requested = [code, reason];
+        super.close(code, reason);
+    }
     constructor(address) {
-        assert.ok([url, limit, over].some(base => address === base.replace("http:", "ws:") + "/"));
+        assert.ok([url, limit, over, cut].some(base => address === base.replace("http:", "ws:") + "/"));
         super(address);
         socket = this;
         closed = new Promise(resolve => this.addEventListener("close", resolve));
@@ -403,32 +427,95 @@ const ready = new Promise(resolve => globalThis.coworkReady = resolve);
     const {instance} = await WebAssembly.instantiate(bytes, go.importObject);
     void go.run(instance);
     const api = await ready;
-    const key = await api.derive("teste", secret);
-    await assert.rejects(api.connect(limit, key), {code:"sem-link"});
+    const derive = () => api.derive("teste", secret);
+    const open = (address, k, hello="{}", ms=5000) => api.connect(address, k, hello, ms);
+    await assert.rejects(open(limit, await derive()), {code:"sem-link"});
     await closed;
-    await assert.rejects(api.connect(over, key), {code:"rede"});
+    await assert.rejects(open(over, await derive()), {code:"incerta"});
     await closed;
+    await assert.rejects(open(cut, await derive()), {code:"incerta"});
+    await closed;
+    // Antes do primeiro send, um prazo é uma falha de rede.
+    blocked = true;
+    await assert.rejects(open(cut, await derive(), "{}", 200), {code:"rede",message:/a tempo/});
+    await closed;
+    // O handshake ainda não lê: 32 mensagens enchem 1 MiB.
+    const queued = open(cut, await derive());
+    await new Promise(resolve => socket.addEventListener("open", resolve));
+    for (let i=0; i<32; i++) socket.onmessage({data:new ArrayBuffer(32768)});
+    assert.equal(socket.readyState, 1);
+    socket.onmessage({data:new ArrayBuffer(1)});
+    assert.deepEqual(socket.requested, [1000,""]);
+    await assert.rejects(queued, {code:"rede"});
+    await closed;
+    blocked = false;
     const bad = await api.derive("teste", "b".repeat(43));
-    await assert.rejects(api.connect(url, bad), {code:"sem-link"});
-    const c = await api.connect(url, key);
-    assert.equal(await c.call("guest.hello", "{}"), "{}");
-    c.close();
-    await closed;
-    await assert.rejects(c.call("guest.hello", "{}"));
-    const dropped = await api.connect(url, key);
-    // Antes do evento close, a chamada ainda chega ao Write do transporte.
+    await assert.rejects(open(url, bad), {code:"sem-link"});
+    await assert.rejects(open(url, bad), /chave desconhecida/);
+    const key = await derive();
+    let prev;
+    for (let i=0; i<5; i++) {
+        const c = await open(url, key, "{}", i===0 ? 500 : 5000);
+        assert.equal(c.hello,"{}");
+        if (!i) assert.equal(await c.call("guest.watch","{}"),"{}");
+        if (prev) {
+            assert.equal(prev.call, c.call);
+            prev.close();
+            await assert.rejects(prev.call("guest.hello","{}"));
+        }
+        blocked = true;
+        let sent = false;
+        const call = c.call("guest.hello", "{}").then(x => {sent=true;return x});
+        await pause(40);
+        assert.equal(sent,false);
+        blocked = false;
+        assert.equal(await call,"{}");
+        c.close();
+        c.close();
+        await closed;
+        assert.deepEqual(socket.requested,[1000,""]);
+        assert.equal(socket.onmessage,null);
+        await assert.rejects(c.call("guest.hello", "{}"));
+        prev = c;
+    }
+    const dropped = await open(url, key);
     socket.close(1000);
     await assert.rejects(dropped.call("guest.hello", "{}"), {message:closedError});
     await closed;
+    dropped.close();
+    await assert.rejects(open(url, key, "espera", 500), {code:"rede",message:/a tempo/});
+    await closed;
+    const cancelled = await derive();
+    const opening = open(url, cancelled, "espera");
+    // O handshake exterior, o interior e o pedido de apresentação.
+    while (socket.writes !== 3) await pause(5);
+    api.forget(cancelled);
+    assert.deepEqual(socket.requested,[1000,""]);
+    await assert.rejects(opening);
+    await closed;
+    const last = await open(url, key);
+    blocked=true;
+    const pending = last.call("guest.hello","{}");
+    await pause(40);
+    api.forget(key);
+    api.forget(key);
+    assert.deepEqual(socket.requested,[1000,""]);
+    await assert.rejects(pending);
+    await closed;
+    blocked=false;
+    await assert.rejects(open(url, key), /chave desconhecida/);
     const wrong = await api.derive("errada", secret);
-    await assert.rejects(api.connect(url, wrong), {code:"password"});
-    await assert.rejects(api.connect(url, key), {code:"cheia"});
+    await assert.rejects(open(url, wrong), {code:"password", message:/indisponível ou password errada/});
+    await assert.rejects(open(url, wrong), /chave desconhecida/);
+    const full = await api.derive("teste",secret);
+    await assert.rejects(open(url, full), {code:"cheia"});
+    api.forget(full);
     await closed;
     clearInterval(keepAlive);
 })().catch(err => { console.error(err); process.exit(1); });
 `
 	glue := filepath.Join(runtime.GOROOT(), "lib", "wasm", "wasm_exec.js")
-	cmd := exec.CommandContext(ctx, node, "-e", script, glue, tr.ts.URL, secret, limit, over, net.ErrClosed.Error())
+	cmd := exec.CommandContext(ctx, node, "-e", script, glue, tr.ts.URL, secret, limit, over, cut.URL, net.ErrClosed.Error())
 	cmd.Stdin = base64.NewDecoder(base64.StdEncoding, strings.NewReader(wasm))
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("cliente WASM: %v: %s", err, out)
@@ -441,7 +528,22 @@ const ready = new Promise(resolve => globalThis.coworkReady = resolve);
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	if n := tr.upgrades.Load(); n != 8 {
-		t.Fatalf("%d upgrades, queria três escutas, duas entradas e três recusas", n)
+	if n := tr.upgrades.Load(); n != 22 {
+		t.Fatalf("%d upgrades, queria dez escutas, nove entradas e três recusas", n)
+	}
+}
+
+func TestCoworkSession(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("sem Node")
+	}
+	if exec.Command(node, "--experimental-strip-types", "-e", "").Run() != nil {
+		t.Skip("Node sem suporte para TypeScript")
+	}
+	cmd := exec.CommandContext(t.Context(), node, "--experimental-strip-types", "cowork.test.mjs")
+	cmd.Dir = "../../app"
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
 	}
 }

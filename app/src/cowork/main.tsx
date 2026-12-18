@@ -3,7 +3,8 @@
 // caixa da password; e só com ela certa é que há conversa.
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { createRoot } from 'react-dom/client';
-import { api, readLink, Session, type Hello } from './conn';
+import 'wasm-exec';
+import { api, pageLifetime, readLink, Session, type Hello } from './conn';
 import { ChatView } from './view';
 import './cowork.css';
 
@@ -60,7 +61,6 @@ function Door({ onOpen }: { onOpen: (s: Session, h: Hello) => void }) {
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
-  const fails = useRef(0);
   const input = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -97,15 +97,13 @@ function Door({ onOpen }: { onOpen: (s: Session, h: Hello) => void }) {
       const link = readLink();
       if (!link) throw new Error('O endereço está incompleto: abre o link inteiro.');
       await painted();
-      const { session, hello } = await Session.open(link, password);
+      const { session, hello } = await Session.open(link, password, page.signal);
+      page.signal.throwIfAborted();
       onOpen(session, hello);
     } catch (err: any) {
       setPassword('');
-      if (err?.code === 'password') {
-        fails.current++;
-        setError(fails.current < 3 ? 'Password errada.' : 'Password errada. Com várias erradas seguidas, o link fica um tempo sem aceitar ninguém.');
-      } else if (err?.code === 'sem-link') setError('Este link não está disponível.');
-      else setError(err instanceof Error ? err.message : String(err));
+      if (page.signal.aborted) return;
+      setError(err instanceof Error ? err.message : String(err));
       setBusy(false);
     }
   }
@@ -140,8 +138,9 @@ function Page() {
 
   if (step === 'blank') return null;
   if (!open) return <Door onOpen={(session, hello) => setOpen({ session, hello })} />;
-  // Sair recarrega a página: a chave desaparece da memória com ela.
-  return <ChatView session={open.session} hello={open.hello} onExit={() => location.reload()} />;
+  return <ChatView session={open.session} hello={open.hello} onExit={page.exit} />;
 }
 
-createRoot(document.getElementById('root')!).render(<Page />);
+const root = createRoot(document.getElementById('root')!);
+const page = pageLifetime(() => root.unmount());
+root.render(<Page />);

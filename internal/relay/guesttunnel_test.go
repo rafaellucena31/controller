@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -77,6 +78,7 @@ func parkGuestListener(t *testing.T, tr *tunnelRelay, room string, key []byte) *
 	t.Helper()
 	n := tr.hub.waiting(room)
 	sc := guestRoomRequest(t, tr, room, roleListen, key)
+	guestControl(t, sc, 201)
 	waitGuestRoom(t, tr.hub, room, n+1)
 	return sc
 }
@@ -205,6 +207,7 @@ func TestGuestTunnelRepark(t *testing.T) {
 	g := guestTestTunnel(t, tr, key)
 	waitGuestRoom(t, tr.hub, "cw-a", 1)
 	l := guestRoomRequest(t, tr, "cw-a", roleListen, key)
+	guestControl(t, l, 201)
 	guestControl(t, l, 200)
 	guestControl(t, g, 200)
 	seconds.Store(54)
@@ -487,4 +490,28 @@ func TestGuestTunnelOrigin(t *testing.T) {
 		t.Fatalf("outra origem: %v, %v", resp, err)
 	}
 	guestTestTunnel(t, tr, tunnelKey(testToken)) // a própria origem passa
+	// Um terminador TLS pode entregar ao relay um pedido HTTP com origem HTTPS.
+	ws, _, err = websocket.Dial(ctx, tr.ts.URL+"/", &websocket.DialOptions{HTTPHeader: http.Header{"Origin": {strings.Replace(tr.ts.URL, "http:", "https:", 1)}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws.CloseNow()
+}
+
+func TestGuestTunnelTLSOrigin(t *testing.T) {
+	ts := httptest.NewTLSServer(NewHub(HubConfig{Token: testToken}))
+	defer ts.Close()
+	for origin, ok := range map[string]bool{"": true, ts.URL: true, strings.Replace(ts.URL, "https:", "http:", 1): false, "https://127.0.0.1": false} {
+		header := http.Header{}
+		if origin != "" {
+			header.Set("Origin", origin)
+		}
+		ws, resp, err := websocket.Dial(t.Context(), ts.URL+"/", &websocket.DialOptions{HTTPClient: ts.Client(), HTTPHeader: header})
+		if ws != nil {
+			ws.CloseNow()
+		}
+		if (err == nil) != ok || !ok && (resp == nil || resp.StatusCode != 403) {
+			t.Errorf("origem %q: %v %v", origin, resp, err)
+		}
+	}
 }

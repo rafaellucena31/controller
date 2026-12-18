@@ -652,6 +652,8 @@ func TestWeakToken(t *testing.T) {
 func TestSameRelay(t *testing.T) {
 	pin := strings.Repeat("ab", 32)
 	switch {
+	case !SameRelay("wss://R.exemplo:443", pin, "https://r.exemplo", pin), SameRelay("wss://r.exemplo:8443", pin, "https://r.exemplo", pin):
+		t.Fatal("nome ou porta")
 	case !SameRelay("wss://r.exemplo", pin, "https://r.exemplo/", strings.ToUpper(pin)):
 		t.Fatal("o mesmo relay")
 	case SameRelay("https://r.exemplo", pin, "https://outro.exemplo", pin):

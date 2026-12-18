@@ -285,7 +285,7 @@ func main() {
 		go func() { errc <- h.Serve(ln) }()
 	}
 	if ro.Enabled() {
-		rl, err := relay.Listen(ro, logger.Printf)
+		rl, err := relay.NewListener(ro, logger.Printf)
 		if err != nil {
 			logger.Fatal(err)
 		}

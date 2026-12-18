@@ -91,9 +91,17 @@ func openLink(t *testing.T, link, password string) {
 func TestCompilotLinkRE(t *testing.T) {
 	secret := strings.Repeat("aZ_-0", 8) + "ab9"
 	id := strings.Repeat("aB", 16)
-	for _, path := range []string{"/#" + secret, "/?#" + secret, "/s/" + id + "#x", "/m/" + id + "?#x"} {
+	for _, path := range []string{"#" + secret, "?#" + secret, "/#" + secret, "/?#" + secret, "/s/" + id + "#x", "/m/" + id + "?#x"} {
 		if !compilotLinkRE.MatchString("ver https://relay" + path + ".") {
 			t.Errorf("link não detetado: %s", path)
+		}
+	}
+	if compilotLinkRE.MatchString("texto #" + secret) {
+		t.Fatal("fragmento sem URL")
+	}
+	for _, link := range []string{"HTTPS://relay:443%3F%23" + secret, "https%3A%2F%2Frelay%23%61" + secret[1:]} {
+		if !strings.Contains(heldReason(memory.Note{Body: link}), "link") {
+			t.Errorf("link codificado: %s", link)
 		}
 	}
 	for _, path := range []string{"/#" + secret[:42], "/#" + secret[:42] + "+", "/pagina#" + secret} {

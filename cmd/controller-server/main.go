@@ -152,7 +152,7 @@ func main() {
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.Serve() }()
 	if relayOpts.Enabled() {
-		rl, err := relay.Listen(relayOpts, logger.Printf)
+		rl, err := relay.NewListener(relayOpts, logger.Printf)
 		if err != nil {
 			fatal(err.Error())
 		}

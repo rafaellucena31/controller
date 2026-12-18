@@ -168,10 +168,12 @@ func TestRoomRefusals(t *testing.T) {
 	// Sala cheia: uma escuta já espera; a segunda não cabe.
 	first := listen(t, o)
 	go first.Accept()
-	time.Sleep(200 * time.Millisecond)
+	if _, err := Listen(o, nil); !errors.Is(err, ErrRoomFull) {
+		t.Fatalf("registo recusado: %v", err)
+	}
 	lctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	if _, err := connect(lctx, o, roleListen); err == nil || !strings.Contains(err.Error(), "cheia") {
+	if _, err := connect(lctx, o, roleListen); err == nil || !errors.Is(err, ErrRoomFull) {
 		t.Fatalf("sala cheia: %v", err)
 	}
 	// Pedidos inválidos.

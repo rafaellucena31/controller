@@ -61,7 +61,17 @@ func Server(c net.Conn, psk []byte) (*Conn, error) { return handshake(c, psk, fa
 // chaves que abra a mensagem do iniciador, e diz qual foi. Experimentar uma
 // chave não custa um DH (o efémero do respondedor só nasce na resposta).
 func ServerAny(c net.Conn, psks [][]byte) (*Conn, int, error) {
-	in, err := readRecord(c)
+	// NNpsk0 sem payload (Client): efémero X25519 e etiqueta AEAD.
+	// Recusar pelo cabeçalho, antes de alocar o corpo ou tentar chaves.
+	var hdr [2]byte
+	if _, err := io.ReadFull(c, hdr[:]); err != nil {
+		return nil, -1, err
+	}
+	var in [32 + tagSize]byte
+	if int(binary.BigEndian.Uint16(hdr[:])) != len(in) {
+		return nil, -1, ErrAuth
+	}
+	_, err := io.ReadFull(c, in[:])
 	if err != nil {
 		return nil, -1, err
 	}
@@ -70,7 +80,7 @@ func ServerAny(c net.Conn, psks [][]byte) (*Conn, int, error) {
 		if err != nil {
 			return nil, -1, err
 		}
-		if _, _, _, err := hs.ReadMessage(nil, in); err != nil {
+		if _, _, _, err := hs.ReadMessage(nil, in[:]); err != nil {
 			continue
 		}
 		msg, cs1, cs2, err := hs.WriteMessage(nil, nil)

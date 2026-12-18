@@ -32,7 +32,7 @@ var errNoMemRelay = errors.New("este hub não está ligado a um relay: a partilh
 
 // compilotLinkRE apanha o segredo de coworking na raiz e também os links
 // com id (memória e coworking antigo). Aceita ?# nas duas formas.
-var compilotLinkRE = regexp.MustCompile(`[0-9a-fA-F]{32}\??#|/\??#[A-Za-z0-9_-]{43}`)
+var compilotLinkRE = regexp.MustCompile(`[0-9a-fA-F]{32}\??#|(?:/|(?i:https?://)[^/?#\s]+)\??#[A-Za-z0-9_-]{43}`)
 
 var pctRE = regexp.MustCompile(`%[0-9a-fA-F]{2}`)
 

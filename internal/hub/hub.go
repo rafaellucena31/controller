@@ -1114,6 +1114,9 @@ func (h *Hub) injectTurn(inst string, req InjectRequest) ([]byte, error) {
 	}
 	// Em controlo remoto o stdin está sempre aberto: a mensagem segue sempre.
 	if lv := h.liveOf(req.Session, inst); lv != nil {
+		if req.readonly {
+			return nil, errLiveGuestMode
+		}
 		lv.announce(req.Prompt, req.by)
 		uuid := NewSessionID()
 		if req.by != "" {

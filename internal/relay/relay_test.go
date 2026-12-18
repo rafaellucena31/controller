@@ -185,7 +185,11 @@ func TestListenerReconnects(t *testing.T) {
 	ln.Close()
 
 	o := Options{URL: "ws://" + addr, Room: "sala", Token: testToken}
-	l := listen(t, o)
+	l, err := NewListener(o, t.Logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
 	acc := make(chan net.Conn, 1)
 	go func() {
 		if c, err := l.Accept(); err == nil {

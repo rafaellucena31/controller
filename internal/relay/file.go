@@ -90,7 +90,7 @@ func Follow(ctx context.Context, path, defaultRoom string, every time.Duration, 
 		if !want.Enabled() {
 			return
 		}
-		l, err := Listen(want, logf)
+		l, err := NewListener(want, logf)
 		if err != nil { // já validado em parseFile; não deve acontecer
 			say("relay: %v", err)
 			cur = Options{}

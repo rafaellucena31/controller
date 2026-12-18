@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 )
 
@@ -98,8 +99,12 @@ func (h *Hub) servePage(w http.ResponseWriter, r *http.Request) bool {
 	}
 	hd := w.Header()
 	hd.Set("Vary", "Accept-Encoding")
-	if enc := r.Header.Get("Accept-Encoding"); enc != "" && !hasToken(r.Header, "Accept-Encoding", "gzip") {
-		http.Error(w, "este browser não aceita gzip", http.StatusNotAcceptable)
+	if !acceptsGzip(r.Header.Values("Accept-Encoding")) {
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusNotAcceptable)
+		} else {
+			http.Error(w, "este browser não aceita gzip", http.StatusNotAcceptable)
+		}
 		return true
 	}
 	hd.Set("Content-Type", "text/html; charset=utf-8")
@@ -116,7 +121,7 @@ func (h *Hub) servePage(w http.ResponseWriter, r *http.Request) bool {
 	}
 	hd.Set("Content-Security-Policy", "default-src 'none'; script-src "+f.script+" 'wasm-unsafe-eval'; style-src "+f.style+"; "+
 		"connect-src "+connect+"; img-src data: blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
-	if r.Header.Get("If-None-Match") == f.etag {
+	if matchesPage(r.Header.Values("If-None-Match"), f.etag) {
 		w.WriteHeader(http.StatusNotModified)
 		return true
 	}
@@ -126,6 +131,42 @@ func (h *Hub) servePage(w http.ResponseWriter, r *http.Request) bool {
 		w.Write(f.gz)
 	}
 	return true
+}
+
+// A página só existe em gzip. Uma preferência explícita prevalece
+// sobre * mesmo quando o seu peso é zero.
+func acceptsGzip(values []string) bool {
+	wildcard := len(values) == 0
+	for _, line := range values {
+		for part := range strings.SplitSeq(line, ",") {
+			enc, param, has := strings.Cut(part, ";")
+			positive := true
+			if has {
+				k, v, _ := strings.Cut(param, "=")
+				q, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+				positive = strings.EqualFold(strings.TrimSpace(k), "q") && err == nil && q > 0 && q <= 1
+			}
+			switch strings.ToLower(strings.TrimSpace(enc)) {
+			case "gzip":
+				return positive
+			case "*":
+				wildcard = positive
+			}
+		}
+	}
+	return wildcard
+}
+
+func matchesPage(values []string, etag string) bool {
+	for _, line := range values {
+		for tag := range strings.SplitSeq(line, ",") {
+			tag = strings.TrimSpace(tag)
+			if tag == "*" || strings.TrimPrefix(tag, "W/") == etag {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 var hostRe = regexp.MustCompile(`^[A-Za-z0-9.\-\[\]:]+$`)

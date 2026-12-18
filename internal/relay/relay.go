@@ -22,6 +22,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -245,14 +246,31 @@ func (a addr) String() string  { return "relay:" + string(a) }
 // Listener espera por ligações na sala. Cada Accept estaciona uma ligação no
 // relay até aparecer um iniciador, e religa sozinho quando a rede falha.
 type Listener struct {
+	first  atomic.Pointer[pendingRoom]
 	o      Options
 	logf   func(format string, a ...any)
 	ctx    context.Context
 	cancel context.CancelFunc
 }
 
-// Listen cria um Listener. logf pode ser nil.
+// Listen só devolve a escuta depois da confirmação cifrada do registo.
 func Listen(o Options, logf func(format string, a ...any)) (*Listener, error) {
+	l, err := NewListener(o, logf)
+	if err != nil {
+		return nil, err
+	}
+	r, err := requestRoom(l.ctx, l.o, roleListen, nil)
+	if err != nil {
+		l.Close()
+		return nil, err
+	}
+	l.first.Store(r)
+	return l, nil
+}
+
+// NewListener adia o primeiro registo até Accept. Serve os processos
+// permanentes que têm de arrancar e religar mesmo sem rede.
+func NewListener(o Options, logf func(format string, a ...any)) (*Listener, error) {
 	if err := o.Validate(); err != nil {
 		return nil, err
 	}
@@ -270,7 +288,13 @@ func (l *Listener) Accept() (net.Conn, error) {
 	failing := false
 	for {
 		start := time.Now()
-		c, err := connect(l.ctx, l.o, roleListen)
+		var c net.Conn
+		var err error
+		if first := l.first.Swap(nil); first != nil {
+			c, err = first.pair()
+		} else {
+			c, err = connect(l.ctx, l.o, roleListen)
+		}
 		if err == nil {
 			if failing {
 				l.logf("relay: ligação restabelecida")

@@ -482,7 +482,20 @@ func TestCoworkSurvivesRestart(t *testing.T) {
 	}
 	clear(r.secrets)
 	r.h = r.newHub(&fakeBackend{})
+	listen := r.h.cfg.ShareListen
+	r.h.cfg.ShareListen = func(id, secret string) (net.Listener, error) {
+		if len(r.h.coworkListing(cwInst).Shares) != 0 {
+			t.Error("link publicado antes da confirmação")
+		}
+		return listen(id, secret)
+	}
+	changed := r.h.cowork.wait()
 	r.h.StartCowork()
+	select {
+	case <-changed:
+	default:
+		t.Fatal("faltou avisar do registo")
+	}
 	_, seen := r.enter(inf, "iPhone")
 	seen.wait(t, `"online":false`)
 	own2 := r.owner(t.TempDir())
@@ -613,11 +626,21 @@ func TestCoworkWithRemoteControl(t *testing.T) {
 	compilot.wait(t, `"state":"on"`)
 	compilot.wait(t, `"compilot_remote"`)
 
+	for _, mode := range []string{"readonly", "plan"} {
+		for _, method := range []string{"guest.send", "guest.inject"} {
+			if err := call(t, g, method, map[string]string{"prompt": "restrito " + mode, "mode": mode}, nil, nil); err == nil || !strings.Contains(err.Error(), errLiveGuestMode.Error()) {
+				t.Fatalf("%s: %v", mode, err)
+			}
+		}
+	}
 	if err := call(t, g, "guest.send", map[string]string{"prompt": "olá do link"}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	seen.wait(t, "eco: olá do link")
 	compilot.wait(t, "eco: olá do link")
+	if compilot.has("restrito") || seen.has("restrito") {
+		t.Fatal("pedido restrito executado pelo processo vivo")
+	}
 	compilot.wait(t, `"by":"iPhone"`)
 	if seen.has(`"hub_inject"`) {
 		t.Fatal("o convidado já vê a mensagem repetida pelo Claude: não devia vê-la duas vezes")
@@ -640,5 +663,33 @@ func TestCoworkWithRemoteControl(t *testing.T) {
 	checkGuestTypes(t, seen)
 	if err := call(t, g, "guest.hello", nil, nil, nil); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCoworkPendingRegistration(t *testing.T) {
+	r := newCoworkRig(t, &fakeBackend{})
+	own := r.owner(t.TempDir())
+	s := r.session(own)
+	saved := r.create(own, s.ID, ShareFull)
+	r.h = r.newHub(&fakeBackend{})
+	r.h.cfg.ShareListen = func(string, string) (net.Listener, error) { return nil, net.ErrClosed }
+	r.h.StartCowork()
+	if len(r.h.coworkListing(cwInst).Shares) != 0 {
+		t.Fatal("link sem registo anunciado")
+	}
+	r.h.cowork.mu.Lock()
+	err := r.h.saveShares()
+	r.h.cowork.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(r.h.sharesPath())
+	if err != nil || !bytes.Contains(b, []byte(saved.ID)) {
+		t.Fatalf("link pendente perdido: %v", err)
+	}
+	own = r.owner(t.TempDir())
+	var out struct{ Revoked bool }
+	if err := call(t, own, "cowork.revoke", map[string]string{"id": saved.ID}, &out, nil); err != nil || !out.Revoked {
+		t.Fatalf("revogação durante o registo: %v", err)
 	}
 }

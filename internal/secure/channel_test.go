@@ -171,3 +171,16 @@ func TestEOFMidMessage(t *testing.T) {
 		t.Fatalf("fim depois do cabeçalho: %v", err)
 	}
 }
+
+func TestServerAnyLength(t *testing.T) {
+	for _, n := range []int{0, 47, 49, 65535} {
+		a, b := net.Pipe()
+		go func() { defer a.Close(); a.Write([]byte{byte(n >> 8), byte(n)}) }()
+		// Uma chave de comprimento inválido denunciaria a entrada no ciclo.
+		_, i, err := ServerAny(b, [][]byte{nil})
+		b.Close()
+		if i != -1 || !errors.Is(err, ErrAuth) {
+			t.Fatalf("%d: %d %v", n, i, err)
+		}
+	}
+}

@@ -374,7 +374,7 @@ export function PlansView(props: {
               </label>
             )}
             <div className="actions">
-              <span className="hint">{!props.connected ? 'Liga-te ao relay para pedir um plano.' : !project ? 'Escolhe um projeto na vista de conversas.' : (planning ?? `As conversas do plano ficam no projeto «${project.name}».`)}</span>
+              <span className="hint">{!props.connected ? 'Liga-te ao hub para pedir um plano.' : !project ? 'Escolhe um projeto na vista de conversas.' : (planning ?? `As conversas do plano ficam no projeto «${project.name}».`)}</span>
               <button className="secondary" onClick={() => setCreating(false)} disabled={planning !== null}>
                 Cancelar
               </button>
@@ -413,7 +413,7 @@ export function PlansView(props: {
                 </button>
               )}
               {canStart && editing === null && (
-                <button onClick={() => void act('orch.plan.start')} disabled={busy || !props.connected} title={props.connected ? '' : 'Liga-te ao relay primeiro'}>
+                <button onClick={() => void act('orch.plan.start')} disabled={busy || !props.connected} title={props.connected ? '' : 'Liga-te ao hub primeiro'}>
                   {plan.estado === 'rascunho' ? 'Aprovar e executar' : 'Retomar'}
                 </button>
               )}

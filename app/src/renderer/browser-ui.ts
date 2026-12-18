@@ -32,7 +32,7 @@ function render(s: BrowserState | null): void {
   btext.textContent = s.tunnel === 'up' ? 'via hub' : s.tunnel === 'starting' ? 'a ligar ao hub…' : 'sem túnel';
   badge.title =
     s.tunnel === 'up'
-      ? 'Tudo o que esta janela abre passa pelo canal cifrado até ao hub. A rede local só vê a ligação ao relay.'
+      ? 'Tudo o que esta janela abre passa pelo canal cifrado até ao hub.'
       : s.tunnel === 'starting'
         ? 'A abrir o túnel até ao hub.'
         : `Nada sai desta janela enquanto o túnel não estiver de pé.${s.error ? '\n' + s.error : ''}`;

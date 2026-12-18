@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
-import { LOCK_BACKGROUNDS, LOCK_REVEAL_CLICKS, NOTIFY_SOUNDS, type AgentState, type AppearanceInfo, type CompilotApi, type CopilotInfo, type Executor, type PublicSettings, type SettingsPatch } from '../shared';
+import { hubAddressError, LOCK_BACKGROUNDS, LOCK_REVEAL_CLICKS, NOTIFY_SOUNDS, type AgentState, type AppearanceInfo, type CompilotApi, type CopilotInfo, type Executor, type PublicSettings, type SettingsPatch } from '../shared';
 import { AgentClient, type AdminStatus, type AttachResult, type CodexInfo, type ExtractConfig, type ExtractInfo, type HistoryMessage, type LinkStatus, type Plan, type Project, type Session, type TurnResult } from './agent';
 import { settleAgents, toolDetail, toolName, type AgentRun } from './agents';
 import { AgentsBadge, AgentsCtx } from './agents-ui';
@@ -663,6 +663,9 @@ function SettingsPage(props: {
       })
       .catch(() => {}); // hub sem memória, ou anterior à memória automática
   }, [props.client, props.connected]);
+  const [hubMode, setHubMode] = useState(s.hubMode);
+  const [hubAddr, setHubAddr] = useState(s.hubAddr);
+  const direct = hubMode === 'direct';
   const [relayUrl, setRelayUrl] = useState(s.relayUrl);
   const [relayRoom, setRelayRoom] = useState(s.relayRoom);
   const [relayToken, setRelayToken] = useState('');
@@ -747,6 +750,7 @@ function SettingsPage(props: {
 
   const customIcon = iconUploaded || look?.customIcon || '';
   const urlOk = /^wss?:\/\/[^\s/]+/i.test(relayUrl.trim());
+  const relayReady = urlOk && (relayToken ? !!relayToken.trim() : s.hasToken);
   const instanceOk = /^[A-Za-z0-9-]{8,64}$/.test(instanceId.trim());
 
   async function addRoot() {
@@ -765,7 +769,16 @@ function SettingsPage(props: {
 
   async function submit(e: FormEvent) {
     e.preventDefault();
-    if (!urlOk) {
+    const addressError = direct && hubAddressError(hubAddr);
+    if (addressError) {
+      setError(addressError);
+      return;
+    }
+    if (direct && serverRelay && !relayReady) {
+      setError('Preenche o endereço e o token do relay ou desmarca «Ligar o servidor ao relay».');
+      return;
+    }
+    if (!urlOk && (!direct || relayUrl.trim())) {
       setError('O endereço do relay tem de começar por wss:// (ou ws://).');
       return;
     }
@@ -812,6 +825,8 @@ function SettingsPage(props: {
         sessionPrefix,
         defaultModel,
         defaultEffort,
+        hubMode,
+        hubAddr: hubAddr.trim(),
         relayUrl,
         relayRoom,
         adminRoom,
@@ -856,16 +871,53 @@ function SettingsPage(props: {
 
         {show('ligacao') && (
         <>
-        <h3>Relay</h3>
-        <label>
-          Endereço
-          <input value={relayUrl} onChange={(e) => setRelayUrl(e.target.value)} placeholder="wss://relay.exemplo" spellCheck={false} autoFocus />
-        </label>
-        <div className="row">
-          <label>
-            Sala
-            <input value={relayRoom} onChange={(e) => setRelayRoom(e.target.value)} spellCheck={false} />
+        <h3>Ligação ao hub</h3>
+        <div className="row even" role="radiogroup" aria-label="Ligação ao hub">
+          <label className="radio">
+            <input type="radio" name="hubMode" checked={!direct} onChange={() => setHubMode('relay')} />
+            Pelo relay
           </label>
+          <label className="radio">
+            <input type="radio" name="hubMode" checked={direct} onChange={() => setHubMode('direct')} />
+            Direta (rede local)
+          </label>
+        </div>
+        {direct && (
+          <label>
+            Endereço do hub
+            <input value={hubAddr} onChange={(e) => setHubAddr(e.target.value)} placeholder="hub.local:5600" spellCheck={false} autoFocus />
+          </label>
+        )}
+        <label>
+          <span className="label-row">
+            Password do link
+            <button type="button" className="link" onClick={() => fromFile(setLinkPassword)}>
+              ler de ficheiro…
+            </button>
+          </span>
+          <input type="password" value={linkPassword} onChange={(e) => setLinkPassword(e.target.value)} placeholder={s.hasPassword ? 'guardada (deixar vazio para manter)' : 'por definir'} />
+        </label>
+        {direct && <p className="hint">A ligação continua cifrada. Os links de coworking só funcionam se o hub tiver relay.</p>}
+
+        <h3>Relay{direct && ' (opcional)'}</h3>
+        {direct && (
+          <p className="hint">
+            {relayReady
+              ? 'O modo administração e o servidor desta máquina podem usar este relay.'
+              : 'Se faltar o endereço ou o token, ficam indisponíveis o modo administração e a ligação do servidor desta máquina ao relay.'}
+          </p>
+        )}
+        <label>
+          Endereço do relay
+          <input value={relayUrl} onChange={(e) => setRelayUrl(e.target.value)} placeholder="wss://relay.exemplo" spellCheck={false} autoFocus={!direct} />
+        </label>
+        <div className={direct ? undefined : 'row'}>
+          {!direct && (
+            <label>
+              Sala
+              <input value={relayRoom} onChange={(e) => setRelayRoom(e.target.value)} spellCheck={false} />
+            </label>
+          )}
           <label>
             <span className="label-row">
               Token do relay
@@ -876,15 +928,6 @@ function SettingsPage(props: {
             <input type="password" value={relayToken} onChange={(e) => setRelayToken(e.target.value)} placeholder={s.hasToken ? 'guardado (deixar vazio para manter)' : 'por definir'} />
           </label>
         </div>
-        <label>
-          <span className="label-row">
-            Password do link (a do hub em casa)
-            <button type="button" className="link" onClick={() => fromFile(setLinkPassword)}>
-              ler de ficheiro…
-            </button>
-          </span>
-          <input type="password" value={linkPassword} onChange={(e) => setLinkPassword(e.target.value)} placeholder={s.hasPassword ? 'guardada (deixar vazio para manter)' : 'por definir'} />
-        </label>
         {!s.canEncrypt && <p className="warn">O Windows não disponibilizou cifra: não é possível guardar o token nem a password.</p>}
 
         <h3>Instância</h3>
@@ -1151,7 +1194,7 @@ function SettingsPage(props: {
         )}
         <div className="row">
           <label className="check">
-            <input type="checkbox" checked={serverRelay} disabled={!s.serverRelayReady && !serverRelay} onChange={(e) => setServerRelay(e.target.checked)} />
+            <input type="checkbox" checked={serverRelay} disabled={!serverRelay && (!s.serverRelayReady || (direct && !relayReady))} onChange={(e) => setServerRelay(e.target.checked)} />
             Ligar o servidor ao relay
           </label>
           <label>
@@ -1163,9 +1206,12 @@ function SettingsPage(props: {
         </>
         )}
 
-        {error && <p className="warn">{error}</p>}
         <div className="actions">
-          <span className="hint">{saved ? 'Guardado.' : 'O «Guardar» vale para todas as secções. Mudar o relay, a instância, os segredos ou o modo administração reinicia o agent e desliga do relay.'}</span>
+          {error ? (
+            <span className="hint warn" role="alert">{error}</span>
+          ) : (
+            <span className="hint">{saved ? 'Guardado.' : 'O «Guardar» vale para todas as secções. Mudar a ligação, o relay, a instância, os segredos ou o modo administração reinicia o agent e desliga do hub.'}</span>
+          )}
           <button type="submit" disabled={saving}>
             {saving ? 'A guardar…' : 'Guardar'}
           </button>
@@ -1451,7 +1497,7 @@ function App() {
   const clientRef = useRef<AgentClient | null>(null);
   clientRef.current = client;
 
-  // Artefactos: a cópia vem do hub pelo relay e abre numa janela sem rede.
+  // Artefactos: a cópia vem do hub e abre numa janela sem rede.
   const openArtifact = useCallback(
     async (url: string, opts: { refetch?: boolean } = {}) => {
       const c = clientRef.current;
@@ -1527,7 +1573,7 @@ function App() {
     return () => clearTimeout(t);
   }, [toast]);
 
-  // WebSocket local até ao agent (127.0.0.1). Isto não é a ligação ao relay.
+  // WebSocket local até ao agent (127.0.0.1). Isto não é a ligação ao hub.
   useEffect(() => {
     setLink({ connected: false, target: '' });
     setAdmin({ available: false, active: false });
@@ -2553,7 +2599,7 @@ function App() {
     setFolder(dir);
     const roots = settings?.roots ?? [];
     if (!roots.includes(dir)) {
-      // Só a lista de pastas muda: o agent não reinicia nem se desliga do relay.
+      // Só a lista de pastas muda: o agent não reinicia nem se desliga do hub.
       api
         .setSettings({ roots: [...roots, dir] })
         .then(setSettings)
@@ -2585,7 +2631,9 @@ function App() {
   const startedEngine: Engine | null = session ? (session.engine === 'codex' ? 'codex' : 'claude') : (current?.engine ?? (forkOf ? 'claude' : null));
   const engine: Engine = startedEngine ?? (codex && options.engine === 'codex' ? 'codex' : 'claude');
   const adminLeft = admin.active && admin.until ? Math.max(0, Math.ceil((new Date(admin.until).getTime() - now) / 60000)) : 0;
-  const unconfigured = !!settings && (!settings.relayUrl || !settings.hasToken || !settings.hasPassword);
+  const direct = settings?.hubMode === 'direct';
+  const connectLabel = direct ? 'Ligar ao hub' : 'Ligar ao relay';
+  const unconfigured = !!settings && (!settings.hasPassword || (direct ? !!hubAddressError(settings.hubAddr) : !settings.relayUrl || !settings.hasToken));
 
   // Conversas com pedidos a correr ou na fila, para a lista à esquerda.
   const active = (c?: Chat) => !!c && (c.busy || c.queue.length > 0);
@@ -2649,7 +2697,7 @@ function App() {
             </button>
           ) : (
             <button onClick={connect} disabled={!client || connecting}>
-              Ligar ao relay
+              {connectLabel}
             </button>
           ))}
         <div className="spacer" />
@@ -2664,7 +2712,7 @@ function App() {
           </button>
         )}
         {agent.running && (
-          <button className="secondary" onClick={() => void api.openBrowser()} title="Browser que navega pelo hub: numa rede pública, essa rede só vê a ligação ao relay">
+          <button className="secondary" onClick={() => void api.openBrowser()} title="Navegar pelo canal cifrado até ao hub">
             Browser
           </button>
         )}
@@ -2837,7 +2885,7 @@ function App() {
                 <span>
                   {reconnecting
                     ? `A ligação caiu. O COMPILOT está a tentar de novo sozinho${link.attempts ? ` (${link.attempts} tentativa${link.attempts === 1 ? '' : 's'} falhada${link.attempts === 1 ? '' : 's'})` : ''}; «Desligar» para de tentar.${link.last_error ? ` Último erro: ${link.last_error}` : ''}`
-                    : 'Desligado. O COMPILOT só se liga ao relay quando carregares em «Ligar ao relay».'}
+                    : `Desligado. Carrega em «${connectLabel}» para começar.`}
                 </span>
               )}
             </div>
@@ -3051,10 +3099,10 @@ function App() {
                 {project ? (
                   <>
                     <h1>{session ? session.title : 'Nova conversa'}</h1>
-                    <p>O pedido segue cifrado até à tua máquina de casa. A conversa fica guardada lá, neste projeto.</p>
+                    <p>O pedido segue cifrado até ao hub. A conversa fica guardada lá, neste projeto.</p>
                   </>
                 ) : (
-                  <p>{connected ? 'Cria ou escolhe um projeto à esquerda.' : 'Liga-te ao relay para começar.'}</p>
+                  <p>{connected ? 'Cria ou escolhe um projeto à esquerda.' : 'Liga-te ao hub para começar.'}</p>
                 )}
               </div>
             )}

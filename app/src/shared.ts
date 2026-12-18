@@ -7,9 +7,29 @@ export const PRODUCT_NAME = guestPage ? 'assistente' : 'COMPILOT';
 export const EVENT_PREFIX = guestPage ? 'hub_' : 'compilot_';
 
 export type Executor = 'claude' | 'copilot';
+export type HubMode = 'relay' | 'direct';
+
+/** Formato host:porta do agent, incluindo [IPv6]:porta. Não resolve nomes na rede. */
+export function hubAddressError(address: string): string {
+  const value = address.trim();
+  if (!value) return 'Falta o endereço do hub (host:porta).';
+  const invalid = 'Indica o nome ou IP do hub e uma porta de 1 a 65535 (ex.: hub.local:5600).';
+  const match = /^(\[[\da-f:.]+\]|[a-z\d.-]+):(\d{1,5})$/i.exec(value);
+  if (!match || Number(match[2]) < 1 || Number(match[2]) > 65535) return invalid;
+  const host = match[1];
+  if (host.startsWith('[')) return URL.canParse(`http://${host}`) ? '' : invalid;
+  if (/^[\d.]+$/.test(host)) {
+    const parts = host.split('.');
+    return parts.length === 4 && parts.every((p) => /^(0|[1-9]\d{0,2})$/.test(p) && Number(p) <= 255) ? '' : invalid;
+  }
+  const name = host.replace(/\.$/, '');
+  return name.length <= 253 && name.split('.').every((part) => /^[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?$/i.test(part)) ? '' : invalid;
+}
 
 /** Definições sem segredos: é isto que a interface vê. */
 export interface PublicSettings {
+  hubMode: HubMode;
+  hubAddr: string;
   relayUrl: string;
   relayRoom: string;
   adminRoom: string;
@@ -125,6 +145,8 @@ export interface UnlockResult {
 
 /** Alterações pedidas pela interface. Segredos vazios ou ausentes ficam como estão. */
 export interface SettingsPatch {
+  hubMode?: HubMode;
+  hubAddr?: string;
   relayUrl?: string;
   relayRoom?: string;
   adminRoom?: string;

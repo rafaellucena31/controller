@@ -2,8 +2,7 @@
 //
 // Cada pedido da página vai para um proxy local (controller-agent --proxy, um
 // processo à parte, lançado quando a janela abre e parado quando fecha), que o
-// leva pelo canal cifrado até ao hub. Numa rede pública, essa rede só vê a
-// ligação ao relay: nem os nomes dos sites (resolvidos no hub) nem o conteúdo.
+// leva pelo canal cifrado até ao hub, onde se resolvem os nomes dos sites.
 //
 // Para não haver fugas:
 //   - o proxy é a única saída da sessão: sem DIRECT, e a sessão cancela todos os
@@ -50,6 +49,7 @@ let proxy: ProxyInfo | null = null;
 let starting: Promise<void> | null = null;
 let tunnel: TunnelState = 'down';
 let tunnelError = '';
+let direct = false;
 let note = '';
 let pendingUrl = '';
 let ses: Session | null = null;
@@ -132,7 +132,7 @@ function setTunnel(t: TunnelState, err = ''): void {
   tunnel = t;
   tunnelError = err;
   if (err) {
-    const pr = explainTunnel(err);
+    const pr = explainTunnel(err, direct);
     blog(`diagnóstico: [${pr.code}] ${pr.title} ${pr.hint}`, true);
   }
   push();
@@ -153,10 +153,13 @@ function startProxy(): Promise<void> {
   if (proxy) return Promise.resolve();
   if (starting) return starting;
   const link = deps.linkArgs();
+  direct = 'env' in link && !!link.env.CONTROLLER_HUB;
   const roomAt = 'args' in link ? link.args.indexOf('--relay-room') : -1;
   blog(
     `--- a ligar o túnel: COMPILOT ${app.getVersion()} (${process.platform} ${process.arch}), ` +
-      ('error' in link ? 'sem configuração' : `relay ${link.env.CONTROLLER_RELAY ?? '?'}, sala ${roomAt >= 0 ? link.args[roomAt + 1] : '?'}, proxy do sistema: ${proxyEnv(link.env)}`),
+      ('error' in link ? 'sem configuração'
+        : direct ? `hub direto ${link.env.CONTROLLER_HUB}`
+        : `relay ${link.env.CONTROLLER_RELAY ?? '?'}, sala ${roomAt >= 0 ? link.args[roomAt + 1] : '?'}, proxy do sistema: ${proxyEnv(link.env)}`),
   );
   if ('error' in link) {
     blog(`túnel: ${link.error}`, true);
@@ -245,7 +248,7 @@ function state(): BrowserState {
     loading: !!wc && !wc.isDestroyed() && wc.isLoading(),
     tunnel,
     error: tunnelError,
-    problem: tunnelError ? explainTunnel(tunnelError) : null,
+    problem: tunnelError ? explainTunnel(tunnelError, direct) : null,
     logPath: browserLogPath(),
     note,
     artifact: ARTIFACT_URL_RE.test(url) || ARTIFACT_URL_RE.test(pendingUrl),

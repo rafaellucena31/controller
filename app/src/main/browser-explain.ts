@@ -13,8 +13,8 @@ export interface Problem {
 
 const RULES: { re: RegExp; p: Problem }[] = [
   {
-    re: /Falta configurar/i,
-    p: { code: 'config', title: 'O COMPILOT ainda não tem a ligação configurada.', hint: 'Abre as Definições e preenche o endereço do relay, o token do relay e a password do link.' },
+    re: /Falta configurar|Falta o endereço do hub|Indica o nome ou IP do hub/i,
+    p: { code: 'config', title: 'O COMPILOT ainda não tem a ligação configurada.', hint: 'Abre «Ligação» nas Definições e confirma os dados do hub e a password do link.' },
   },
   {
     re: /Não consegui lançar o agent/i,
@@ -83,8 +83,14 @@ const RULES: { re: RegExp; p: Problem }[] = [
 ];
 
 /** O que quer dizer um erro do túnel (ou um genérico, se não se reconhecer). */
-export function explainTunnel(raw: string): Problem {
-  for (const r of RULES) if (r.re.test(raw)) return r.p;
+export function explainTunnel(raw: string, direct: boolean): Problem {
+  for (const r of RULES) {
+    if (!r.re.test(raw)) continue;
+    if (direct && r.p.code.startsWith('relay-')) {
+      return { code: 'hub-unreachable', title: 'Não foi possível ligar diretamente ao hub.', hint: 'Confirma o endereço e a porta nas Definições e se o hub está à escuta na rede local.' };
+    }
+    return r.p;
+  }
   return { code: 'unknown', title: 'Não foi possível ligar o browser ao hub.', hint: 'O motivo está abaixo e no registo do browser.' };
 }
 

@@ -1,7 +1,7 @@
 // Processo principal do COMPILOT: guarda as definições, lança o controller-agent
 // e abre a janela. A interface fala com o agent por WebSocket em 127.0.0.1.
 //
-// O agent arranca com a app, mas NÃO se liga ao relay: é a interface que o pede,
+// O agent arranca com a app, mas NÃO se liga ao hub: é a interface que o pede,
 // quando o utilizador carrega em "Ligar" ou, ao abrir, se ficou ligada e com
 // conversas em controlo remoto.
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, powerMonitor, protocol, safeStorage, session, Tray, type NativeImage } from 'electron';
@@ -14,9 +14,11 @@ import { createInterface } from 'node:readline';
 import { initPinned, stopPinned, syncPinned, taskbarIcon } from './pinned';
 import { deleteEnv, listEnv, revealEnv, setEnv } from './envvars';
 import { browserSettingsChanged, browserTitleChanged, initBrowser, openBrowser, stopBrowser } from './browser';
-import { ICON_PRESETS, LOCK_BACKGROUNDS, NOTIFY_SOUNDS, type AgentState, type AppearanceInfo, type ArtifactPayload, type CopilotInfo, type Executor, type LockImage, type PublicSettings, type SettingsPatch, type UnlockResult } from '../shared';
+import { hubAddressError, ICON_PRESETS, LOCK_BACKGROUNDS, NOTIFY_SOUNDS, type AgentState, type AppearanceInfo, type ArtifactPayload, type CopilotInfo, type Executor, type HubMode, type LockImage, type PublicSettings, type SettingsPatch, type UnlockResult } from '../shared';
 
 interface StoredSettings {
+  hubMode: HubMode;
+  hubAddr: string;
   relayUrl: string;
   relayRoom: string;
   adminRoom: string;
@@ -55,6 +57,8 @@ interface StoredSettings {
 }
 
 const defaults: StoredSettings = {
+  hubMode: 'relay',
+  hubAddr: '',
   relayUrl: '',
   relayRoom: 'compilot',
   adminRoom: 'admin',
@@ -104,6 +108,8 @@ function loadSettings(): void {
   try {
     const raw = JSON.parse(readFileSync(settingsPath(), 'utf8'));
     settings = { ...defaults, ...raw };
+    if (settings.hubMode !== 'direct') settings.hubMode = defaults.hubMode;
+    settings.hubAddr = typeof settings.hubAddr === 'string' ? settings.hubAddr.trim() : '';
     if (!Array.isArray(settings.roots)) settings.roots = [];
     if (typeof settings.defaultModel !== 'string' || (settings.defaultModel && !modelRe.test(settings.defaultModel))) settings.defaultModel = '';
     if (!EFFORTS.includes(settings.defaultEffort)) settings.defaultEffort = '';
@@ -499,6 +505,13 @@ function applyPatch(p: SettingsPatch): void {
   // A aparência é conferida antes de mudar o resto: se falhar, nada muda.
   const commitAppearance = checkAppearancePatch(p);
   const str = (v: unknown, cur: string) => (typeof v === 'string' ? v.trim() : cur);
+  const hubMode = p.hubMode ?? settings.hubMode;
+  if (hubMode !== 'relay' && hubMode !== 'direct') throw new Error('Modo de ligação ao hub inválido.');
+  const hubAddr = str(p.hubAddr, settings.hubAddr);
+  if (hubMode === 'direct') {
+    const error = hubAddressError(hubAddr);
+    if (error) throw new Error(error);
+  }
   settings.relayUrl = str(p.relayUrl, settings.relayUrl);
   settings.relayRoom = str(p.relayRoom, settings.relayRoom) || defaults.relayRoom;
   settings.adminRoom = str(p.adminRoom, settings.adminRoom) || defaults.adminRoom;
@@ -541,6 +554,8 @@ function applyPatch(p: SettingsPatch): void {
     if (p.linkPassword) settings.passwordEnc = encrypt(p.linkPassword.trim());
   }
   commitAppearance();
+  settings.hubMode = hubMode;
+  settings.hubAddr = hubAddr;
 }
 
 /**
@@ -634,25 +649,34 @@ function stopAgent(): void {
   }
 }
 
-/** Sala do relay e segredos para ligar ao hub, ou o que falta configurar. */
-function linkArgs(): { args: string[]; env: NodeJS.ProcessEnv } | { error: string } {
-  const token = decrypt(settings.tokenEnc);
+/** O hub direto tem prioridade. Só o --serve pode ainda usar o relay para administração. */
+function linkArgs(mode: 'serve' | 'proxy'): { args: string[]; env: NodeJS.ProcessEnv } | { error: string } {
+  const direct = settings.hubMode === 'direct';
+  if (direct) {
+    const error = hubAddressError(settings.hubAddr);
+    if (error) return { error };
+  }
+  const token = direct && mode === 'proxy' ? '' : decrypt(settings.tokenEnc);
   const password = decrypt(settings.passwordEnc);
   const missing: string[] = [];
-  if (!settings.relayUrl) missing.push('endereço do relay');
-  if (!token) missing.push('token do relay');
+  if (!direct && !settings.relayUrl) missing.push('endereço do relay');
+  if (!direct && !token) missing.push('token do relay');
   if (!password) missing.push('password do link');
   if (missing.length) return { error: `Falta configurar: ${missing.join(', ')}.` };
-  // Os segredos vão por variáveis de ambiente, não pela linha de comandos.
-  const env: NodeJS.ProcessEnv = {
-    ...process.env,
-    CONTROLLER_RELAY: settings.relayUrl,
-    CONTROLLER_RELAY_TOKEN: token,
-    CONTROLLER_PASSWORD: password,
-  };
-  delete env.CONTROLLER_HUB;
-  delete env.CONTROLLER_RELAY_PIN;
-  return { args: ['--relay-room', settings.relayRoom], env };
+  // Só valem as Definições, mesmo no Windows (nomes sem distinção de maiúsculas).
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (/^CONTROLLER_(HUB|PASSWORD(_FD)?|RELAY(_TOKEN|_PIN|_ROOM)?)$/i.test(key)) delete env[key];
+  }
+  env.CONTROLLER_PASSWORD = password;
+  if (direct) env.CONTROLLER_HUB = settings.hubAddr;
+  const args: string[] = [];
+  if (settings.relayUrl && token) {
+    env.CONTROLLER_RELAY = settings.relayUrl;
+    env.CONTROLLER_RELAY_TOKEN = token;
+    args.push('--relay-room', settings.relayRoom);
+  }
+  return { args, env };
 }
 
 /** Lança o agent com as definições atuais. Resolve quando ele diz onde escuta, ou falha. */
@@ -664,7 +688,7 @@ function startAgent(): Promise<AgentState> {
     return s;
   };
 
-  const link = linkArgs();
+  const link = linkArgs('serve');
   if ('error' in link) return Promise.resolve(done({ running: false, error: link.error }));
   const bin = agentPath();
   if (!existsSync(bin)) {
@@ -729,7 +753,7 @@ function detectCopilot(): Promise<CopilotInfo> {
 
 // ---------------------------------------------------------------- artefactos
 //
-// Os artefactos do claude.ai chegam do hub pelo relay e são mostrados numa
+// Os artefactos do claude.ai chegam do hub e são mostrados numa
 // janela própria, servidos da memória pelo esquema compilot-art://. A janela
 // não tem rede: tudo o que não venha desse esquema é cancelado, por isso a
 // máquina onde o COMPILOT corre nunca fala com o claude.ai. O JavaScript da
@@ -935,7 +959,7 @@ if (!app.requestSingleInstanceLock()) {
       if (settings.locked) throw new Error('O COMPILOT está bloqueado.');
       // Só o que o agent usa pede um agent novo. As pastas (pontos de partida
       // que a interface mostra), o prefixo (a interface manda-o ao agent) e o
-      // modelo e esforço por omissão (vão em cada pedido) mudam sem desligar do relay.
+      // modelo e esforço por omissão (vão em cada pedido) mudam sem desligar do hub.
       const agentView = () => {
         const { roots, sessionPrefix, defaultModel, defaultEffort, lockHash, locked, autoLockMinutes, serverRelay, serverRoom, windowTitle, appIcon, lockBackground, lockHideForm, notifySound, notifyOnlyAway, notifyVolume, ...rest } = settings;
         return JSON.stringify(rest);
@@ -960,7 +984,7 @@ if (!app.requestSingleInstanceLock()) {
       saveSettings();
       applyAppearance();
       if (!agentState.running || agentView() !== before) {
-        await startAgent(); // as definições só valem num agent novo; a ligação ao relay cai
+        await startAgent(); // as definições só valem num agent novo; a ligação ao hub cai
         browserSettingsChanged();
       }
       if (serverErr) throw serverErr;
@@ -996,7 +1020,7 @@ if (!app.requestSingleInstanceLock()) {
     };
     initBrowser({
       agentPath,
-      linkArgs,
+      linkArgs: () => linkArgs('proxy'),
       log: pushLog,
       openCopy: (url) => toMain('artifact:open', url),
       title: appTitle,

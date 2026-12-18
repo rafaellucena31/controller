@@ -344,8 +344,8 @@ func (l *fakeLink) ready(ctx context.Context) error {
 	return nil
 }
 
-func (l *fakeLink) refuse(context.Context, bool) {}
-func (l *fakeLink) ping(context.Context) error   { return nil }
+func (l *fakeLink) refuse(context.Context, int) {}
+func (l *fakeLink) ping(context.Context) error  { return nil }
 func (l *fakeLink) close() {
 	if l.closed.CompareAndSwap(false, true) && l.done != nil {
 		close(l.done)

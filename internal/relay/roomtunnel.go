@@ -233,6 +233,10 @@ func (e roomAuthErr) Unwrap() error { return ErrTunnelAuth }
 // relay recusar o token, não volta a tentar antes de passar a espera
 // (partilhada com a memória: ver authGate).
 func connect(ctx context.Context, o Options, role string) (net.Conn, error) {
+	return connectRoom(ctx, o, role, nil)
+}
+
+func connectRoom(ctx context.Context, o Options, role string, guestKey []byte) (net.Conn, error) {
 	if err := o.Validate(); err != nil {
 		return nil, err
 	}
@@ -283,7 +287,7 @@ func connect(ctx context.Context, o Options, role string) (net.Conn, error) {
 	// corta a ligação já (ainda não é de ninguém).
 	stop := context.AfterFunc(ctx, func() { abortConn(raw) })
 	req, err := encodePacket(tunnelHead{ID: 1, Method: tunnelRoomMethod,
-		Path: "/v1/room/" + url.PathEscape(o.Room) + "?role=" + role}, nil)
+		Path: "/v1/room/" + url.PathEscape(o.Room) + "?role=" + role}, guestKey)
 	if err == nil {
 		raw.SetWriteDeadline(time.Now().Add(tunnelHandshake))
 		err = sc.WriteMessage(req)
@@ -341,12 +345,13 @@ func connect(ctx context.Context, o Options, role string) (net.Conn, error) {
 
 // tunnelRoom trata o pedido de uma sala que chegou pelo túnel: valida-o e
 // põe a ponta na sala. ctx e cancel são a vida do túnel. O pedido tem de
-// ser exatamente {m: ROOM, p: /v1/room/<sala>?role=listen|dial}, sem corpo.
-func (h *Hub) tunnelRoom(ctx context.Context, cancel context.CancelFunc, end wsEnd, raw net.Conn, sc *secure.Conn, head tunnelHead, bodyLen int, ip string) {
+// ser exatamente {m: ROOM, p: /v1/room/<sala>?role=listen|dial}. Só uma
+// escuta de coworking pode trazer corpo: a chave do túnel dos convidados.
+func (h *Hub) tunnelRoom(ctx context.Context, cancel context.CancelFunc, end wsEnd, raw net.Conn, sc *secure.Conn, head tunnelHead, body []byte, ip string) {
 	l := &tunLink{end: end, raw: raw, sc: sc, wto: h.cfg.tunnelWrite}
 	u, err := url.Parse(head.Path)
 	var name, role string
-	ok := err == nil && bodyLen == 0 && head.Status == 0 && len(head.Header) == 0 && head.Max == 0 && !head.Big &&
+	ok := err == nil && head.Status == 0 && len(head.Header) == 0 && head.Max == 0 && !head.Big &&
 		u.Scheme == "" && u.Opaque == "" && u.User == nil && u.Host == "" && u.RawPath == "" && u.Fragment == "" && !u.ForceQuery
 	if ok {
 		name, ok = strings.CutPrefix(u.Path, "/v1/room/")
@@ -357,6 +362,14 @@ func (h *Hub) tunnelRoom(ctx context.Context, cancel context.CancelFunc, end wsE
 	if !ok || !validRoom(name) || (role != roleListen && role != roleDial) {
 		l.finish(http.StatusBadRequest)
 		return
+	}
+	if len(body) != 0 {
+		if role != roleListen || !strings.HasPrefix(name, shareRoomPrefix) || len(body) != sha256.Size {
+			l.finish(http.StatusBadRequest)
+			return
+		}
+		key := guestKey(body)
+		l.key = &key
 	}
 	sc.MaxMessage = roomChunk + 1
 	h.meet(ctx, cancel, l, name, h.roomLabel(name), role, ip, h.cfg.DialWait)
@@ -375,6 +388,7 @@ func (h *Hub) roomLabel(name string) string {
 // cancelá-lo corta o WebSocket, e com ele as leituras e as escritas. As
 // escritas são síncronas e com prazo (wto).
 type tunLink struct {
+	key *guestKey // escuta com chave ou convidado autenticado com ela
 	end wsEnd
 	raw net.Conn
 	sc  *secure.Conn
@@ -414,13 +428,7 @@ func (l *tunLink) finish(code int) {
 	l.end.close(websocket.StatusNormalClosure)
 }
 
-func (l *tunLink) refuse(_ context.Context, full bool) {
-	if full {
-		l.finish(http.StatusTooManyRequests)
-	} else {
-		l.finish(http.StatusNotFound)
-	}
-}
+func (l *tunLink) refuse(_ context.Context, status int) { l.finish(status) }
 
 func (l *tunLink) ping(ctx context.Context) error { return l.end.ws.Ping(ctx) }
 func (l *tunLink) close()                         { l.finish(tunnelwire.RoomEnd) }

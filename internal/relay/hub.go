@@ -25,7 +25,7 @@ const statusPeerDropped websocket.StatusCode = 4502
 
 // HubConfig define os limites do servidor de relay.
 type HubConfig struct {
-	Token      string        // token exigido a todas as ligações
+	Token      string        // token das ligações que não são de convidados
 	MaxConns   int           // ligações simultâneas no total
 	MaxWaiting int           // ligações à espera por sala e por papel
 	DialWait   time.Duration // quanto tempo um iniciador espera por alguém à escuta
@@ -50,13 +50,17 @@ type HubConfig struct {
 	TrustedProxies []string
 	pingEvery      time.Duration // só para testes
 	pingTimeout    time.Duration
-	tunnelWrite    time.Duration // prazo de uma escrita no túnel
-	budgetWait     time.Duration // quanto o início de um pacote espera por memória
-	grace          time.Duration // margem do fecho (testes)
-	handshake      time.Duration // prazo do handshake do túnel (0: tunnelHandshake)
+	tunnelWrite    time.Duration    // prazo de uma escrita no túnel
+	budgetWait     time.Duration    // quanto o início de um pacote espera por memória
+	grace          time.Duration    // margem do fecho (testes)
+	handshake      time.Duration    // prazo do handshake do túnel (0: tunnelHandshake)
+	guestNow       func() time.Time // relógio do registo de chaves (testes)
 }
 
 func (c *HubConfig) setDefaults() {
+	if c.guestNow == nil {
+		c.guestNow = time.Now
+	}
 	if c.TunnelMemory <= 0 {
 		c.TunnelMemory = 256 << 20
 	}
@@ -108,9 +112,10 @@ type Hub struct {
 	cfg HubConfig
 	sem chan struct{}
 
-	mu    sync.Mutex
-	rooms map[string]*room
-	fails *failTable
+	mu        sync.Mutex
+	rooms     map[string]*room
+	guestKeys map[guestKey]*guestRegistration
+	fails     *failTable
 
 	guests guestDoor // convidados dos links de coworking (ver cowork.go)
 
@@ -125,6 +130,7 @@ type room struct {
 }
 
 type peer struct {
+	key      *guestKey
 	link     peerLink
 	role     string
 	room     string
@@ -143,10 +149,11 @@ type peer struct {
 func NewHub(cfg HubConfig) *Hub {
 	cfg.setDefaults()
 	h := &Hub{
-		cfg:   cfg,
-		sem:   make(chan struct{}, cfg.MaxConns),
-		rooms: map[string]*room{},
-		fails: newFailTable(cfg.MaxFails, cfg.FailWindow, cfg.Lockout),
+		cfg:       cfg,
+		sem:       make(chan struct{}, cfg.MaxConns),
+		rooms:     map[string]*room{},
+		guestKeys: make(map[guestKey]*guestRegistration),
+		fails:     newFailTable(cfg.MaxFails, cfg.FailWindow, cfg.Lockout),
 	}
 	h.mem = http.HandlerFunc(h.memInner)
 	h.tunBudget = newTunBudget(cfg.TunnelMemory, cfg.budgetWait)
@@ -259,7 +266,7 @@ type peerLink interface {
 	read(ctx context.Context) ([]byte, error)  // a próxima mensagem de dados; io.EOF só no fecho limpo da ponta
 	write(ctx context.Context, b []byte) error // uma mensagem de dados
 	ready(ctx context.Context) error           // diz à ponta que foi emparelhada
-	refuse(ctx context.Context, full bool)     // sala cheia, ou ninguém à escuta
+	refuse(ctx context.Context, status int)    // recusa antes do emparelhamento
 	ping(ctx context.Context) error
 	close()    // fecho limpo: o que já foi escrito chega lá (com prazo)
 	drop()     // como close, mas diz à ponta que a outra caiu (não acabou)
@@ -300,8 +307,8 @@ func (l wsLink) ready(ctx context.Context) error {
 	return l.ws.Write(ctx, websocket.MessageText, []byte(readyMsg))
 }
 
-func (l wsLink) refuse(ctx context.Context, full bool) {
-	if full {
+func (l wsLink) refuse(ctx context.Context, status int) {
+	if status == http.StatusTooManyRequests {
 		l.end.close(websocket.StatusTryAgainLater)
 		return
 	}
@@ -326,11 +333,14 @@ func (h *Hub) meet(ctx context.Context, cancel context.CancelFunc, l peerLink, n
 		in: make(chan []byte, 4), matched: make(chan struct{}), ready: make(chan struct{}),
 		drained: make(chan struct{}),
 	}
+	if tl, ok := l.(*tunLink); ok {
+		p.key = tl.key
+	}
 	go p.readLoop()
 	go h.pingLoop(p)
 
-	if !h.join(p) {
-		l.refuse(ctx, true)
+	if status := h.join(p); status != http.StatusOK {
+		l.refuse(ctx, status)
 		return
 	}
 	h.cfg.Log.Printf("%s: %s entrou (%s)", label, role, ip)
@@ -346,7 +356,7 @@ func (h *Hub) meet(ctx context.Context, cancel context.CancelFunc, l peerLink, n
 	case <-wait:
 		if h.leave(p) {
 			h.cfg.Log.Printf("%s: dial de %s sem ninguém à escuta", label, ip)
-			l.refuse(ctx, false)
+			l.refuse(ctx, http.StatusNotFound)
 			return
 		}
 		<-p.matched // foi emparelhado mesmo no limite do prazo
@@ -450,42 +460,62 @@ func (h *Hub) pingLoop(p *peer) {
 }
 
 // join põe p na sala, emparelhando-o logo se houver alguém do outro papel.
-// Devolve false se a sala estiver cheia.
-func (h *Hub) join(p *peer) bool {
+// Devolve o código da admissão ou da recusa.
+func (h *Hub) join(p *peer) int {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	r := h.rooms[p.room]
 	if r == nil {
 		r = &room{}
-		h.rooms[p.room] = r
 	}
 	mine, theirs := &r.listeners, &r.dialers
 	if p.role == roleDial {
 		mine, theirs = &r.dialers, &r.listeners
 	}
-	for len(*theirs) > 0 {
-		q := (*theirs)[0]
-		(*theirs)[0] = nil // o array por baixo não guarda a ponta
-		*theirs = (*theirs)[1:]
+	defer func() {
+		if len(r.listeners) == 0 && len(r.dialers) == 0 {
+			delete(h.rooms, p.room)
+		}
+	}()
+	match := -1
+	for i := 0; i < len(*theirs); {
+		q := (*theirs)[i]
 		if q.ctx.Err() != nil {
+			*theirs = slices.Delete(*theirs, i, i+1)
+			h.unparkKey(q)
 			continue // já morreu enquanto esperava
 		}
+		dial, listener := p, q
+		if p.role == roleListen {
+			dial, listener = q, p
+		}
+		if compatible(dial, listener) {
+			match = i
+			break
+		}
+		i++
+	}
+	if match < 0 && len(*mine) >= h.cfg.MaxWaiting {
+		return http.StatusTooManyRequests
+	}
+	if p.key != nil {
+		if status := h.admitKey(p); status != http.StatusOK {
+			return status
+		}
+	}
+	if match >= 0 {
+		q := (*theirs)[match]
+		*theirs = slices.Delete(*theirs, match, match+1)
+		h.unparkKey(q)
+		h.unparkKey(p)
 		p.other, q.other = q, p
 		close(p.matched)
 		close(q.matched)
-		if len(r.listeners) == 0 && len(r.dialers) == 0 {
-			delete(h.rooms, p.room)
-		}
-		return true
-	}
-	if len(*mine) >= h.cfg.MaxWaiting {
-		if len(r.listeners) == 0 && len(r.dialers) == 0 {
-			delete(h.rooms, p.room)
-		}
-		return false
+		return http.StatusOK
 	}
 	*mine = append(*mine, p)
-	return true
+	h.rooms[p.room] = r
+	return http.StatusOK
 }
 
 // leave tira p da fila de espera. Devolve false se p já foi emparelhado.
@@ -506,6 +536,7 @@ func (h *Hub) leave(p *peer) bool {
 	for i, q := range *list {
 		if q == p {
 			*list = slices.Delete(*list, i, i+1) // limpa a última posição
+			h.unparkKey(p)
 			break
 		}
 	}

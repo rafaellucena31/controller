@@ -3,8 +3,8 @@ package relay
 // Túnel cifrado do relay. Por fora só se vê o upgrade de um WebSocket para
 // um caminho fixo (TunnelPath), sem token, sem id e sem cabeçalhos com
 // segredos. Por dentro corre o canal secure (Noise NNpsk0, com segredo para
-// a frente), com a chave derivada do token do relay: só quem tem o token
-// completa o handshake. O primeiro pacote diz o que é o túnel: uma sala
+// a frente). Com a chave de um convidado, entra logo na sala do link.
+// Com a chave do token, o primeiro pacote diz o que é o túnel: uma sala
 // (roomtunnel.go) ou pedidos da memória externa, cada um num pacote cifrado
 // (o método, o caminho, os tokens e o corpo), tratados com o mesmo código
 // das rotas /v1/mem e respondidos noutro pacote, com o mesmo id: vários
@@ -165,8 +165,7 @@ func (b *tunBudget) inUse() int64 {
 }
 
 // serveTunnel aceita um túnel: upgrade, handshake e depois os pacotes. Um
-// handshake falhado pela chave conta no limitador do IP (o mesmo das salas:
-// a chave é o token do relay).
+// handshake falhado pela chave conta no limitador do IP (o mesmo das salas).
 //
 // As escritas são síncronas (só acabam quando o WebSocket as escreveu), e o
 // fim normal fecha o WebSocket com o fecho limpo: o que foi escrito chega à
@@ -180,9 +179,14 @@ func (h *Hub) serveTunnel(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bloqueado", http.StatusTooManyRequests)
 		return
 	}
+	general := true
 	select {
 	case h.sem <- struct{}{}:
-		defer func() { <-h.sem }()
+		defer func() {
+			if general {
+				<-h.sem
+			}
+		}()
 	default:
 		http.Error(w, "limite de ligações atingido", http.StatusTooManyRequests)
 		return
@@ -201,7 +205,8 @@ func (h *Hub) serveTunnel(w http.ResponseWriter, r *http.Request) {
 	dl := time.Now().Add(h.cfg.handshake)
 	raw.SetWriteDeadline(dl)
 	raw.limitRead(dl)
-	sc, err := secure.Server(raw, tunnelKey(h.cfg.Token))
+	keys, rooms := h.tunnelKeys()
+	sc, which, err := secure.ServerAny(raw, keys)
 	if err != nil {
 		if errors.Is(err, secure.ErrAuth) {
 			if h.fails.fail(ip) {
@@ -216,6 +221,23 @@ func (h *Hub) serveTunnel(w http.ResponseWriter, r *http.Request) {
 	// O prazo do handshake acaba aqui; o primeiro pacote tem o de qualquer
 	// pacote (um primeiro pedido grande numa rede lenta pode demorar).
 	raw.SetDeadline(time.Time{})
+	if which != 0 {
+		key := guestKey(keys[which])
+		l := &tunLink{key: &key, end: end, raw: raw, sc: sc, wto: h.cfg.tunnelWrite}
+		leave, ok := h.guests.enter(ip)
+		if !ok {
+			l.finish(http.StatusTooManyRequests)
+			return
+		}
+		defer leave()
+		<-h.sem
+		general = false
+		// Não há pedido inicial: desde o primeiro byte só se lê a sala.
+		sc.MaxMessage = roomChunk + 1
+		name := rooms[which]
+		h.meet(ctx, cancel, l, name, h.roomLabel(name), roleDial, ip, h.cfg.DialWait)
+		return
+	}
 	sc.MaxMessage = h.tunnelMaxMessage()
 	t := &tunServer{h: h, ctx: ctx, cancel: cancel, end: end, sc: sc, raw: raw, up: r}
 	first, charged, err := t.read(true)
@@ -231,7 +253,7 @@ func (h *Hub) serveTunnel(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case head.Method == tunnelRoomMethod:
 		h.tunBudget.give(charged)
-		h.tunnelRoom(ctx, cancel, end, raw, sc, head, len(body), ip)
+		h.tunnelRoom(ctx, cancel, end, raw, sc, head, body, ip)
 	case memMethod(head.Method) && head.Status == 0:
 		t.loop(head, body, charged)
 	default:

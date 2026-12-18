@@ -85,7 +85,17 @@ func Decode(p []byte) (Head, []byte, error) {
 // Key é a chave do túnel de quem tem o token do relay: HKDF-SHA256 do
 // token, só para este uso.
 func Key(token string) []byte {
-	k, err := hkdf.Key(sha256.New, []byte(token), nil, "controller/mem-tunnel/v1", 32)
+	return deriveKey(token, "controller/mem-tunnel/v1")
+}
+
+// GuestKey deriva a chave do túnel do texto base64url do segredo do link.
+// O canal interno com o hub usa secure.DeriveShareKey e exige a password.
+func GuestKey(secret string) []byte {
+	return deriveKey(secret, "controller/guest-tunnel/v1")
+}
+
+func deriveKey(secret, info string) []byte {
+	k, err := hkdf.Key(sha256.New, []byte(secret), nil, info, 32)
 	if err != nil {
 		panic(err) // só com um tamanho impossível
 	}

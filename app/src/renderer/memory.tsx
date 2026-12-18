@@ -566,6 +566,8 @@ function Review(props: {
 }) {
   const [editing, setEditing] = useState<string | null>(null);
   const [showDiff, setShowDiff] = useState<string | null>(null);
+  // O Electron não tem window.prompt: o motivo pede-se na própria proposta.
+  const [rejecting, setRejecting] = useState<{ id: string; why: string } | null>(null);
   const [current, setCurrent] = useState<Record<string, MemNote | null>>({});
   const scopes = [{ value: '', label: 'Empresa' }, ...props.projects.map((p) => ({ value: p.id, label: p.name }))];
   const batch = props.pending.filter(p => !p.flags?.includes('guest') && !p.flags?.includes('connector'));
@@ -678,21 +680,39 @@ function Review(props: {
                       Editar
                     </button>
                   )}
-                  <button
-                    className="secondary"
-                    disabled={props.busy}
-                    onClick={() => {
-                      const why = window.prompt('Porque não? (opcional)', '');
-                      if (why === null) return;
-                      void props.act(() => props.client.call('memory.review.reject', { id: p.id, why }));
-                    }}
-                  >
+                  <button className="secondary" disabled={props.busy} onClick={() => setRejecting({ id: p.id, why: '' })}>
                     Rejeitar
                   </button>
                   <button disabled={props.busy} onClick={() => void props.act(() => props.client.call('memory.review.accept', { id: p.id }))}>
                     Aceitar
                   </button>
                 </div>
+                {rejecting?.id === p.id && (
+                  <form
+                    className="actions mem-ask"
+                    onSubmit={(ev) => {
+                      ev.preventDefault();
+                      const why = rejecting.why.trim();
+                      void props.act(async () => {
+                        await props.client.call('memory.review.reject', { id: p.id, why });
+                        setRejecting(null);
+                      });
+                    }}
+                  >
+                    <input
+                      autoFocus
+                      placeholder="Porque não? (opcional)"
+                      value={rejecting.why}
+                      onChange={(ev) => setRejecting({ id: p.id, why: ev.target.value })}
+                    />
+                    <button type="button" className="secondary" onClick={() => setRejecting(null)}>
+                      Cancelar
+                    </button>
+                    <button type="submit" disabled={props.busy}>
+                      Rejeitar
+                    </button>
+                  </form>
+                )}
               </>
             )}
           </div>
@@ -773,24 +793,22 @@ function Trash(props: {
 }) {
   const [entries, setEntries] = useState<MemEntry[] | null>(null);
   const [open, setOpen] = useState<string | null>(null);
+  // Nome ocupado: o novo nome pede-se na própria entrada (o Electron não tem window.prompt).
+  const [renaming, setRenaming] = useState<{ id: string; taken: string; name: string } | null>(null);
   useEffect(() => {
     props.client
       .call<MemEntry[]>('memory.trash')
       .then((es) => setEntries(es ?? []))
       .catch(props.fail);
   }, []);
-  async function restore(e: MemEntry) {
-    let name = '';
-    for (;;) {
-      try {
-        await props.client.call('memory.restore', { id: e.id, name });
-        return;
-      } catch (err) {
-        if (!/já existe/.test(errText(err))) throw err;
-        const n = window.prompt(`Já há uma nota «${name || e.name}» em ${props.scopeLabel(e.scope)}. Recuperar com outro nome:`, (name || e.name) + '-antiga');
-        if (!n) return;
-        name = n.trim().toLowerCase();
-      }
+  async function restore(e: MemEntry, name = '') {
+    try {
+      await props.client.call('memory.restore', { id: e.id, name });
+      setRenaming(null);
+    } catch (err) {
+      if (!/já existe/.test(errText(err))) throw err;
+      const taken = name || e.name;
+      setRenaming({ id: e.id, taken, name: taken + '-antiga' });
     }
   }
   return (
@@ -828,6 +846,27 @@ function Trash(props: {
                 <div className="mem-body">
                   <Markdown text={e.prev?.body ?? ''} />
                 </div>
+              )}
+              {renaming?.id === e.id && (
+                <form
+                  className="actions mem-ask"
+                  onSubmit={(ev) => {
+                    ev.preventDefault();
+                    const name = renaming.name.trim().toLowerCase();
+                    if (name) void props.act(() => restore(e, name));
+                  }}
+                >
+                  <span className="muted">
+                    Já há uma nota «{renaming.taken}» em {props.scopeLabel(e.scope)}. Recuperar com outro nome:
+                  </span>
+                  <input autoFocus value={renaming.name} onChange={(ev) => setRenaming({ ...renaming, name: ev.target.value })} />
+                  <button type="button" className="secondary" onClick={() => setRenaming(null)}>
+                    Cancelar
+                  </button>
+                  <button type="submit" disabled={props.busy || !renaming.name.trim()}>
+                    Recuperar
+                  </button>
+                </form>
               )}
             </div>
           ))}

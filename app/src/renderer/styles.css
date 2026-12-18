@@ -2525,3 +2525,7 @@ label.mem-row:hover {
 .review-btn .state {
   margin-left: 6px;
 }
+
+/* Perguntas na própria página (o Electron não tem window.prompt). */
+.mem-ask { margin-top: 8px; flex-wrap: wrap; }
+.mem-ask input { flex: 1; min-width: 180px; }

@@ -679,6 +679,31 @@ test('Por rever distingue as propostas com fontes e só conta as elegíveis para
   assert.ok(calls.includes('memory.review.acceptAll'));
 });
 
+test('Rejeitar pede o motivo na própria proposta (o Electron não tem window.prompt)', async t => {
+  const params = [];
+  const proposal = { id: 'r1', action: 'create', scope: {}, origin: { author: 'claude' }, created: ext.checked, note };
+  const { dom } = await mount(t, {
+    'memory.review.list': () => params.length ? [] : [proposal],
+    'memory.review.reject': p => { params.push(p); return {}; },
+  });
+  await click(dom, 'Ver «Por rever»');
+  const card = () => dom.find('DIV').find(n => n.attrs.class === 'task');
+  const [open] = card().find('BUTTON').filter(b => b.textContent === 'Rejeitar');
+  await act(async () => { Simulate.click(open); });
+  const form = card().find('FORM')[0];
+  assert.ok(form, 'campo do motivo');
+  // Cancelar fecha sem pedir nada ao hub.
+  await act(async () => { Simulate.click(form.button('Cancelar')); });
+  assert.equal(card().find('FORM').length, 0);
+  assert.equal(params.length, 0);
+  await act(async () => { Simulate.click(card().find('BUTTON').find(b => b.textContent === 'Rejeitar')); });
+  const input = card().find('FORM')[0].find('INPUT')[0];
+  act(() => { input.value = '  não serve  '; Simulate.change(input); });
+  await act(async () => { Simulate.submit(card().find('FORM')[0]); });
+  assert.deepEqual(params, [{ id: 'r1', why: 'não serve' }]);
+  assert.match(dom.textContent, /Nada à espera/);
+});
+
 test('Aprovação automática respeita as capacidades e muda cada opção em separado', async t => {
   const connector = 'Aceitar sozinho o que vem de conversas que leram memória externa';
   const extract = 'Aceitar sozinho o que a memória automática propõe';

@@ -20,8 +20,14 @@ import (
 // cabeçalho, e atrasa o resto: o prazo passa com o registo por acabar.
 type slowConn struct {
 	net.Conn
-	n      atomic.Int32
-	slowAt int32
+	n         atomic.Int32
+	slowAt    int32
+	closeWait time.Duration // Close demora tanto (um fecho limpo lento)
+}
+
+func (c *slowConn) Close() error {
+	time.Sleep(c.closeWait)
+	return c.Conn.Close()
 }
 
 func (c *slowConn) Write(p []byte) (int, error) {
@@ -161,6 +167,7 @@ func TestConnEOF(t *testing.T) {
 // chega a sair), e um erro de escrita guardado ganha ao fecho.
 func TestConnWriteAfterClose(t *testing.T) {
 	a, b, _ := pair(t, 0)
+	a.raw.(*slowConn).closeWait = 300 * time.Millisecond // a escrita não pode contar com o fecho por baixo
 	a.Close()
 	if n, err := a.Write([]byte("tarde")); n != 0 || !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("escrita depois do fecho: %d %v", n, err)
@@ -207,6 +214,26 @@ func TestConnErrorsClean(t *testing.T) {
 		if got := clean(c.in); got != c.want {
 			t.Fatalf("clean(%v) = %v; quero %v", c.in, got, c.want)
 		}
+	}
+}
+
+// TestConnReadDeadlinePassed: um prazo de leitura que já passou ganha aos
+// dados que já chegaram (como no TCP); tirá-lo dá-os.
+func TestConnReadDeadlinePassed(t *testing.T) {
+	a, b, _ := pair(t, 0)
+	go a.Write([]byte("abc"))
+	one := make([]byte, 1)
+	if _, err := io.ReadFull(b, one); err != nil {
+		t.Fatal(err)
+	}
+	b.SetReadDeadline(time.Now().Add(-time.Second))
+	if _, err := b.Read(one); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("prazo passado com dados à espera: %v", err)
+	}
+	b.SetReadDeadline(time.Time{})
+	rest := make([]byte, 2)
+	if _, err := io.ReadFull(b, rest); err != nil || string(rest) != "bc" {
+		t.Fatalf("%q %v", rest, err)
 	}
 }
 

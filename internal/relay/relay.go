@@ -205,7 +205,7 @@ func Dial(ctx context.Context, o Options) (net.Conn, error) {
 
 // pinger mantém a ligação viva através de NAT e proxies, e deteta a morte da
 // outra ponta. Precisa de haver sempre uma leitura em curso para ver os pongs.
-func pinger(ctx context.Context, ws *websocket.Conn, cancel context.CancelFunc) {
+func pinger(ctx context.Context, ws *websocket.Conn, cut func()) {
 	t := time.NewTicker(pingEvery)
 	defer t.Stop()
 	for {
@@ -217,8 +217,7 @@ func pinger(ctx context.Context, ws *websocket.Conn, cancel context.CancelFunc) 
 			err := ws.Ping(pctx)
 			c()
 			if err != nil {
-				cancel()
-				ws.CloseNow()
+				cut() // corta por baixo: um fecho da biblioteca a meio também se solta
 				return
 			}
 		}

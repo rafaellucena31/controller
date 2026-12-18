@@ -280,6 +280,9 @@ func readRecord(r io.Reader) ([]byte, error) {
 	}
 	buf := make([]byte, binary.BigEndian.Uint16(hdr[:]))
 	if _, err := io.ReadFull(r, buf); err != nil {
+		if err == io.EOF {
+			err = io.ErrUnexpectedEOF // o fim depois do cabeçalho de um registo não é um fim
+		}
 		return nil, err
 	}
 	return buf, nil

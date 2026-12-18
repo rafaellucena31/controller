@@ -42,6 +42,9 @@ func TestAuthGateBegin(t *testing.T) {
 			got <- end
 		}()
 	}
+	for waiting.Load() != 5 { // todos a caminho da vez
+		time.Sleep(time.Millisecond)
+	}
 	time.Sleep(100 * time.Millisecond)
 	if len(got) != 0 {
 		t.Fatal("outra tentativa começou antes de a primeira acabar")
@@ -150,8 +153,9 @@ func TestBadHandshakeNoWait(t *testing.T) {
 }
 
 // TestMemClientRetire: um token novo para o mesmo relay, a meio da
-// abertura de um túnel com o antigo, não fica à espera dela; o túnel
-// aberto depois não fica instalado no cliente antigo (é fechado).
+// abertura de um túnel com o antigo, não fica à espera dela e cancela-a:
+// quem esperava por ela recebe logo «a configuração mudou», e o cliente
+// antigo não volta a ligar.
 func TestMemClientRetire(t *testing.T) {
 	release := make(chan struct{})
 	closed := make(chan struct{})
@@ -183,21 +187,22 @@ func TestMemClientRetire(t *testing.T) {
 	if d := time.Since(start); d > time.Second {
 		t.Fatalf("o token novo esperou pela abertura antiga (%s)", d)
 	}
-	close(release)
-	if err := <-res; !errors.Is(err, errClientRetired) {
-		t.Fatalf("pedido no cliente retirado: %v", err)
+	select {
+	case err := <-res: // antes de o relay responder: a abertura foi cancelada
+		if !errors.Is(err, errClientRetired) {
+			t.Fatalf("pedido no cliente retirado: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("a abertura antiga não foi cancelada")
 	}
+	close(release)
 	old.mu.Lock()
 	tun := old.tun
 	old.mu.Unlock()
 	if tun != nil {
 		t.Fatal("o túnel antigo ficou instalado")
 	}
-	select {
-	case <-closed:
-	case <-time.After(5 * time.Second):
-		t.Fatal("o túnel antigo ficou aberto")
-	}
+	var _ = closed
 	if _, err := old.Caps(context.Background()); !errors.Is(err, errClientRetired) || n.Load() != 1 {
 		t.Fatalf("depois: %v, %d ligações ao relay (quero 1: o retirado não volta a ligar)", err, n.Load())
 	}
@@ -248,10 +253,11 @@ func TestMemTunSlots(t *testing.T) {
 // fakeLink é uma ponta de sala falsa: lê de in (fechado: EOF), guarda o
 // que lhe escrevem, e ready espera por gate (se houver).
 type fakeLink struct {
-	in   chan []byte
-	gate chan struct{}
-	mu   sync.Mutex
-	got  [][]byte
+	in      chan []byte
+	gate    chan struct{}
+	mu      sync.Mutex
+	got     [][]byte
+	dropped atomic.Bool // fechada com «a outra caiu»
 }
 
 func (l *fakeLink) read(ctx context.Context) ([]byte, error) {
@@ -287,6 +293,7 @@ func (l *fakeLink) ready(ctx context.Context) error {
 func (l *fakeLink) refuse(context.Context, bool) {}
 func (l *fakeLink) ping(context.Context) error   { return nil }
 func (l *fakeLink) close()                       {}
+func (l *fakeLink) drop()                        { l.dropped.Store(true) }
 func (l *fakeLink) closeNow()                    {}
 
 func (l *fakeLink) received() [][]byte {
@@ -341,6 +348,14 @@ func TestPumpKeepsQueue(t *testing.T) {
 	}
 	if got := b.received(); len(got) != 1 || string(got[0]) != "últimas palavras" {
 		t.Fatalf("b recebeu %q", got)
+	}
+	if b.dropped.Load() {
+		t.Fatal("a fechou limpo, mas b soube de uma queda")
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.rooms) != 0 {
+		t.Fatal("a sala ficou no mapa")
 	}
 }
 

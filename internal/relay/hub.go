@@ -3,10 +3,13 @@ package relay
 import (
 	"context"
 	"crypto/subtle"
+	"io"
 	"log"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -15,6 +18,10 @@ import (
 // statusNoListener é o código de fecho enviado a um iniciador quando ninguém
 // aparece na sala dentro do prazo.
 const statusNoListener websocket.StatusCode = 4404
+
+// statusPeerDropped fecha uma ponta cuja outra caiu (não acabou com o fecho
+// limpo): quem lê fica a saber que a sessão não chegou ao fim.
+const statusPeerDropped websocket.StatusCode = 4502
 
 // HubConfig define os limites do servidor de relay.
 type HubConfig struct {
@@ -127,6 +134,7 @@ type peer struct {
 	ready   chan struct{} // fechado depois de "ready" ser enviado a esta ponta
 	drained chan struct{} // fechado quando a outra ponta acabou de lhe escrever e a fechou
 	other   *peer
+	ended   atomic.Bool // a leitura acabou com o fecho limpo da ponta (escrito antes de fechar in)
 }
 
 // NewHub cria o servidor de relay.
@@ -201,6 +209,9 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // attend põe uma ligação já autorizada na sala, espera pela outra ponta e
 // copia bytes até uma delas sair. label é o nome da sala no log.
 func (h *Hub) attend(w http.ResponseWriter, r *http.Request, name, label, role, ip string, dialWait time.Duration) {
+	if !beforeUpgrade(w, r, 30*time.Second) {
+		return
+	}
 	end, err := acceptWS(w, r)
 	if err != nil {
 		return
@@ -213,12 +224,13 @@ func (h *Hub) attend(w http.ResponseWriter, r *http.Request, name, label, role, 
 // peerLink é o transporte de uma ponta: o WebSocket do caminho antigo
 // (wsLink), ou o túnel cifrado (tunLink, em roomtunnel.go).
 type peerLink interface {
-	read(ctx context.Context) ([]byte, error)  // a próxima mensagem de dados
+	read(ctx context.Context) ([]byte, error)  // a próxima mensagem de dados; io.EOF só no fecho limpo da ponta
 	write(ctx context.Context, b []byte) error // uma mensagem de dados
 	ready(ctx context.Context) error           // diz à ponta que foi emparelhada
 	refuse(ctx context.Context, full bool)     // sala cheia, ou ninguém à escuta
 	ping(ctx context.Context) error
 	close()    // fecho limpo: o que já foi escrito chega lá (com prazo)
+	drop()     // como close, mas diz à ponta que a outra caiu (não acabou)
 	closeNow() // corta já
 }
 
@@ -233,6 +245,9 @@ func (l wsLink) read(ctx context.Context) ([]byte, error) {
 	for {
 		typ, data, err := l.ws.Read(ctx)
 		if err != nil {
+			if s := websocket.CloseStatus(err); s == websocket.StatusNormalClosure || s == websocket.StatusGoingAway {
+				return nil, io.EOF
+			}
 			return nil, err
 		}
 		if typ == websocket.MessageBinary {
@@ -268,6 +283,7 @@ func (l wsLink) refuse(ctx context.Context, full bool) {
 
 func (l wsLink) ping(ctx context.Context) error { return l.ws.Ping(ctx) }
 func (l wsLink) close()                         { l.end.close(websocket.StatusNormalClosure) }
+func (l wsLink) drop()                          { l.end.close(statusPeerDropped) }
 func (l wsLink) closeNow()                      { l.end.closeNow() }
 
 // meet põe uma ponta já autorizada na sala, espera pela outra e copia as
@@ -323,8 +339,14 @@ func (h *Hub) meet(ctx context.Context, cancel context.CancelFunc, l peerLink, n
 		n = p.pumpTo(q)
 	}
 	// Quando uma ponta termina, a outra é fechada: com o fecho limpo, para
-	// o que já lhe foi escrito (as escritas são síncronas) lá chegar.
-	q.link.close()
+	// o que já lhe foi escrito (as escritas são síncronas) lá chegar. Se esta
+	// ponta não acabou com o seu fecho limpo (caiu, mandou lixo, não recebeu
+	// o aviso), a outra fica a saber que a sessão não acabou bem.
+	if err == nil && p.ended.Load() {
+		q.link.close()
+	} else {
+		q.link.drop()
+	}
 	q.cancel()
 	close(q.drained)
 	if err == nil && role == roleDial {
@@ -343,6 +365,7 @@ func (p *peer) readLoop() {
 	for {
 		data, err := p.link.read(p.ctx)
 		if err != nil {
+			p.ended.Store(err == io.EOF) // um ctx cancelado dá outro erro, nunca io.EOF
 			return
 		}
 		select {
@@ -414,6 +437,7 @@ func (h *Hub) join(p *peer) bool {
 	}
 	for len(*theirs) > 0 {
 		q := (*theirs)[0]
+		(*theirs)[0] = nil // o array por baixo não guarda a ponta
 		*theirs = (*theirs)[1:]
 		if q.ctx.Err() != nil {
 			continue // já morreu enquanto esperava
@@ -421,6 +445,9 @@ func (h *Hub) join(p *peer) bool {
 		p.other, q.other = q, p
 		close(p.matched)
 		close(q.matched)
+		if len(r.listeners) == 0 && len(r.dialers) == 0 {
+			delete(h.rooms, p.room)
+		}
 		return true
 	}
 	if len(*mine) >= h.cfg.MaxWaiting {
@@ -450,7 +477,7 @@ func (h *Hub) leave(p *peer) bool {
 	}
 	for i, q := range *list {
 		if q == p {
-			*list = append((*list)[:i], (*list)[i+1:]...)
+			*list = slices.Delete(*list, i, i+1) // limpa a última posição
 			break
 		}
 	}

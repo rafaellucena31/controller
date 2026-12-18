@@ -164,4 +164,10 @@ func TestEOFMidMessage(t *testing.T) {
 	if _, err := s2.ReadMessage(); err != io.EOF {
 		t.Fatalf("fim entre mensagens: %v", err)
 	}
+	// Só o cabeçalho de um registo, e o fim.
+	c3, s3, _, _ := pair(t, "uma-password-longa", "uma-password-longa")
+	go func() { c3.raw.Write([]byte{0, 40}); c3.raw.Close() }()
+	if _, err := s3.ReadMessage(); err != io.ErrUnexpectedEOF {
+		t.Fatalf("fim depois do cabeçalho: %v", err)
+	}
 }

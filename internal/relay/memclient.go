@@ -74,7 +74,7 @@ type MemClient struct {
 
 	idle  time.Duration // fecha o túnel parado há tanto tempo
 	wto   time.Duration // prazo de uma escrita no túnel
-	gate  *authGate     // as recusas da chave, partilhadas com as salas
+	pin   string        // a porta das recusas é procurada a cada abertura (gateFor)
 	relay string        // base e pin: os clientes do mesmo relay com outro token saem
 
 	mu      sync.Mutex
@@ -138,7 +138,7 @@ func MemClientFor(relay, pin, token string) (*MemClient, error) {
 	tr := pinnedTransport(pin)
 	tr.ResponseHeaderTimeout = 30 * time.Second
 	c := &MemClient{base: base, ws: ws, psk: psk, hc: &http.Client{Transport: tr}, idle: memTunIdle,
-		wto: memTunWriteTimeout, gate: gateFor(ws, pin, psk), relay: relayID}
+		wto: memTunWriteTimeout, pin: pin, relay: relayID}
 	memClients[key] = c
 	memClientsMu.Unlock()
 	for _, o := range old {
@@ -157,6 +157,9 @@ func (c *MemClient) retire() {
 	c.retired = true
 	t := c.tun
 	c.tun = nil
+	if d := c.dialing; d != nil {
+		d.cancel() // a abertura em curso desiste (também à espera da vez)
+	}
 	c.mu.Unlock()
 	if t != nil {
 		t.closeIdle()
@@ -298,9 +301,10 @@ func (c *MemClient) netErr(err error) error {
 // memDialWait é a vez de quem abre um túnel: os outros esperam pelo
 // resultado e ficam com ele.
 type memDialWait struct {
-	done chan struct{}
-	t    *memTun
-	err  error
+	done   chan struct{}
+	cancel context.CancelFunc // retire desiste da abertura
+	t      *memTun
+	err    error
 }
 
 // tunnel devolve um túnel aberto, já com o pedido contado (inflight). Só
@@ -324,13 +328,14 @@ func (c *MemClient) tunnel(ctx context.Context) (*memTun, error) {
 		}
 		d := c.dialing
 		if d == nil {
-			if w := c.gate.wait(); w > 0 {
+			if w := c.gate().wait(); w > 0 {
 				c.mu.Unlock()
 				return nil, &gateWaitError{w}
 			}
-			d = &memDialWait{done: make(chan struct{})}
+			dctx, cancel := context.WithTimeout(context.Background(), memDialTimeout)
+			d = &memDialWait{done: make(chan struct{}), cancel: cancel}
 			c.dialing = d
-			go c.dialShared(d)
+			go c.dialShared(dctx, d)
 		}
 		c.mu.Unlock()
 		select {
@@ -347,11 +352,10 @@ func (c *MemClient) tunnel(ctx context.Context) (*memTun, error) {
 
 // dialShared abre o túnel de uma abertura partilhada, na vez da porta do
 // relay (ver authGate).
-func (c *MemClient) dialShared(d *memDialWait) {
-	ctx, cancel := context.WithTimeout(context.Background(), memDialTimeout)
-	defer cancel()
+func (c *MemClient) dialShared(ctx context.Context, d *memDialWait) {
+	defer d.cancel()
 	var t *memTun
-	end, err := c.gate.begin(ctx)
+	end, err := c.gate().begin(ctx)
 	if err == nil {
 		t, err = c.dial(ctx)
 		switch {
@@ -367,9 +371,11 @@ func (c *MemClient) dialShared(d *memDialWait) {
 	}
 	c.mu.Lock()
 	c.dialing = nil
-	if err == nil && c.retired {
-		t.closeIdle() // o cliente saiu da lista durante a abertura
-		t, err = nil, errClientRetired
+	var stale *memTun
+	if c.retired {
+		// O cliente saiu da lista durante a abertura (que retire cancelou):
+		// o túnel, se abriu, não fica, e o resultado é sempre este.
+		stale, t, err = t, nil, errClientRetired
 	}
 	if err == nil {
 		c.tun = t
@@ -377,7 +383,14 @@ func (c *MemClient) dialShared(d *memDialWait) {
 	d.t, d.err = t, err
 	c.mu.Unlock()
 	close(d.done)
+	if stale != nil {
+		stale.closeIdle() // fora do mutex: fechar pode demorar
+	}
 }
+
+// gate é a porta das recusas da chave deste relay (partilhada com as
+// salas). Procurada a cada abertura: nunca fica uma cópia antiga.
+func (c *MemClient) gate() *authGate { return gateFor(c.ws, c.pin, c.psk) }
 
 // dial abre um túnel (sem pedidos contados).
 func (c *MemClient) dial(ctx context.Context) (*memTun, error) {
@@ -391,8 +404,10 @@ func (c *MemClient) dial(ctx context.Context) (*memTun, error) {
 			return nil, fmt.Errorf("relay %s: demasiadas tentativas ou ligações; tente mais tarde", c.base)
 		case errors.As(err, &se):
 			return nil, fmt.Errorf("%w: HTTP %d no túnel", ErrForeign, se.status)
-		case errors.Is(err, ErrTunnelAuth), ctx.Err() != nil:
+		case errors.Is(err, ErrTunnelAuth):
 			return nil, err
+		case ctx.Err() != nil:
+			return nil, c.netErr(ctx.Err()) // nunca o erro de fora (pode ter texto de quem está no caminho)
 		}
 		return nil, c.netErr(err)
 	}

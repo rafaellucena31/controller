@@ -68,7 +68,9 @@ func tunnelErr(err error) error {
 	var se *tunnelStatusError
 	var ne net.Error
 	switch {
-	case errors.Is(err, context.Canceled), errors.Is(err, ErrTunnelAuth), errors.Is(err, errTunnelDropped),
+	case errors.Is(err, context.Canceled):
+		return context.Canceled
+	case errors.Is(err, ErrTunnelAuth), errors.Is(err, errTunnelDropped),
 		errors.Is(err, errTunnelIdle), errors.Is(err, errTunnelNet), errors.Is(err, errTunnelTimeout),
 		errors.Is(err, errTunnelBadHandshake), errors.Is(err, errClientRetired):
 		return err
@@ -105,6 +107,10 @@ func (r *tunRaw) abort() {
 	r.end.closeNow()
 	r.cancel()
 }
+
+// Abort corta já (tunnelwire.Conn usa-o depois de uma escrita falhada: o
+// canal ficou a meio de uma mensagem, e o fecho limpo já não serve).
+func (r *tunRaw) Abort() { r.abort() }
 
 // abortConn corta uma ligação já (tunRaw), ou fecha-a (as outras).
 func abortConn(c net.Conn) {
@@ -164,9 +170,10 @@ func openTunnel(ctx context.Context, u string, hc *http.Client, psk []byte) (*se
 		return nil, nil, err
 	}
 	life, cancel := context.WithCancel(context.Background())
-	raw := &tunRaw{Conn: websocket.NetConn(life, ws, websocket.MessageBinary), end: wsEnd{ws: ws, conn: under()}, cancel: cancel}
+	end := wsEnd{ws: ws, conn: under()}
+	raw := &tunRaw{Conn: end.hard(websocket.NetConn(life, ws, websocket.MessageBinary)), end: end, cancel: cancel}
 	ws.SetReadLimit(maxFrame) // depois do NetConn, que o tira
-	go pinger(life, ws, cancel)
+	go pinger(life, ws, raw.abort)
 	dl := time.Now().Add(tunnelHandshake)
 	if d, ok := ctx.Deadline(); ok && d.Before(dl) {
 		dl = d
@@ -300,7 +307,9 @@ func connect(ctx context.Context, o Options, role string) (net.Conn, error) {
 	default:
 		err = fmt.Errorf("relay: o relay recusou a sala (%d)", head.Status)
 	}
+	stop = context.AfterFunc(ctx, func() { abortConn(raw) }) // o fecho limpo não passa do prazo de quem chamou
 	raw.Close()
+	stop()
 	return nil, err
 }
 
@@ -387,4 +396,5 @@ func (l *tunLink) refuse(_ context.Context, full bool) {
 
 func (l *tunLink) ping(ctx context.Context) error { return l.end.ws.Ping(ctx) }
 func (l *tunLink) close()                         { l.end.close(websocket.StatusNormalClosure) }
+func (l *tunLink) drop()                          { l.end.close(statusPeerDropped) }
 func (l *tunLink) closeNow()                      { l.end.closeNow() }

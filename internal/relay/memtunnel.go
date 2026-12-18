@@ -37,7 +37,10 @@ const (
 	tunnelIdle      = 3 * time.Minute    // prazo de cada pacote, e o de um túnel parado
 	tunnelParallel  = 4                  // pedidos tratados ao mesmo tempo, por túnel
 	tunnelMaxHead   = tunnelwire.MaxHead // cabeçalho de um pacote
-	tunnelSlack     = 1 << 20            // folga do pacote sobre o maior corpo
+	// tunnelSmallAnswer é o maior corpo de resposta de um pedido que muda o
+	// estado (POST, PUT, DELETE): fica fora do orçamento.
+	tunnelSmallAnswer = 64 << 10
+	tunnelSlack       = 1 << 20 // folga do pacote sobre o maior corpo
 )
 
 type tunnelHead = tunnelwire.Head
@@ -173,6 +176,9 @@ func (b *tunBudget) inUse() int64 {
 // fim normal fecha o WebSocket com o fecho limpo: o que foi escrito chega à
 // outra ponta antes do fecho.
 func (h *Hub) serveTunnel(w http.ResponseWriter, r *http.Request) {
+	if !beforeUpgrade(w, r, h.cfg.handshake) {
+		return
+	}
 	ip := h.clientIP(r)
 	if h.fails.locked(ip) {
 		http.Error(w, "bloqueado", http.StatusTooManyRequests)
@@ -190,7 +196,7 @@ func (h *Hub) serveTunnel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	raw := websocket.NetConn(ctx, end.ws, websocket.MessageBinary)
+	raw := end.hard(websocket.NetConn(ctx, end.ws, websocket.MessageBinary))
 	end.ws.SetReadLimit(maxFrame) // depois do NetConn, que o tira
 	// No fim, tudo o que tinha de sair já saiu (e com o fecho limpo).
 	defer func() { cancel(); end.closeNow() }()
@@ -402,9 +408,13 @@ func (h *Hub) tunnelServe(ctx context.Context, up *http.Request, head tunnelHead
 	// e podem virar «ocupado»: as dos outros são pequenas, e o pedido já
 	// pode ter mudado o estado (um registo, um commit) quando a resposta é
 	// escrita; trocá-la por «ocupado» diria ao hub que nada aconteceu.
+	// Essas respostas ficam fora do orçamento, mas com um limite próprio e
+	// pequeno (são confirmações em JSON).
 	var budget *tunBudget
 	if head.Method == http.MethodGet || head.Method == http.MethodHead {
 		budget = h.tunBudget
+	} else {
+		limit = min(limit, tunnelSmallAnswer)
 	}
 	w := &tunnelWriter{header: http.Header{}, limit: limit, budget: budget}
 	if !strings.HasPrefix(head.Path, "/") {

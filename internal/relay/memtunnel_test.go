@@ -211,9 +211,10 @@ func TestTunnelWrongToken(t *testing.T) {
 	old := authBackoff.Load()
 	authBackoff.Store(0)
 	defer authBackoff.Store(old)
-	bad.gate.mu.Lock()
-	bad.gate.until = time.Time{} // a espera já passou
-	bad.gate.mu.Unlock()
+	g := bad.gate()
+	g.mu.Lock()
+	g.until = time.Time{} // a espera já passou
+	g.mu.Unlock()
 	if _, err := bad.Caps(ctx); !errors.Is(err, ErrTunnelAuth) {
 		t.Fatalf("token errado, 2ª vez: %v", err)
 	}

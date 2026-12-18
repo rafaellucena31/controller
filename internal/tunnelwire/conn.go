@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rafaellucena31/controller/internal/secure"
@@ -39,6 +40,7 @@ type Conn struct {
 
 	wmu  sync.Mutex
 	werr error
+	wdl  atomic.Int64 // o prazo de escrita (UnixNano; 0: nenhum)
 }
 
 // NewConn cria a ligação de uma sala sobre sc; raw é a ligação por baixo do
@@ -73,6 +75,11 @@ func (c *Conn) reader() {
 func (c *Conn) Read(p []byte) (int, error) {
 	c.rmu.Lock()
 	defer c.rmu.Unlock()
+	select {
+	case <-c.rdl.wait(): // um prazo que já passou ganha aos dados à espera (como no TCP)
+		return 0, os.ErrDeadlineExceeded
+	default:
+	}
 	if len(c.buf) == 0 {
 		select {
 		case <-c.quit:
@@ -110,14 +117,29 @@ func (c *Conn) Write(p []byte) (int, error) {
 	for len(p) > 0 {
 		k := min(len(p), Chunk)
 		if err := c.sc.WriteMessage(p[:k]); err != nil {
-			c.werr = clean(err)
-			go c.raw.Close() // a leitura acaba com o que já chegou
+			c.werr = c.writeErr(err)
+			// O canal ficou a meio de uma mensagem: corta já (o fecho limpo
+			// já não serve). A leitura dá o que já tinha lido e depois o fim.
+			if a, ok := c.raw.(interface{ Abort() }); ok {
+				go a.Abort()
+			} else {
+				go c.raw.Close()
+			}
 			return n, c.werr
 		}
 		n += k
 		p = p[k:]
 	}
 	return n, nil
+}
+
+// writeErr é o erro de uma escrita: o prazo, se já passou (o WebSocket por
+// baixo dá-o como um cancelamento), ou a categoria do erro.
+func (c *Conn) writeErr(err error) error {
+	if d := c.wdl.Load(); d != 0 && time.Now().UnixNano() >= d {
+		return os.ErrDeadlineExceeded
+	}
+	return clean(err)
 }
 
 // Close fecha a ligação (o fecho por baixo pode demorar: não espera por ele).
@@ -134,10 +156,17 @@ func (c *Conn) RemoteAddr() net.Addr { return c.name }
 
 func (c *Conn) SetDeadline(t time.Time) error {
 	c.rdl.set(t)
+	return c.SetWriteDeadline(t)
+}
+func (c *Conn) SetReadDeadline(t time.Time) error { c.rdl.set(t); return nil }
+func (c *Conn) SetWriteDeadline(t time.Time) error {
+	var d int64
+	if !t.IsZero() {
+		d = t.UnixNano()
+	}
+	c.wdl.Store(d)
 	return c.raw.SetWriteDeadline(t)
 }
-func (c *Conn) SetReadDeadline(t time.Time) error  { c.rdl.set(t); return nil }
-func (c *Conn) SetWriteDeadline(t time.Time) error { return c.raw.SetWriteDeadline(t) }
 
 // ErrDropped: a ligação à sala caiu (o texto de quem está no caminho, como
 // a razão de um fecho, não passa para os erros).

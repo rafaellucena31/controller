@@ -96,9 +96,9 @@ type External struct {
 	Gen       string       `json:"gen,omitempty"`
 	MirrorSeq uint64       `json:"mirror_seq,omitempty"`
 	Mirror    []ExtProject `json:"mirror,omitempty"`
-	Synced  time.Time    `json:"synced,omitzero"`  // quando a geração em uso ficou atualizada
-	Checked time.Time    `json:"checked,omitzero"` // a última resposta válida do relay
-	Error   string       `json:"error,omitempty"`  // o último erro, para a app
+	Synced    time.Time    `json:"synced,omitzero"`  // quando a geração em uso ficou atualizada
+	Checked   time.Time    `json:"checked,omitzero"` // a última resposta válida do relay
+	Error     string       `json:"error,omitempty"`  // o último erro, para a app
 
 	// Frozen: o relay recusou (bad_token, revoked); a cópia fica como está.
 	Frozen   string    `json:"frozen,omitempty"`

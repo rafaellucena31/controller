@@ -538,7 +538,7 @@ type RemoteRequest struct {
 	Model   string `json:"model,omitempty"`
 	Effort  string `json:"effort,omitempty"`
 	Mode    string `json:"mode,omitempty"`
-	Scope   string `json:"scope,omitempty"` // bilhete do agent para as ferramentas, válido enquanto estiver ligado
+	Scope   string `json:"scope,omitempty"`  // bilhete do agent para as ferramentas, válido enquanto estiver ligado
 	Memory  string `json:"memory,omitempty"` // "read": a conversa só lê a memória
 }
 

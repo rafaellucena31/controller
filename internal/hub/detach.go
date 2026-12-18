@@ -52,13 +52,13 @@ type RunInfo struct {
 
 // turnRun é um pedido a correr (ou acabado há pouco) e os seus eventos.
 type turnRun struct {
-	mem      atomic.Pointer[memSession] // a memória do turno, para as mensagens a meio
+	mem atomic.Pointer[memSession] // a memória do turno, para as mensagens a meio
 	// early são as marcas de convidados que chegaram antes de a memória do
 	// turno existir: aplicam-se quando ela chega (setMem).
-	gmu    sync.Mutex
-	memSet bool
-	early  []guestMark
-	id       string                     // distingue este pedido do seguinte na mesma conversa
+	gmu      sync.Mutex
+	memSet   bool
+	early    []guestMark
+	id       string // distingue este pedido do seguinte na mesma conversa
 	session  string
 	instance string
 	project  string

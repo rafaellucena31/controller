@@ -216,7 +216,7 @@ controller-agent @a --delete-session <id>          # remove a conversa (não tem
 controller-agent @a --delete-project "Reporting"   # remove o projeto e as suas conversas
 ```
 
-Na rede local dispensa-se o relay: `controller-hub --listen 0.0.0.0:5600` e `controller-agent --hub <ip>:5600`.
+Na rede local dispensa-se o relay: `controller-hub --listen 0.0.0.0:5600` e `controller-agent --hub <ip>:5600`. Com `--mdns-name hub.local` o hub anuncia esse nome na rede local (mDNS) e os outros ligam a `hub.local:5600` sem saberem o IP: responde com o endereço da interface que está na rede de quem pergunta, por isso acompanha as mudanças de IP. O nome é uma só palavra seguida de `.local`. No Windows a firewall tem de deixar entrar UDP 5353 para o `controller-hub.exe` (e a porta do `--listen`); na própria máquina do hub o nome não resolve, usa-se `127.0.0.1`.
 
 **Convidado.** `controller-agent --guest "https://<relay>/#<segredo>" --guest-password-file <ficheiro> [--device <nome>] [--mode readonly|plan] [--timeout 10m] --chat "…"` entra num link de coworking como convidado (o mesmo caminho do browser: relay e canal cifrado com a password do link), envia a mensagem, espera pela resposta desse turno e escreve-a no stdout. Serve para testar o coworking de ponta a ponta sem browser; a password pode vir do stdin com `-`.
 

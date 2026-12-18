@@ -17,6 +17,7 @@ import (
 
 	"app/internal/config"
 	"app/internal/hub"
+	"app/internal/mdns"
 	"app/internal/memory"
 	"app/internal/protocol"
 	"app/internal/relay"
@@ -29,6 +30,8 @@ func main() {
 	pwFile := flag.String("password-file", "", "ficheiro com a password do link (alternativa a "+config.EnvPassword+"); use uma diferente da do controller")
 	stateDir := flag.String("state-dir", defaultStateDir(), "pasta do índice e dos projetos criados pelo agent")
 	listen := flag.String("listen", "", "também escuta neste endereço TCP, ex.: 127.0.0.1:5600 (para uso na rede local)")
+	mdnsName := flag.String("mdns-name", "", "com --listen: anuncia este nome na rede local (mDNS), ex.: hub.local, para os COMPILOT "+
+		"ligarem a <nome>:<porta> sem saberem o IP desta máquina")
 	relayURL := flag.String("relay", os.Getenv(relay.EnvURL), "aceita ligações por este relay, ex.: wss://relay.exemplo (ou "+relay.EnvURL+")")
 	relayRoom := flag.String("relay-room", envOr(relay.EnvRoom, "compilot"), "sala no relay (ou "+relay.EnvRoom+")")
 	relayTokenFile := flag.String("relay-token-file", "", "ficheiro com o token do relay (alternativa a "+relay.EnvToken+")")
@@ -275,6 +278,14 @@ func main() {
 		logger.Printf("AVISO: ferramentas embutidas do Claude ligadas (%s): quem tiver a password do link pode agir nesta máquina", *claudeTools)
 	}
 
+	if *mdnsName != "" {
+		if *listen == "" {
+			logger.Fatal("--mdns-name precisa de --listen: o nome serve para chegar ao hub pela rede local")
+		}
+		if _, err := mdns.Name(*mdnsName); err != nil {
+			logger.Fatal(err)
+		}
+	}
 	startShares := h.LoadCowork()
 	errc := make(chan error, 2)
 	if *listen != "" {
@@ -284,6 +295,14 @@ func main() {
 		}
 		logger.Printf("a escutar em %s", ln.Addr())
 		go func() { errc <- h.Serve(ln) }()
+		if *mdnsName != "" {
+			// Um nome por anunciar não impede o hub de servir: fica o aviso.
+			go func() {
+				if err := mdns.Serve(context.Background(), *mdnsName, logger.Printf); err != nil {
+					logger.Printf("AVISO: mDNS: o nome %s não está a ser anunciado: %v", *mdnsName, err)
+				}
+			}()
+		}
 	}
 	if ro.Enabled() {
 		rl, err := relay.NewListener(ro, logger.Printf)

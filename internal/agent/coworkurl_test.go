@@ -128,7 +128,7 @@ func TestCoworkLinkUsesOwnRelay(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := hub.New(hub.Config{PSK: testPSK, Store: st, Backend: echoBackend{}, ShareURL: ts.URL,
-		ShareListen: func(id, secret string) (net.Listener, error) {
+		ShareListen: func(ctx context.Context, id, secret string) (net.Listener, error) {
 			o := hubSide
 			o.Room = relay.ShareRoom(id)
 			o.GuestKey = tunnelwire.GuestKey(secret)

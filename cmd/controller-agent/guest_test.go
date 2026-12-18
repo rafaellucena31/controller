@@ -146,7 +146,7 @@ func TestAgentGuestTunnel(t *testing.T) {
 	psk := make([]byte, 32)
 	be := guestBackend{make(chan string, 2)}
 	h := hub.New(hub.Config{Store: st, Backend: be, PSK: psk, ShareURL: ts.URL,
-		ShareListen: func(id, secret string) (net.Listener, error) {
+		ShareListen: func(ctx context.Context, id, secret string) (net.Listener, error) {
 			l, err := relay.Listen(relay.Options{URL: local.URL, Token: token, Room: relay.ShareRoom(id), GuestKey: tunnelwire.GuestKey(secret)}, nil)
 			if err == nil {
 				t.Cleanup(func() { l.Close() })

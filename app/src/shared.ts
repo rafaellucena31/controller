@@ -28,6 +28,8 @@ export function hubAddressError(address: string): string {
 
 /** Configuração do hub, lida por memory.relay.get. Não faz parte das definições locais. */
 export interface MemoryRelayInfo {
+  unreadable: boolean;
+  pending: number;
   url: string;
   pin: string;
   hasToken: boolean;

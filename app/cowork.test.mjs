@@ -60,6 +60,15 @@ test('mudar de link durante a abertura descarta uma resposta atrasada', async ()
   assert.deepEqual(p.events, ['forget 1', 'unmount', 'reload', 'close']);
 });
 
+test('cada pedido concluído sai dos pendentes', async () => {
+  const p = page();
+  api.connect = async () => ({ hello: '{}', call: async () => '{}', close() {} });
+  const { session } = await Session.open('a', 'p', p.signal);
+  for (let i = 0; i < 100; i++) await session.call('guest.file');
+  assert.equal(session.pending.size, 0);
+  p.exit();
+});
+
 test('uma tentativa falhada perde a chave', async () => {
   const p = page();
   api.connect = async () => { throw new Error('recusa'); };

@@ -179,6 +179,10 @@ func (s *Store) Project(id, instance string) (Project, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.refresh()
+	return s.projectLocked(id, instance)
+}
+
+func (s *Store) projectLocked(id, instance string) (Project, bool) {
 	for _, p := range s.data.Projects {
 		if p.ID == id && p.Instance == instance {
 			return p, true
@@ -295,6 +299,10 @@ func (s *Store) Sessions(project string) []Session {
 func (s *Store) Session(id string) (Session, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.sessionLocked(id)
+}
+
+func (s *Store) sessionLocked(id string) (Session, bool) {
 	s.refresh()
 	for _, x := range s.data.Sessions {
 		if x.ID == id {

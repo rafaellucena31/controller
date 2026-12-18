@@ -275,6 +275,7 @@ func main() {
 		logger.Printf("AVISO: ferramentas embutidas do Claude ligadas (%s): quem tiver a password do link pode agir nesta máquina", *claudeTools)
 	}
 
+	startShares := h.LoadCowork()
 	errc := make(chan error, 2)
 	if *listen != "" {
 		ln, err := net.Listen("tcp", *listen)
@@ -293,10 +294,11 @@ func main() {
 		go func() { errc <- h.Serve(rl) }()
 	}
 
+	startShares()
+
 	// As conversas que tinham o controlo remoto ligado voltam a ficar abertas
 	// no claude.ai (sem as ferramentas do COMPILOT até ele se ligar).
 	h.ResumeRemote()
-	h.StartCowork()
 	h.StartExtractor(context.Background())
 	h.StartConnectors(context.Background())
 
@@ -311,12 +313,12 @@ func main() {
 	h.StopRemote()
 }
 
-func shareListener(ro relay.Options, logf func(string, ...any)) func(id, secret string) (net.Listener, error) {
-	return func(id, secret string) (net.Listener, error) {
+func shareListener(ro relay.Options, logf func(string, ...any)) func(ctx context.Context, id, secret string) (net.Listener, error) {
+	return func(ctx context.Context, id, secret string) (net.Listener, error) {
 		o := ro
 		o.Room = relay.ShareRoom(id)
 		o.GuestKey = tunnelwire.GuestKey(secret)
-		return relay.Listen(o, logf)
+		return relay.ListenContext(ctx, o, logf)
 	}
 }
 

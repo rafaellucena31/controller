@@ -88,6 +88,7 @@ func (o ShareOwner) check() error {
 
 // ShareInfo descreve um link ao COMPILOT do dono.
 type ShareInfo struct {
+	Pending bool      `json:"pending"`
 	ID      string    `json:"id"`
 	URL     string    `json:"url"`
 	Session string    `json:"session"`
@@ -110,7 +111,10 @@ type ShareInfo struct {
 // share é um link em vigor.
 type share struct {
 	Share
-	ln net.Listener
+	ln       net.Listener
+	ctx      context.Context
+	cancel   context.CancelFunc
+	creating bool
 
 	// Com o mutex do cowork.
 	owner       *link.Conn
@@ -185,7 +189,9 @@ func (h *Hub) sharesPath() string { return filepath.Join(h.cfg.Store.dir, "cowor
 func (h *Hub) saveShares() error {
 	list := make([]Share, 0, len(h.cowork.shares))
 	for _, s := range h.cowork.shares {
-		list = append(list, s.Share)
+		if !s.creating {
+			list = append(list, s.Share)
+		}
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].Created.Before(list[j].Created) })
 	b, err := json.MarshalIndent(list, "", "  ")
@@ -199,14 +205,13 @@ func (h *Hub) saveShares() error {
 	return os.Rename(tmp, h.sharesPath())
 }
 
-// StartCowork volta a abrir os links que estavam em vigor quando o hub parou.
-func (h *Hub) StartCowork() {
-	if h.cfg.ShareListen == nil {
-		return
-	}
+// LoadCowork reserva os links antes de Serve. A função devolvida inicia
+// os registos em paralelo, sem esperar pela rede.
+func (h *Hub) LoadCowork() func() {
+	noop := func() {}
 	b, err := os.ReadFile(h.sharesPath())
 	if errors.Is(err, os.ErrNotExist) {
-		return
+		return noop
 	}
 	var list []Share
 	if err == nil {
@@ -214,7 +219,7 @@ func (h *Hub) StartCowork() {
 	}
 	if err != nil {
 		h.cfg.Log.Printf("coworking: não consegui ler os links: %v", err)
-		return
+		return noop
 	}
 	// Reservar também os links ainda sem confirmação. Uma gravação
 	// concorrente (ou uma falha de rede) não pode apagá-los do disco.
@@ -226,48 +231,47 @@ func (h *Hub) StartCowork() {
 	}
 	h.cowork.mu.Lock()
 	for _, s := range saved {
+		s.ctx, s.cancel = context.WithCancel(context.Background())
 		h.cowork.shares[s.ID] = s
 	}
 	h.cowork.mu.Unlock()
-	// Um relay inacessível custa no máximo um prazo de abertura,
-	// mesmo que haja vários links guardados.
-	var wg sync.WaitGroup
-	for _, s := range saved {
-		wg.Go(func() { h.restoreShare(s) })
+	if h.cfg.ShareListen == nil {
+		return noop
 	}
-	wg.Wait()
+	return func() {
+		for _, s := range saved {
+			go h.restoreShare(s)
+		}
+	}
 }
 
 func (h *Hub) restoreShare(s *share) {
-	h.cowork.mu.Lock()
-	revoked := s.revoked
-	h.cowork.mu.Unlock()
-	if revoked {
-		return
+	for s.ctx.Err() == nil {
+		if err := h.openShare(s); err == nil {
+			h.cowork.bump()
+			return
+		} else if s.ctx.Err() == nil {
+			h.cfg.Log.Printf("coworking: o link %s não abriu: %v", shortInstance(s.ID), err)
+		}
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-time.After(30 * time.Second):
+		}
 	}
-	if err := h.openShare(s); err != nil {
-		h.cfg.Log.Printf("coworking: o link %s não abriu: %v", shortInstance(s.ID), err)
-		time.AfterFunc(30*time.Second, func() { h.restoreShare(s) })
-		return
-	}
-	h.cowork.bump()
 }
 
-// ShareListen só devolve a escuta depois do registo no relay.
+// A reserva já está no mapa. Só divulgar o link depois do registo e,
+// nas criações, depois de gravar com sucesso.
 func (h *Hub) openShare(s *share) error {
-	ln, err := h.cfg.ShareListen(s.ID, s.Secret)
+	ln, err := h.cfg.ShareListen(s.ctx, s.ID, s.Secret)
 	if err != nil {
 		return err
 	}
-	h.cowork.mu.Lock()
-	if s.revoked {
-		h.cowork.mu.Unlock()
+	if err := h.installShare(s, ln); err != nil {
 		ln.Close()
-		return nil
+		return err
 	}
-	s.ln = ln
-	h.cowork.shares[s.ID] = s
-	h.cowork.mu.Unlock()
 	go func() {
 		for {
 			c, err := ln.Accept()
@@ -280,10 +284,39 @@ func (h *Hub) openShare(s *share) error {
 	return nil
 }
 
+// A eliminação da sessão não se pode intercalar entre a validação e
+// a gravação. Adquirir sempre o mutex do índice antes do dos links.
+func (h *Hub) installShare(s *share, ln net.Listener) error {
+	store := h.cfg.Store
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	session, ok := store.sessionLocked(s.Session)
+	if !ok {
+		return errors.New("conversa apagada")
+	}
+	if _, ok := store.projectLocked(session.Project, s.Instance); !ok {
+		return errors.New("projeto desconhecido")
+	}
+	h.cowork.mu.Lock()
+	defer h.cowork.mu.Unlock()
+	if s.revoked || h.cowork.shares[s.ID] != s {
+		return errors.New("link revogado")
+	}
+	if s.creating {
+		s.creating = false
+		if err := h.saveShares(); err != nil {
+			s.creating = true
+			return fmt.Errorf("gravar o link: %w", err)
+		}
+	}
+	s.ln = ln
+	return nil
+}
+
 // shareInfo descreve um link ao dono.
 func (h *Hub) shareInfo(s *share) ShareInfo {
 	inf := ShareInfo{
-		ID: s.ID, URL: strings.TrimRight(h.cfg.ShareURL, "/") + "/#" + s.Secret,
+		ID:      s.ID,
 		Session: s.Session, Level: s.Level, Created: s.Created, Guests: []string{},
 	}
 	if x, ok := h.cfg.Store.Session(s.Session); ok {
@@ -291,6 +324,10 @@ func (h *Hub) shareInfo(s *share) ShareInfo {
 	}
 	_, _, inf.Online = h.cowork.gate(s)
 	h.cowork.mu.Lock()
+	inf.Pending = s.ln == nil || s.revoked
+	if !inf.Pending {
+		inf.URL = strings.TrimRight(h.cfg.ShareURL, "/") + "/#" + s.Secret
+	}
 	inf.MemoryWrite = s.MemoryWrite
 	for g := range s.guests {
 		if g.in {
@@ -315,7 +352,7 @@ func (h *Hub) coworkListing(inst string) coworkList {
 	h.cowork.mu.Lock()
 	var mine []*share
 	for _, s := range h.cowork.shares {
-		if s.Instance == inst && s.ln != nil {
+		if s.Instance == inst && !s.creating {
 			mine = append(mine, s)
 		}
 	}
@@ -390,12 +427,6 @@ func (h *Hub) coworkCreate(lc *link.Conn, inst string, data []byte) ([]byte, err
 	if !ok {
 		return nil, errors.New("sessão desconhecida")
 	}
-	h.cowork.mu.Lock()
-	n := len(h.cowork.shares)
-	h.cowork.mu.Unlock()
-	if n >= maxShares {
-		return nil, fmt.Errorf("já há %d links em vigor: revoga algum primeiro", n)
-	}
 	var id [16]byte
 	var sec [32]byte
 	rand.Read(id[:])
@@ -404,17 +435,22 @@ func (h *Hub) coworkCreate(lc *link.Conn, inst string, data []byte) ([]byte, err
 		ID: hex.EncodeToString(id[:]), Secret: base64.RawURLEncoding.EncodeToString(sec[:]),
 		Session: s.ID, Instance: inst, Level: req.Level, Created: time.Now(), MemoryWrite: req.MemoryWrite,
 	}
-	x.Key = secure.DeriveShareKey(req.Password, x.Secret)
-	sh := &share{Share: x, owner: lc, give: req.ShareOwner, guests: map[*guest]struct{}{}}
-	if err := h.openShare(sh); err != nil {
-		return nil, err
-	}
+	sh := &share{Share: x, creating: true, owner: lc, give: req.ShareOwner, guests: map[*guest]struct{}{}}
 	h.cowork.mu.Lock()
-	err := h.saveShares()
+	if n := len(h.cowork.shares); n >= maxShares {
+		h.cowork.mu.Unlock()
+		return nil, fmt.Errorf("já há %d links em vigor: revoga algum primeiro", n)
+	}
+	sh.ctx, sh.cancel = context.WithCancel(context.Background())
+	h.cowork.shares[x.ID] = sh
 	h.cowork.mu.Unlock()
-	if err != nil {
-		h.dropShare(sh)
-		return nil, fmt.Errorf("gravar o link: %w", err)
+	sh.Key = secure.DeriveShareKey(req.Password, x.Secret)
+	if err := h.openShare(sh); err != nil {
+		sh.cancel()
+		h.cowork.mu.Lock()
+		delete(h.cowork.shares, x.ID)
+		h.cowork.mu.Unlock()
+		return nil, err
 	}
 	h.cowork.bump()
 	h.cfg.Log.Printf("coworking: link %s criado (%s): projeto=%s sessão=%s", shortInstance(x.ID), x.Level, p.Name, s.ID)
@@ -528,6 +564,7 @@ func (h *Hub) dropShare(s *share) error {
 	h.cowork.mu.Lock()
 	delete(h.cowork.shares, s.ID)
 	s.revoked = true
+	s.cancel()
 	var conns []net.Conn
 	for g := range s.guests {
 		conns = append(conns, g.raw)

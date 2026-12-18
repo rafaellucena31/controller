@@ -580,6 +580,11 @@ func (h *Hub) memConnRevoke(inst string, data []byte) ([]byte, error) {
 
 // memConnDelete apaga um conector revogado (só o registo local).
 func (h *Hub) memConnDelete(inst string, data []byte) ([]byte, error) {
+	h.relayMu.Lock()
+	defer h.relayMu.Unlock()
+	if err := h.relayReadyLocked(); err != nil {
+		return nil, err
+	}
 	var req connReq
 	if err := decode(data, &req); err != nil {
 		return nil, err
@@ -590,6 +595,9 @@ func (h *Hub) memConnDelete(inst string, data []byte) ([]byte, error) {
 	}
 	if c.State != memory.ConnRevoked {
 		return nil, errors.New("só se apaga um conector revogado: revoga-o primeiro")
+	}
+	if err := h.preserveCleanup(c); err != nil {
+		return nil, err
 	}
 	if err := h.cfg.Memory.RemoveConnector(inst, c.ID); err != nil {
 		return nil, err

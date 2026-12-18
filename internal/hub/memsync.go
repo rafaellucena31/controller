@@ -247,11 +247,27 @@ func (h *Hub) StartConnectors(ctx context.Context) {
 	if h.cfg.Memory == nil {
 		return
 	}
+	// Uma falha no relay antigo não atrasa as visitas ao destino.
+	cleanup := make(chan struct{}, 1)
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-cleanup:
+				h.retryRelayCleanup(ctx)
+			}
+		}
+	}()
 	go func() {
 		t := time.NewTicker(connEvery)
 		defer t.Stop()
 		for {
 			h.connTick(ctx)
+			select {
+			case cleanup <- struct{}{}:
+			default:
+			}
 			select {
 			case <-ctx.Done():
 				return
@@ -846,15 +862,11 @@ func (h *Hub) connSettle(ctx context.Context, client *relay.MemClient, write []b
 	})
 }
 
-// connSend publica pkgs: cifra os pacotes que mudaram, grava a publicação
-// pendente, envia-os e faz o commit.
-func (h *Hub) connSend(ctx context.Context, client *relay.MemClient, write []byte, c memory.Connector, v *connVisitState, pkgs []connPkg, hash, sig string) error {
-	if c.Seq == math.MaxUint64 {
-		return h.connStop(c, v, connHalt("seq", "a sequência deste conector esgotou-se: cria um novo"))
-	}
+// sealPublication também serve para medir a primeira publicação no destino.
+func (h *Hub) sealPublication(c memory.Connector, v *connVisitState, pkgs []connPkg) ([]memory.ConnBlob, [][]byte, []byte, error) {
 	var keys memshare.Keys
 	if b, err := hex.DecodeString(c.EncKey); err != nil || len(b) != len(keys.Enc) {
-		return fmt.Errorf("chave do conector inválida")
+		return nil, nil, nil, fmt.Errorf("chave do conector inválida")
 	} else {
 		copy(keys.Enc[:], b)
 	}
@@ -878,7 +890,7 @@ func (h *Hub) connSend(ctx context.Context, client *relay.MemClient, write []byt
 			if sealed == nil {
 				var err error
 				if sealed, err = memshare.SealPackage(keys, c.ID, p.ID, p.plain); err != nil {
-					return h.connFail(c, "o pacote de "+p.Name+" passa do limite", err)
+					return nil, nil, nil, fmt.Errorf("o pacote de %s passa do limite: %w", p.Name, err)
 				}
 			}
 			sealedNow[key] = sealed
@@ -895,11 +907,25 @@ func (h *Hub) connSend(ctx context.Context, client *relay.MemClient, write []byt
 	}
 	sealed, err := memshare.SealManifest(keys, c.ID, m)
 	if errors.Is(err, memshare.ErrTooLarge) {
-		return h.connFail(c, "o manifesto passa do limite (projetos ou notas a mais)", err)
+		return nil, nil, nil, fmt.Errorf("o manifesto passa do limite (projetos ou notas a mais): %w", err)
 	}
 	if err != nil {
-		return h.connFail(c, "o manifesto é inválido", err)
+		return nil, nil, nil, fmt.Errorf("o manifesto é inválido: %w", err)
 	}
+	return blobs, uploads, sealed, nil
+}
+
+// connSend publica pkgs: cifra os pacotes que mudaram, grava a publicação
+// pendente, envia-os e faz o commit.
+func (h *Hub) connSend(ctx context.Context, client *relay.MemClient, write []byte, c memory.Connector, v *connVisitState, pkgs []connPkg, hash, sig string) error {
+	if c.Seq == math.MaxUint64 {
+		return h.connStop(c, v, connHalt("seq", "a sequência deste conector esgotou-se: cria um novo"))
+	}
+	blobs, uploads, sealed, err := h.sealPublication(c, v, pkgs)
+	if err != nil {
+		return h.connFail(c, err.Error(), err)
+	}
+	seq := c.Seq + 1
 	msum := memshare.Sum(sealed)
 
 	// A publicação pendente fica gravada antes do primeiro pedido.

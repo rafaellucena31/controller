@@ -100,11 +100,18 @@ func TestCoworkPageHTTP(t *testing.T) {
 	if w := request("GET", root, "identity"); w.Code != http.StatusNotAcceptable {
 		t.Errorf("identity = %d", w.Code)
 	}
-	for encoding, want := range map[string]int{"": 406, "gzip;q=1.0": 200, "gzip;q=0, *": 406, "*;q=0": 406, "br, *": 200, "*;q=0, Gzip; q=0.1": 200} {
+	for encoding, want := range map[string]int{
+		"": 406, "gzip;q=1.0": 200, "gzip;q=1.": 200, "gzip;q=0.001": 200,
+		"gzip;q=1e-1": 406, "gzip;q=0.1234": 406, "gzip;q=.5": 406,
+		"gzip;q=0, *": 406, "*;q=0": 406, "br, *": 200, "*;q=0, Gzip; q=0.1": 200,
+	} {
 		w := request("HEAD", root, encoding)
 		if w.Code != want || w.Body.Len() != 0 {
 			t.Errorf("%q: %d, %d bytes", encoding, w.Code, w.Body.Len())
 		}
+	}
+	if matchesPage([]string{`"a,*,b"`}, etag) {
+		t.Fatal("asterisco dentro de aspas")
 	}
 	for _, v := range []string{"*", "W/" + etag, `"outro", W/` + etag, etag + `, "outro"`} {
 		r := httptest.NewRequest("GET", root, nil)
@@ -296,7 +303,7 @@ func TestCoworkWASM(t *testing.T) {
 	if err != nil {
 		t.Skip("sem Node")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Second)
 	defer cancel()
 	if exec.CommandContext(ctx, node, "-e", "process.exit(typeof WebSocket === 'function' ? 0 : 1)").Run() != nil {
 		t.Skip("Node sem WebSocket")
@@ -340,8 +347,8 @@ func TestCoworkWASM(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		dl, _ := ctx.Deadline()
-		// Cinco fechos limpos, uma queda, dois hello sem resposta e uma saída.
-		for i := range 9 {
+		// Cinco fechos limpos, uma queda, dois hello sem resposta, uma escrita presa e uma saída.
+		for i := range 10 {
 			c, err := l.Accept()
 			if err != nil {
 				done <- err
@@ -493,6 +500,15 @@ const ready = new Promise(resolve => globalThis.coworkReady = resolve);
     assert.deepEqual(socket.requested,[1000,""]);
     await assert.rejects(opening);
     await closed;
+    const stalled = await open(url, key);
+    blocked = true;
+    const stuck = stalled.call("guest.hello","{}");
+    const behind = stalled.call("guest.watch","{}");
+    await Promise.all([assert.rejects(stuck), assert.rejects(behind)]);
+    assert.deepEqual(socket.requested,[1000,""]);
+    await closed;
+    stalled.close();
+    blocked = false;
     const last = await open(url, key);
     blocked=true;
     const pending = last.call("guest.hello","{}");
@@ -528,8 +544,8 @@ const ready = new Promise(resolve => globalThis.coworkReady = resolve);
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	if n := tr.upgrades.Load(); n != 22 {
-		t.Fatalf("%d upgrades, queria dez escutas, nove entradas e três recusas", n)
+	if n := tr.upgrades.Load(); n != 24 {
+		t.Fatalf("%d upgrades, queria onze escutas, dez entradas e três recusas", n)
 	}
 }
 

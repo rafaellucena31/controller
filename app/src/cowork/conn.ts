@@ -111,6 +111,13 @@ export class Session {
   private wake: (() => void) | null = null;
   private drop: () => void = () => {}; // dá a ligação atual por perdida
   private gone: Promise<void> = new Promise(() => {}); // quando isso aconteceu
+  private pending = new Set<() => void>();
+
+  private rejectPending(): void {
+    for (const reject of this.pending) reject();
+    this.pending.clear();
+  }
+
   private since = 0; // quando a ligação atual começou
   private got = 0; // eventos recebidos nela
   private bytes = 0; // por atravessar, dos pedidos à espera de resposta
@@ -184,6 +191,7 @@ export class Session {
         });
         await Promise.race([watch.catch(() => {}), this.gone]);
         if (this.wire === w) this.wire = null;
+        this.rejectPending();
         w.close();
         if (this.ended) break;
         if (Date.now() - this.since >= CHECK) delay = 1000;
@@ -244,10 +252,15 @@ export class Session {
     const body = JSON.stringify(params);
     const size = body.length + (method === 'guest.file' ? 350000 : 0); // um bloco lido vem na resposta
     this.bytes += size;
+    let fail!: () => void;
+    const lost = new Promise<never>((_, reject) => {
+      fail = () => reject(new Error('A ligação caiu. Não sei se isto chegou a seguir.'));
+      this.pending.add(fail);
+    });
     try {
-      const lost = this.gone.then(() => Promise.reject(new Error('A ligação caiu. Não sei se isto chegou a seguir.')));
       return JSON.parse(await Promise.race([w.call(method, body), lost]));
     } finally {
+      this.pending.delete(fail);
       this.bytes -= size;
     }
   }
@@ -257,6 +270,7 @@ export class Session {
     this.ended = true;
     const w = this.wire;
     this.wire = null;
+    this.rejectPending();
     this.api.forget(this.key);
     w?.close();
     this.onEvent = this.onState = () => {};

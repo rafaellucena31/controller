@@ -7,6 +7,7 @@ import type { AgentClient } from './agent';
 export interface Share {
   id: string;
   url: string;
+  pending: boolean;
   session: string;
   project: string;
   title: string;
@@ -119,7 +120,7 @@ export function CoworkDialog({
     <div key={s.id} className="cw-share">
       <div className="cw-share-top">
         <span className={'cw-state' + (s.guests.length ? ' on' : '')}>
-          {s.guests.length ? `Ligado agora: ${s.guests.join(', ')}` : 'Ninguém ligado'}
+          {s.pending ? 'A aguardar registo no relay' : s.guests.length ? `Ligado agora: ${s.guests.join(', ')}` : 'Ninguém ligado'}
         </span>
         <span className="muted">
           {s.level === 'view' ? 'só ver' : 'acesso completo'}
@@ -127,7 +128,7 @@ export function CoworkDialog({
         </span>
       </div>
       {!own && <div className="cw-share-title">{s.title || 'Conversa'}</div>}
-      {own && <input readOnly value={s.url} onFocus={(e) => e.currentTarget.select()} aria-label="Link" />}
+      {own && !s.pending && <input readOnly value={s.url} onFocus={(e) => e.currentTarget.select()} aria-label="Link" />}
       {fresh[s.id] && (
         <div className="cw-pass">
           Password: <code>{fresh[s.id]}</code>
@@ -135,7 +136,7 @@ export function CoworkDialog({
         </div>
       )}
       <div className="cw-actions">
-        <button type="button" className="secondary" onClick={() => copy(s.url, 'Link copiado.')}>
+        <button type="button" className="secondary" disabled={s.pending} onClick={() => copy(s.url, 'Link copiado.')}>
           Copiar link
         </button>
         {fresh[s.id] && (
@@ -144,7 +145,7 @@ export function CoworkDialog({
           </button>
         )}
         <div className="spacer" />
-        {own && s.level === 'full' && (
+        {own && !s.pending && s.level === 'full' && (
           <button type="button" className="link" onClick={() => void setMemory(s, !s.memory_write)} title="Com isto, o que o convidado pedir grava na memória como tu; sem isto, fica em «Por rever».">
             {s.memory_write ? 'tirar «pode corrigir a memória»' : 'dar «pode corrigir a memória»'}
           </button>
@@ -170,7 +171,7 @@ export function CoworkDialog({
           COMPILOT estiver aberto e ligado nesta máquina, mesmo bloqueado. Não tem prazo: vale até o revogares.
         </p>
         {mine.map((s) => row(s, true))}
-        {(mine.length === 0 || another) && (
+        {list.enabled && (mine.length === 0 || another) && (
           <form onSubmit={create}>
             <div className="label-row">
               <label htmlFor="cw-password">Password do link (pelo menos {MIN_PASSWORD} caracteres)</label>
@@ -202,7 +203,7 @@ export function CoworkDialog({
             </button>
           </form>
         )}
-        {mine.length > 0 && !another && (
+        {list.enabled && mine.length > 0 && !another && (
           <button type="button" className="link" onClick={() => setAnother(true)}>
             criar outro link para esta conversa
           </button>

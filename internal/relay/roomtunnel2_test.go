@@ -683,3 +683,91 @@ func TestTunnelUnknownWithUnread(t *testing.T) {
 		raw.Close()
 	}
 }
+
+func TestListenRegistrationBarrier(t *testing.T) {
+	for _, mode := range []string{"cancelar", "prazo", "antes de Accept", "emparelhamento"} {
+		t.Run(mode, func(t *testing.T) {
+			arrived, closed := make(chan struct{}), make(chan struct{})
+			pair := make(chan struct{})
+			ts, _ := fakeTunnelServer(t, func(_ *websocket.Conn, raw net.Conn) {
+				defer close(closed)
+				sc, err := secure.Server(raw, tunnelKey(testToken))
+				if err != nil {
+					return
+				}
+				msg, err := sc.ReadMessage()
+				head, _, e := decodePacket(msg)
+				if err != nil || e != nil || head.Method != tunnelRoomMethod {
+					return
+				}
+				close(arrived)
+				if mode == "antes de Accept" || mode == "emparelhamento" {
+					sc.WriteMessage(tunnelwire.RoomControl(201))
+					if mode == "emparelhamento" {
+						<-pair
+						sc.WriteMessage(tunnelwire.RoomControl(200))
+					}
+				}
+				sc.ReadMessage()
+			})
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			o := Options{URL: ts.URL, Token: testToken, Room: "sala"}
+			if mode == "prazo" {
+				o.openTimeout = 500 * time.Millisecond
+			}
+			done := make(chan error, 1)
+			var l *Listener
+			go func() { var err error; l, err = ListenContext(ctx, o, nil); done <- err }()
+			select {
+			case <-arrived:
+			case <-time.After(3 * time.Second):
+				t.Fatal("não recebeu ROOM")
+			}
+			if mode == "cancelar" {
+				cancel()
+			}
+			select {
+			case err := <-done:
+				switch mode {
+				case "cancelar":
+					if !errors.Is(err, context.Canceled) {
+						t.Fatal(err)
+					}
+				case "prazo":
+					if !errors.Is(err, context.DeadlineExceeded) {
+						t.Fatal(err)
+					}
+				default:
+					if err != nil {
+						t.Fatal(err)
+					}
+					if mode == "emparelhamento" {
+						go func() {
+							c, e := l.Accept()
+							if c != nil {
+								c.Close()
+							}
+							done <- e
+						}()
+						close(pair)
+						cancel()
+						select {
+						case <-done:
+						case <-time.After(3 * time.Second):
+							t.Fatal("Accept preso")
+						}
+					}
+					l.Close()
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("espera pelo 201 ficou presa")
+			}
+			select {
+			case <-closed:
+			case <-time.After(3 * time.Second):
+				t.Fatal("o túnel não fechou")
+			}
+		})
+	}
+}

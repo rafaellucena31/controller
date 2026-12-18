@@ -64,6 +64,7 @@ func (d *BrowserDial) Close() {
 }
 
 const browserQueue = 1 << 20
+const browserStall = 15 * time.Second
 
 // Em js coder/websocket perde o código do fecho e pode bloquear o callback
 // de erro durante Close. Usar diretamente os eventos do browser. Nunca
@@ -178,6 +179,8 @@ func (c *browserSocket) Write(p []byte) (_ int, err error) {
 	}()
 	// send só enfileira. Ceder o ciclo de eventos para o browser
 	// escoar a fila e observar mudanças de prazo e de estado.
+	var previous float64
+	var progress time.Time
 	for {
 		if c.ws.Get("readyState").Int() != 1 {
 			return 0, net.ErrClosed
@@ -185,9 +188,19 @@ func (c *browserSocket) Write(p []byte) (_ int, err error) {
 		if d := c.deadline.Load(); d != nil && !d.IsZero() && !time.Now().Before(*d) {
 			return 0, os.ErrDeadlineExceeded
 		}
-		if c.ws.Get("bufferedAmount").Float()+float64(len(p)) <= browserQueue {
+		queued := c.ws.Get("bufferedAmount").Float()
+		if queued+float64(len(p)) <= browserQueue {
 			break
 		}
+		// O túnel serializa escritas. Só o escoamento da fila renova
+		// este prazo, independente do prazo da abertura e das leituras.
+		if progress.IsZero() || queued < previous {
+			progress = time.Now()
+		} else if time.Since(progress) >= browserStall {
+			c.Close()
+			return 0, os.ErrDeadlineExceeded
+		}
+		previous = queued
 		select {
 		case <-c.done:
 			return 0, net.ErrClosed

@@ -320,7 +320,13 @@ func TestCoworkMemoryWrite(t *testing.T) {
 		t.Fatalf("modo só leitura = %v", err)
 	}
 	r.h = r.newHub(&fakeBackend{})
-	r.h.StartCowork()
+	changed := r.h.cowork.wait()
+	r.h.LoadCowork()()
+	select {
+	case <-changed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("registo pendente")
+	}
 	sh := r.h.shareOf(inf.ID, cwInst)
 	if sh == nil || !r.h.trusted(sh) {
 		t.Fatal("não sobreviveu ao reinício")

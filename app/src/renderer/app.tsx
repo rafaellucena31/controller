@@ -2492,6 +2492,7 @@ function App() {
   useEffect(() => {
     if (!client || !connected || !cowork || !settings) return;
     for (const s of cowork.shares) {
+      if (s.pending) continue;
       const own = shareOwner(s);
       const key = JSON.stringify(own);
       if (given.current.get(s.id) !== key) {
@@ -3058,7 +3059,7 @@ function App() {
                     )}
                   </span>
                 )}
-                {session && !forkOf && connected && cowork?.enabled && (
+                {session && !forkOf && connected && cowork && (cowork.enabled || cowork.shares.length > 0) && (
                   <span className={'remote' + (sharesOf(session.id).length ? ' on' : '')}>
                     <button
                       className="pill"

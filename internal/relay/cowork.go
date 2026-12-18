@@ -133,6 +133,8 @@ func (h *Hub) servePage(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
+var qvalue = regexp.MustCompile(`^(0(\.[0-9]{0,3})?|1(\.0{0,3})?)$`)
+
 // A página só existe em gzip. Uma preferência explícita prevalece
 // sobre * mesmo quando o seu peso é zero.
 func acceptsGzip(values []string) bool {
@@ -143,8 +145,8 @@ func acceptsGzip(values []string) bool {
 			positive := true
 			if has {
 				k, v, _ := strings.Cut(param, "=")
-				q, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
-				positive = strings.EqualFold(strings.TrimSpace(k), "q") && err == nil && q > 0 && q <= 1
+				v = strings.TrimSpace(v)
+				positive = strings.EqualFold(strings.TrimSpace(k), "q") && qvalue.MatchString(v) && strings.Trim(v, "0.") != ""
 			}
 			switch strings.ToLower(strings.TrimSpace(enc)) {
 			case "gzip":
@@ -159,8 +161,16 @@ func acceptsGzip(values []string) bool {
 
 func matchesPage(values []string, etag string) bool {
 	for _, line := range values {
-		for tag := range strings.SplitSeq(line, ",") {
-			tag = strings.TrimSpace(tag)
+		start, quoted := 0, false
+		for i, ch := range line + "," {
+			if ch == '"' {
+				quoted = !quoted
+			}
+			if ch != ',' || quoted {
+				continue
+			}
+			tag := strings.TrimSpace(line[start:i])
+			start = i + 1
 			if tag == "*" || strings.TrimPrefix(tag, "W/") == etag {
 				return true
 			}

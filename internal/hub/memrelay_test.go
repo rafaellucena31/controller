@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -44,14 +45,39 @@ func readRelay(t *testing.T, lc *link.Conn) relayView {
 	return v
 }
 
-func setRelay(t *testing.T, lc *link.Conn, req any) relayView {
+func changeRelay(t *testing.T, lc *link.Conn, req any) error {
 	t.Helper()
+	data, err := json.Marshal(req)
+	if err != nil {
+		return err
+	}
+	var m map[string]any
+	if err = json.Unmarshal(data, &m); err != nil {
+		return err
+	}
+	if _, ok := m["revision"]; !ok {
+		m["preview"] = true
+		var pv struct{ Revision string }
+		if err := call(t, lc, "memory.relay.set", m, &pv, nil); err != nil {
+			return err
+		}
+		m["revision"] = pv.Revision
+	}
+	m["preview"] = false
 	var raw json.RawMessage
-	if err := call(t, lc, "memory.relay.set", req, &raw, nil); err != nil {
-		t.Fatal(err)
+	if err := call(t, lc, "memory.relay.set", m, &raw, nil); err != nil {
+		return err
 	}
 	if bytes.Contains(raw, []byte(memRelayToken)) {
-		t.Fatal("o token saiu na resposta à alteração")
+		t.Error("o token saiu na resposta à alteração")
+	}
+	return nil
+}
+
+func setRelay(t *testing.T, lc *link.Conn, req any) relayView {
+	t.Helper()
+	if err := changeRelay(t, lc, req); err != nil {
+		t.Fatal(err)
 	}
 	return readRelay(t, lc)
 }
@@ -115,7 +141,7 @@ func TestMemoryRelayRefused(t *testing.T) {
 		{MemRelay{URL: cur.URL, Pin: "errado"}, "pin"},
 		{*memRelayTLS(t, false, nil), "memória externa"},
 	} {
-		err := call(t, r.lc, "memory.relay.set", tc.req, nil, nil)
+		err := changeRelay(t, r.lc, tc.req)
 		if err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), bad.Token) {
 			t.Errorf("esperava recusa sem segredos (%s)", tc.want)
 		}
@@ -142,15 +168,18 @@ func TestMemoryRelayMoveAndReturn(t *testing.T) {
 	before := r.conn(out.Connector.ID)
 	next := memRelayTLS(t, true, nil)
 	req := map[string]any{"url": next.URL, "token": next.Token, "pin": next.Pin, "preview": true}
-	var pv struct{ Moving int }
+	var pv struct {
+		Moving   int
+		Revision string
+	}
 	if err := call(t, r.lc, "memory.relay.set", req, &pv, nil); err != nil || pv.Moving != 2 || upgradesOf(next.URL) != 0 {
 		t.Fatalf("pré-visualização: %d %v", pv.Moving, err)
 	}
-	req["preview"], req["expected"] = false, 1
+	req["preview"], req["revision"] = false, "anterior"
 	if err := call(t, r.lc, "memory.relay.set", req, nil, nil); err == nil || upgradesOf(next.URL) != 0 {
 		t.Fatal("aceitou uma confirmação desatualizada")
 	}
-	req["expected"] = 2
+	req["revision"] = pv.Revision
 	if v := setRelay(t, r.lc, req); v.Connectors != 2 || !v.Own {
 		t.Fatal("não migrou as duas instâncias")
 	}
@@ -178,6 +207,10 @@ func TestMemoryRelayMoveAndReturn(t *testing.T) {
 			t.Fatal("registo em falta", err)
 		}
 	}
+	if m, _ := published(t, out.Link, syncPW); len(m.Projects) == 0 {
+		t.Fatal("apagou antes de publicar no destino")
+	}
+	r.tick(0)
 	if m, _ := published(t, out.Link, syncPW); len(m.Projects) != 0 {
 		t.Fatal("o relay antigo ainda publica as notas")
 	}
@@ -213,7 +246,7 @@ func TestMemoryRelayRetryRegistration(t *testing.T) {
 			real.ServeHTTP(w, req)
 		})
 	})
-	if err := call(t, r.lc, "memory.relay.set", next, nil, nil); err == nil || regs.Load() != 2 {
+	if err := changeRelay(t, r.lc, next); err == nil || regs.Load() != 2 {
 		t.Fatal("não recusou o segundo registo")
 	}
 	if readRelay(t, r.lc).Own {
@@ -258,13 +291,18 @@ func TestMemoryRelayRestartDuringMove(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, err := prepareRelayMove(context.Background(), h.cfg.MemRelay, next, client, cs)
+	cfg := memoryRelays{Own: next}
+	caps, err := client.Caps(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = h.saveMemoryRelay(memoryRelays{Own: next, Move: m}); err != nil {
+	if err = h.prepareRelayMove(t.Context(), &cfg, next, client, cs, caps); err != nil {
 		t.Fatal(err)
 	}
+	if err = h.saveMemoryRelay(cfg); err != nil {
+		t.Fatal(err)
+	}
+	m := cfg.Move
 	// O processo cai entre as duas gravações de connectors.json.
 	it := m.Items[0]
 	if _, err := r.f.mem.MoveConnector(it.Instance, it.ID, m.URL, m.Pin, it.Seq); err != nil {
@@ -293,7 +331,8 @@ func TestMemoryRelayCleanupFailure(t *testing.T) {
 	r.mode.Store(rigDropCommit)
 	next := memRelayTLS(t, true, nil)
 	setRelay(t, r.lc, next)
-	if r.commits.Load() != 2 || !strings.Contains(buf.String(), "relay antigo") || strings.Contains(buf.String(), memRelayToken) {
+	r.tick(0)
+	if r.commits.Load() != 1 || !strings.Contains(buf.String(), "relay antigo") || strings.Contains(buf.String(), memRelayToken) {
 		t.Fatal("falta a tentativa de limpeza ou o aviso sem segredos")
 	}
 	r.tick(0)
@@ -322,7 +361,7 @@ func TestMemoryRelayDuringPublication(t *testing.T) {
 		t.Fatal("a publicação não chegou ao relay")
 	}
 	done := make(chan error, 1)
-	go func() { done <- call(t, r.lc, "memory.relay.set", next, nil, nil) }()
+	go func() { done <- changeRelay(t, r.lc, next) }()
 	// A visita detém a leitura. Espera até o pedido de escrita estar na fila.
 	deadline := time.Now().Add(4 * time.Second)
 	for r.f.h.relayMu.TryRLock() {
@@ -401,14 +440,268 @@ func TestMemoryRelayDifferentCredentials(t *testing.T) {
 	if st, err := old.State(context.Background(), before.ID, write); err != nil || st.Seq <= before.Seq || len(st.Blobs) != 0 {
 		t.Fatal("o relay das salas não foi limpo com o token antigo")
 	}
-	if err := call(t, dialHub(t, r.f.h, memInstA), "memory.relay.set", MemRelay{}, nil, nil); err != nil {
+	if err := changeRelay(t, dialHub(t, r.f.h, memInstA), MemRelay{}); err != nil {
 		t.Fatal(err)
 	}
+	r.tick(0)
 	client, err := relay.MemClientFor(next.URL, next.Pin, token)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if st, err := client.State(context.Background(), before.ID, write); err != nil || st.Seq <= c.Seq || len(st.Blobs) != 0 {
 		t.Fatal("o relay próprio não foi limpo com o token antigo")
+	}
+}
+
+func TestMemoryRelayRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mode int32
+	}{
+		{"indisponível", rigDown}, {"pedido perdido", rigDropCommit}, {"resposta perdida", rigLoseCommit}, {"confirmada", rigUp},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newSyncRig(t)
+			r.note(memory.Company(), "regras", "versão A")
+			out := r.create(map[string]any{"name": "A", "company": true})
+			r.tick(0)
+			old := r.conn(out.Connector.ID)
+			next := memRelayTLS(t, true, nil)
+			r.mode.Store(tc.mode)
+			if v := setRelay(t, r.lc, next); v.Pending != 1 {
+				t.Fatal("limpeza não registada")
+			}
+			r.restart() // registo confirmado, mas ainda sem publicação
+			h := r.f.h
+			h.retryRelayCleanup(t.Context())
+			if r.commits.Load() != 1 {
+				t.Fatal("limpeza antes da publicação")
+			}
+			h.connTick(t.Context())
+			c := r.conn(old.ID)
+			if c.State != memory.ConnPublished {
+				t.Fatal("destino sem publicação")
+			}
+			l, _ := memshare.ParseLink(out.Link)
+			l.Relay, l.Pin = c.Relay, c.Pin
+			if _, notes := published(t, l.String(), out.Password); notes[memshare.CompanyProject]["regras"] != "versão A" {
+				t.Fatal("faltam dados no destino")
+			}
+			r.restart() // publicação confirmada, mas ainda sem limpeza
+			h = r.f.h
+			p := h.memRelays.Cleanup[0]
+			if tc.mode == rigUp {
+				// O processo não chega a retirar a confirmação do diário.
+				if ok, err := h.tryRelayCleanup(t.Context(), p); !ok || err != nil {
+					t.Fatalf("limpeza: %v", err)
+				}
+			} else {
+				h.retryRelayCleanup(t.Context())
+				if len(h.memRelays.Cleanup) != 1 || h.memRelays.Cleanup[0].Fails != 1 {
+					t.Fatal("perdeu a limpeza")
+				}
+			}
+			r.mode.Store(rigUp)
+			m, _ := published(t, out.Link, out.Password)
+			if empty := len(m.Projects) == 0; empty != (tc.mode == rigLoseCommit || tc.mode == rigUp) {
+				t.Fatal("estado inesperado antes de repetir")
+			}
+			r.restart()
+			if tc.mode != rigUp {
+				r.tick(0)
+				if r.commits.Load() != 0 || len(r.f.h.memRelays.Cleanup) != 1 {
+					t.Fatal("não respeitou a espera após reinício")
+				}
+			}
+			r.tick(time.Minute)
+			r.restart()
+			if readRelay(t, dialHub(t, r.f.h, memInstA)).Pending != 0 {
+				t.Fatal("não confirmou a limpeza")
+			}
+			if m, _ := published(t, out.Link, out.Password); len(m.Projects) != 0 || m.Seq != p.Seq || m.Name != "Partilha removida" {
+				t.Fatal("o relay antigo não ficou vazio")
+			}
+		})
+	}
+}
+
+func TestMemoryRelayDestinationBarrier(t *testing.T) {
+	r := newSyncRig(t)
+	r.note(memory.Company(), "regras", "ainda no antigo")
+	out := r.create(map[string]any{"name": "A", "company": true})
+	r.tick(0)
+	arrived, release := make(chan struct{}), make(chan struct{})
+	var first atomic.Bool
+	next := memRelayTLS(t, true, func(real http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			if strings.HasSuffix(req.URL.Path, "/commit") && first.CompareAndSwap(false, true) {
+				close(arrived)
+				<-release
+				memshare.WriteError(w, memshare.CodeBusy)
+				return
+			}
+			real.ServeHTTP(w, req)
+		})
+	})
+	setRelay(t, r.lc, next)
+	done := make(chan struct{})
+	go func() { r.f.h.connTick(t.Context()); close(done) }()
+	select {
+	case <-arrived:
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("sem commit no destino")
+	}
+	r.f.h.retryRelayCleanup(t.Context())
+	close(release)
+	<-done
+	r.f.h.retryRelayCleanup(t.Context())
+	if m, _ := published(t, out.Link, out.Password); len(m.Projects) == 0 {
+		t.Fatal("limpou sem confirmação do destino")
+	}
+	r.restart()
+	r.tick(0)
+	if m, _ := published(t, out.Link, out.Password); len(m.Projects) != 0 {
+		t.Fatal("não limpou após publicar")
+	}
+}
+
+func TestMemoryRelayQuota(t *testing.T) {
+	r := newSyncRig(t)
+	out := r.create(map[string]any{"name": "A", "company": true})
+	r.tick(0)
+	store, err := relay.OpenMem(relay.MemConfig{Dir: t.TempDir(), MaxConnBytes: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	next := memRelayTLS(t, false, func(http.Handler) http.Handler {
+		return relay.NewHub(relay.HubConfig{Token: memRelayToken, Mem: store}).MemHandler()
+	})
+	if err := changeRelay(t, r.lc, next); err == nil || !strings.Contains(err.Error(), "quota") {
+		t.Fatalf("quota não recusada: %v", err)
+	}
+	if v := readRelay(t, r.lc); v.Own || v.Pending != 0 {
+		t.Fatal("alterou o relay")
+	}
+	if m, _ := published(t, out.Link, out.Password); len(m.Projects) == 0 {
+		t.Fatal("perdeu a publicação")
+	}
+}
+
+func TestMemoryRelayRevision(t *testing.T) {
+	r := newSyncRig(t)
+	a := r.create(map[string]any{"name": "A", "company": true})
+	next := memRelayTLS(t, true, nil)
+	req := map[string]any{"url": next.URL, "token": next.Token, "pin": next.Pin, "preview": true}
+	var pv struct {
+		Moving   int
+		Revision string
+	}
+	if err := call(t, r.lc, "memory.relay.set", req, &pv, nil); err != nil || pv.Moving != 1 || pv.Revision == "" {
+		t.Fatal("pré-visualização", err)
+	}
+	r.revoking(a.Connector.ID)
+	r.create(map[string]any{"name": "B", "company": true})
+	req["preview"], req["revision"] = false, pv.Revision
+	if err := call(t, r.lc, "memory.relay.set", req, nil, nil); err == nil || upgradesOf(next.URL) != 0 || readRelay(t, r.lc).Connectors != 1 {
+		t.Fatal("trocou um conector com a mesma contagem")
+	}
+}
+
+func TestMemoryRelayRepair(t *testing.T) {
+	r := newSyncRig(t)
+	own := memRelayTLS(t, true, nil)
+	setRelay(t, r.lc, own)
+	out := r.create(map[string]any{"name": "A", "company": true})
+	path := r.f.h.relayPath()
+	bad := []byte("{incompleto")
+	if err := os.WriteFile(path, bad, 0600); err != nil {
+		t.Fatal(err)
+	}
+	r.restart()
+	r.tick(0)
+	lc := dialHub(t, r.f.h, memInstA)
+	if v := readRelay(t, lc); !v.Unreadable || v.URL != "" || v.HasToken || r.conn(out.Connector.ID).State == memory.ConnPublished || r.total.Load() != 0 {
+		t.Fatal("assumiu configuração após erro")
+	}
+	if v := setRelay(t, lc, own); v.Unreadable || !v.Own {
+		t.Fatal("reparação falhou")
+	}
+	entries, err := os.ReadDir(r.f.h.cfg.Store.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".bak") {
+			raw, err := os.ReadFile(filepath.Join(r.f.h.cfg.Store.dir, e.Name()))
+			found = err == nil && bytes.Equal(raw, bad)
+		}
+	}
+	if !found {
+		t.Fatal("falta cópia do ficheiro ilegível")
+	}
+	r.restart()
+	r.tick(0)
+	published(t, out.Link, out.Password)
+}
+
+func TestMemoryRelayNewerGeneration(t *testing.T) {
+	r := newSyncRig(t)
+	out := r.create(map[string]any{"name": "A", "company": true})
+	r.tick(0)
+	c := r.conn(out.Connector.ID)
+	// O estado local ficou atrás do relay antigo. A geração mais nova
+	// não pode ser substituída ao repetir a limpeza.
+	h := r.f.h
+	client, err := h.memClient(c.Relay, c.Pin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Seq += 10
+	pkgs, _, err := h.connBuild(c, connPkgs{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	blobs, _, manifest, err := h.sealPublication(c, &connVisitState{}, pkgs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write, _ := hex.DecodeString(c.WriteToken)
+	if _, err := client.Commit(t.Context(), c.ID, write, c.Seq+1, manifest, []string{blobs[0].Blob}); err != nil {
+		t.Fatal(err)
+	}
+	setRelay(t, r.lc, memRelayTLS(t, true, nil))
+	r.tick(0)
+	r.restart()
+	r.tick(time.Minute)
+	if len(r.f.h.memRelays.Cleanup) != 1 || r.f.h.memRelays.Cleanup[0].Fails != 2 {
+		t.Fatal("esqueceu o conflito")
+	}
+	if m, _ := published(t, out.Link, out.Password); m.Seq != c.Seq+1 || len(m.Projects) == 0 {
+		t.Fatal("substituiu a publicação posterior")
+	}
+	r.tick(time.Minute)
+	if r.commits.Load() != 0 {
+		t.Fatal("não aumentou a espera")
+	}
+}
+
+func TestMemoryRelayCleanupAfterDelete(t *testing.T) {
+	r := newSyncRig(t)
+	out := r.create(map[string]any{"name": "A", "company": true})
+	r.tick(0)
+	setRelay(t, r.lc, memRelayTLS(t, true, nil))
+	r.f.h.connTick(t.Context())
+	for _, op := range []string{"revoke", "delete"} {
+		if err := call(t, r.lc, "memory.conn."+op, connReq{ID: out.Connector.ID}, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r.restart()
+	r.tick(0)
+	if m, _ := published(t, out.Link, out.Password); len(m.Projects) != 0 || len(r.f.h.memRelays.Cleanup) != 0 {
+		t.Fatal("limpeza dependente do registo local")
 	}
 }

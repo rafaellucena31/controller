@@ -2,6 +2,7 @@ package hub
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -23,14 +25,26 @@ import (
 // Depois do rename a mudança é definitiva: o ciclo termina o que faltar
 // antes de publicar, sem depender de voltar a contactar o destino.
 type memoryRelays struct {
-	Own  *MemRelay  `json:"own,omitempty"`
-	Move *relayMove `json:"move,omitempty"`
+	Cleanup []relayCleanup `json:"cleanup,omitempty"`
+	Own     *MemRelay      `json:"own,omitempty"`
+	Move    *relayMove     `json:"move,omitempty"`
 	// Só para terminar revogações já pedidas, nunca para publicar.
 	Revoking map[string]*MemRelay `json:"revoking,omitempty"`
 }
 
+// Guardar o próprio manifesto para poder repetir o commit mesmo
+// depois de perder a resposta. O conector pode entretanto ser revogado.
+type relayCleanup struct {
+	Instance, ID    string
+	Old             MemRelay
+	Seq             uint64
+	Write, Manifest []byte
+	Confirmed       bool // conserva a confirmação se o dono apagar o registo local
+	Fails           int
+	Next            time.Time
+}
+
 type relayMove struct {
-	Old      *MemRelay
 	URL, Pin string
 	Items    []relayMoveItem
 }
@@ -38,12 +52,14 @@ type relayMove struct {
 type relayMoveItem struct {
 	Instance, ID string
 	Seq          uint64
-	Clear        bool
 }
 
 // memoryRelayLocked só se usa com relayMu (leitura durante toda a visita
 // ou pedido de conector, escrita durante toda a mudança).
 func (h *Hub) memoryRelayLocked() *MemRelay {
+	if h.relayErr != nil {
+		return nil
+	}
 	if h.memRelays.Own != nil {
 		return h.memRelays.Own
 	}
@@ -72,6 +88,9 @@ func (h *Hub) loadMemoryRelay() {
 	}
 	var cfg *memoryRelays
 	if err != nil || json.Unmarshal(raw, &cfg) != nil || cfg == nil ||
+		slices.ContainsFunc(cfg.Cleanup, func(p relayCleanup) bool {
+			return !memshare.ValidID(p.ID) || p.Instance == "" || p.Seq == 0 || len(p.Manifest) == 0 || len(p.Write) != memshare.TokenSize || checkRelayURL(p.Old.URL, p.Old.Pin) != nil
+		}) ||
 		cfg.Move != nil && checkRelayURL(cfg.Move.URL, cfg.Move.Pin) != nil ||
 		cfg.Own != nil && (cfg.Own.Token == "" || checkRelayURL(cfg.Own.URL, cfg.Own.Pin) != nil) {
 		h.relayErr = errors.New("não foi possível ler a configuração do relay das memórias")
@@ -113,6 +132,8 @@ func checkRelayURL(addr, pin string) error {
 }
 
 type relayView struct {
+	Unreadable bool   `json:"unreadable"`
+	Pending    int    `json:"pending"`
 	URL        string `json:"url"`
 	Pin        string `json:"pin"`
 	HasToken   bool   `json:"hasToken"`
@@ -122,7 +143,7 @@ type relayView struct {
 }
 
 func (h *Hub) relayViewLocked(n int) ([]byte, error) {
-	v := relayView{Own: h.memRelays.Own != nil, Rooms: h.cfg.MemRelay != nil, Connectors: n}
+	v := relayView{Unreadable: h.relayErr != nil, Pending: len(h.memRelays.Cleanup), Own: h.memRelays.Own != nil, Rooms: h.cfg.MemRelay != nil, Connectors: n}
 	if r := h.memoryRelayLocked(); r != nil {
 		v.URL, v.Pin, v.HasToken = r.URL, normPin(r.Pin), r.Token != ""
 	}
@@ -134,7 +155,12 @@ func (h *Hub) sharedConnectorsLocked() ([]memory.Connector, map[string]*MemRelay
 	if err != nil {
 		return nil, nil, err
 	}
-	live := all[:0]
+	live, revoking := h.splitConnectors(all)
+	return live, revoking, nil
+}
+
+func (h *Hub) splitConnectors(all []memory.Connector) ([]memory.Connector, map[string]*MemRelay) {
+	var live []memory.Connector
 	revoking := make(map[string]*MemRelay)
 	for _, c := range all {
 		switch c.State {
@@ -150,7 +176,7 @@ func (h *Hub) sharedConnectorsLocked() ([]memory.Connector, map[string]*MemRelay
 			live = append(live, c)
 		}
 	}
-	return live, revoking, nil
+	return live, revoking
 }
 
 func (h *Hub) memRelayGet(inst string, _ []byte) ([]byte, error) {
@@ -159,8 +185,8 @@ func (h *Hub) memRelayGet(inst string, _ []byte) ([]byte, error) {
 	}
 	h.relayMu.RLock()
 	defer h.relayMu.RUnlock()
-	if err := h.relayReadyLocked(); err != nil {
-		return nil, err
+	if h.memRelays.Move != nil {
+		return nil, h.relayReadyLocked()
 	}
 	cs, _, err := h.sharedConnectorsLocked()
 	if err != nil {
@@ -175,31 +201,29 @@ func (h *Hub) memRelaySet(inst string, data []byte) ([]byte, error) {
 	}
 	var req struct {
 		MemRelay
-		Preview  bool `json:"preview"`
-		Expected *int `json:"expected"`
+		Preview  bool   `json:"preview"`
+		Revision string `json:"revision"`
 	}
 	if err := decode(data, &req); err != nil {
 		return nil, err
 	}
-	if req.Preview {
-		h.relayMu.RLock()
-		defer h.relayMu.RUnlock()
-		if err := h.relayReadyLocked(); err != nil {
-			return nil, err
-		}
-	} else {
-		h.relayMu.Lock()
-		defer h.relayMu.Unlock()
+	h.relayMu.Lock()
+	defer h.relayMu.Unlock()
+	if req.Preview && h.memRelays.Move != nil {
+		return nil, h.relayReadyLocked()
+	}
+	if h.relayErr == nil {
 		if err := h.finishRelayMoveLocked(); err != nil {
 			return nil, err
 		}
 	}
 	old := h.memoryRelayLocked()
-	cs, revoking, err := h.sharedConnectorsLocked()
+	all, err := h.cfg.Memory.AllConnectors()
 	if err != nil {
 		return nil, err
 	}
-	cfg := memoryRelays{Revoking: revoking}
+	cs, revoking := h.splitConnectors(all)
+	cfg := memoryRelays{Revoking: revoking, Cleanup: slices.Clone(h.memRelays.Cleanup)}
 	target := h.cfg.MemRelay
 	req.URL = strings.TrimSpace(req.URL)
 	if req.URL != "" {
@@ -226,11 +250,12 @@ func (h *Hub) memRelaySet(inst string, data []byte) ([]byte, error) {
 			moving = append(moving, c)
 		}
 	}
+	revision := h.relayRevision(target, cfg.Own != nil, all)
 	if req.Preview {
-		return reply(map[string]int{"moving": len(moving)})
+		return reply(map[string]any{"moving": len(moving), "revision": revision})
 	}
-	if req.Expected != nil && *req.Expected != len(moving) {
-		return nil, errors.New("o número de conectores mudou entretanto. Volta a guardar para confirmar")
+	if req.Revision != revision {
+		return nil, errors.New("a configuração ou os conectores mudaram entretanto. Volta a guardar para confirmar")
 	}
 	for k, r := range revoking {
 		if target != nil && relay.SameRelay(r.URL, r.Pin, target.URL, target.Pin) {
@@ -244,19 +269,31 @@ func (h *Hub) memRelaySet(inst string, data []byte) ([]byte, error) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		if _, err = client.Caps(ctx); err != nil {
+		caps, err := client.Caps(ctx)
+		if err != nil {
 			return nil, fmt.Errorf("não foi possível confirmar o relay das memórias (%s). Verifica o endereço, o pin e a ligação direta do hub, sem proxy", connErrText(err))
 		}
 		if len(moving) > 0 {
-			cfg.Move, err = prepareRelayMove(ctx, old, target, client, moving)
+			// Se voltarmos a um relay com limpeza pendente, passa a ser
+			// de novo o destino. Nunca esvaziar uma publicação retomada.
+			cfg.Cleanup = slices.DeleteFunc(cfg.Cleanup, func(p relayCleanup) bool {
+				return relay.SameRelay(p.Old.URL, "", target.URL, "") && slices.ContainsFunc(moving, func(c memory.Connector) bool { return c.ID == p.ID && c.Instance == p.Instance })
+			})
+			err = h.prepareRelayMove(ctx, &cfg, target, client, moving, caps)
 			if err != nil {
 				return nil, err
 			}
 		}
 	}
+	if h.relayErr != nil {
+		if err := h.backupRelay(); err != nil {
+			return nil, fmt.Errorf("não foi possível guardar a cópia da configuração ilegível: %w", err)
+		}
+	}
 	if err = h.saveMemoryRelay(cfg); err != nil {
 		return nil, err
 	}
+	h.relayErr = nil
 	h.conns.mu.Lock()
 	h.conns.tokenRefus = false
 	h.conns.mu.Unlock()
@@ -269,25 +306,88 @@ func (h *Hub) memRelaySet(inst string, data []byte) ([]byte, error) {
 	return h.relayViewLocked(len(cs))
 }
 
-func prepareRelayMove(ctx context.Context, old, target *MemRelay, client *relay.MemClient, cs []memory.Connector) (*relayMove, error) {
-	m := &relayMove{Old: old, URL: client.Base(), Pin: normPin(target.Pin)}
+func (h *Hub) backupRelay() error {
+	raw, err := os.ReadFile(h.relayPath())
+	if err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(h.cfg.Store.dir, "memory-relay-*.bak")
+	if err != nil {
+		return err
+	}
+	if _, err = f.Write(raw); err == nil {
+		err = f.Sync()
+	}
+	return errors.Join(err, f.Close())
+}
+
+// A revisão cobre também uma troca de token e uma substituição de
+// conectores que não altere a contagem. Só o resumo sai do hub.
+func (h *Hub) relayRevision(target *MemRelay, own bool, all []memory.Connector) string {
+	sum := sha256.New()
+	enc := json.NewEncoder(sum)
+	enc.Encode([]any{target, own, h.memoryRelayLocked(), h.memRelays, h.relayErr != nil})
+	for _, c := range all {
+		enc.Encode([]string{c.Instance, c.ID, c.State, c.Relay, c.Pin})
+	}
+	return hex.EncodeToString(sum.Sum(nil))
+}
+
+func (h *Hub) prepareRelayMove(ctx context.Context, cfg *memoryRelays, target *MemRelay, client *relay.MemClient, cs []memory.Connector, caps relay.MemCaps) error {
+	m := &relayMove{URL: client.Base(), Pin: normPin(target.Pin)}
+	cfg.Move = m
 	for _, c := range cs {
 		res, st, err := connRegister(ctx, client, target.Token, c)
 		if res != regDone {
-			return nil, fmt.Errorf("o novo relay não confirmou o registo do conector %s… (%s). Mantém-se o relay anterior", c.ID[:8], connErrText(err))
+			return fmt.Errorf("o novo relay não confirmou o registo do conector %s… (%s). Mantém-se o relay anterior", c.ID[:8], connErrText(err))
 		}
-		item := relayMoveItem{Instance: c.Instance, ID: c.ID, Seq: max(c.Seq, st.Seq)}
-		// Uma troca de pin não deve apagar a publicação no mesmo servidor.
-		item.Clear = !relay.SameRelay(c.Relay, "", m.URL, "") && old != nil && relay.SameRelay(c.Relay, c.Pin, old.URL, old.Pin)
-		if item.Clear {
-			if item.Seq >= math.MaxUint64-1 {
-				return nil, errors.New("não há gerações livres para mudar o conector de relay")
+		clear := !relay.SameRelay(c.Relay, "", m.URL, "")
+		if st.Seq == math.MaxUint64 || c.Seq == math.MaxUint64 || clear && c.Seq == math.MaxUint64-1 {
+			return errors.New("não há gerações livres para mudar o conector de relay")
+		}
+		if clear {
+			// Reservar apenas a geração seguinte à conhecida na origem.
+			// Um destino adiantado não autoriza apagar gerações posteriores.
+			c.Seq++
+			p, err := h.newCleanup(c)
+			if err != nil {
+				return err
 			}
-			item.Seq++ // reserva uma geração para apagar no antigo
+			cfg.Cleanup = append(cfg.Cleanup, p)
 		}
-		m.Items = append(m.Items, item)
+		c.Seq = max(c.Seq, st.Seq)
+		if err := h.checkCapacity(c, caps); err != nil {
+			return fmt.Errorf("o conector %s… não cabe no novo relay (%w). Mantém-se o relay anterior", c.ID[:8], err)
+		}
+		m.Items = append(m.Items, relayMoveItem{Instance: c.Instance, ID: c.ID, Seq: c.Seq})
 	}
-	return m, nil
+	return nil
+}
+
+func (h *Hub) checkCapacity(c memory.Connector, caps relay.MemCaps) error {
+	pkgs, _, err := h.connBuild(c, connPkgs{})
+	if err != nil {
+		return err
+	}
+	if len(pkgs) > caps.MaxKeep || len(pkgs) > caps.MaxPendingBlobs {
+		return errors.New("demasiados pacotes")
+	}
+	c.Blobs = nil
+	blobs, _, manifest, err := h.sealPublication(c, &connVisitState{}, pkgs)
+	if err != nil {
+		return err
+	}
+	var size int64
+	for _, b := range blobs {
+		if b.Size > caps.MaxBlob {
+			return errors.New("pacote demasiado grande")
+		}
+		size += b.Size
+	}
+	if int64(len(manifest)) > caps.MaxManifest || size > caps.MaxPendingBytes || size+int64(len(manifest)) > caps.MaxConnBytes {
+		return errors.New("quota insuficiente para os pacotes e o manifesto")
+	}
+	return nil
 }
 
 func (h *Hub) resumeRelayMove() error {
@@ -307,25 +407,13 @@ func (h *Hub) finishRelayMoveLocked() error {
 	if m == nil {
 		return h.relayErr
 	}
-	var clear []memory.Connector
+
 	for _, it := range m.Items {
-		c, err := h.cfg.Memory.MoveConnector(it.Instance, it.ID, m.URL, m.Pin, it.Seq)
+		_, err := h.cfg.Memory.MoveConnector(it.Instance, it.ID, m.URL, m.Pin, it.Seq)
 		if err != nil {
 			return fmt.Errorf("mudança de relay pendente, o hub vai repetir: %w", err)
 		}
 		h.conns.forget(it.Instance, it.ID)
-		if it.Clear && m.Old != nil {
-			clear = append(clear, c)
-		}
-	}
-	// Só apagar depois de atualizar todos os ficheiros. Uma falha local
-	// não causa pedidos repetidos de limpeza nem acorda o ciclo em laço.
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	for _, c := range clear {
-		if err := clearOldRelay(ctx, m.Old, c); err != nil {
-			h.cfg.Log.Printf("memória: não foi possível apagar a publicação de %s… no relay antigo: %s", c.ID[:8], connErrText(err))
-		}
 	}
 	cfg := h.memRelays
 	cfg.Move = nil
@@ -364,13 +452,38 @@ func (h *Hub) pruneRevocations() {
 	}
 }
 
-// Revoke inutilizaria o id para sempre, mesmo ao voltar ao relay das salas.
-// Um commit sem blobs apaga os dados publicados e deixa apenas o registo
-// com um manifesto vazio. A publicação no destino usa a geração seguinte.
-func clearOldRelay(ctx context.Context, r *MemRelay, c memory.Connector) error {
-	client, err := relay.MemClientFor(r.URL, r.Pin, r.Token)
-	if err != nil {
-		return err
+func (p relayCleanup) published(c memory.Connector) bool {
+	return p.Instance == c.Instance && p.ID == c.ID && !c.Published.IsZero() && c.Seq > p.Seq && !relay.SameRelay(c.Relay, "", p.Old.URL, "")
+}
+
+// Antes de apagar um registo local já revogado, conservar a prova
+// de publicação no destino para as limpezas que ainda faltam.
+func (h *Hub) preserveCleanup(c memory.Connector) error {
+	if c.Published.IsZero() {
+		return nil
+	}
+	cfg := h.memRelays
+	cfg.Cleanup = slices.Clone(cfg.Cleanup)
+	changed := false
+	for i, p := range cfg.Cleanup {
+		if !p.Confirmed && p.published(c) {
+			cfg.Cleanup[i].Confirmed = true
+			changed = true
+		}
+	}
+	if changed {
+		return h.saveMemoryRelay(cfg)
+	}
+	return nil
+}
+
+func (h *Hub) newCleanup(c memory.Connector) (relayCleanup, error) {
+	old := MemRelay{URL: c.Relay, Pin: c.Pin}
+	for _, r := range []*MemRelay{h.memoryRelayLocked(), h.cfg.MemRelay} {
+		if r != nil && relay.SameRelay(c.Relay, c.Pin, r.URL, r.Pin) {
+			old = *r
+			break
+		}
 	}
 	var keys memshare.Keys
 	enc, _ := hex.DecodeString(c.EncKey)
@@ -378,8 +491,86 @@ func clearOldRelay(ctx context.Context, r *MemRelay, c memory.Connector) error {
 	write, _ := hex.DecodeString(c.WriteToken)
 	manifest, err := memshare.SealManifest(keys, c.ID, memshare.Manifest{Seq: c.Seq, Time: time.Now().UTC(), Name: "Partilha removida", Projects: []memshare.ManifestProject{}})
 	if err != nil {
-		return err
+		return relayCleanup{}, err
 	}
-	_, err = client.Commit(ctx, c.ID, write, c.Seq, manifest, nil)
-	return err
+	return relayCleanup{Instance: c.Instance, ID: c.ID, Old: old, Seq: c.Seq, Write: write, Manifest: manifest}, nil
+}
+
+func (h *Hub) retryRelayCleanup(ctx context.Context) {
+	h.relayMu.RLock()
+	pending := slices.Clone(h.memRelays.Cleanup)
+	h.relayMu.RUnlock()
+	for _, p := range pending {
+		if ctx.Err() != nil {
+			return
+		}
+		if h.conns.now().Before(p.Next) {
+			continue
+		}
+		attempted, err := h.tryRelayCleanup(ctx, p)
+		if !attempted {
+			continue
+		}
+		h.recordRelayCleanup(p, err)
+	}
+}
+
+func (h *Hub) cleanupIndex(p relayCleanup) int {
+	return slices.IndexFunc(h.memRelays.Cleanup, func(q relayCleanup) bool {
+		return p.Instance == q.Instance && p.ID == q.ID && p.Seq == q.Seq && p.Old == q.Old
+	})
+}
+
+func (h *Hub) tryRelayCleanup(ctx context.Context, p relayCleanup) (bool, error) {
+	h.relayMu.RLock()
+	defer h.relayMu.RUnlock()
+	if h.relayReadyLocked() != nil || h.cleanupIndex(p) < 0 {
+		return false, nil
+	}
+	// MoveConnector repõe Published a zero. Só a confirmação do commit
+	// (ou a reconciliação pelo State) a preenche no destino.
+	if !p.Confirmed {
+		c, err := h.connFind(p.Instance, p.ID)
+		if err != nil || !p.published(c) {
+			return false, nil
+		}
+	}
+	if p.Old.Token == "" {
+		return true, errOtherRelay
+	}
+	client, err := relay.MemClientFor(p.Old.URL, p.Old.Pin, p.Old.Token)
+	if err != nil {
+		return true, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	_, err = client.Commit(ctx, p.ID, p.Write, p.Seq, p.Manifest, nil)
+	var pe *memshare.Error
+	if errors.As(err, &pe) && (pe.Code == memshare.CodeRevoked || pe.Code == memshare.CodeUnknownConnector) {
+		return true, nil
+	}
+	return true, err
+}
+
+func (h *Hub) recordRelayCleanup(p relayCleanup, attempt error) {
+	h.relayMu.Lock()
+	defer h.relayMu.Unlock()
+	i := h.cleanupIndex(p)
+	if i < 0 {
+		return
+	}
+	cfg := h.memRelays
+	cfg.Cleanup = slices.Clone(cfg.Cleanup)
+	if attempt == nil {
+		cfg.Cleanup = slices.Delete(cfg.Cleanup, i, i+1)
+	} else {
+		h.cfg.Log.Printf("memória: limpeza de %s… no relay antigo por confirmar: %s", p.ID[:8], connErrText(attempt))
+		p.Confirmed = true
+		p.Fails++
+		p.Next = h.conns.now().Add(connBackoff(p.Fails))
+		cfg.Cleanup[i] = p
+	}
+	if err := h.saveMemoryRelay(cfg); err != nil {
+		h.cfg.Log.Printf("memória: gravar limpeza: %v", err)
+	}
 }

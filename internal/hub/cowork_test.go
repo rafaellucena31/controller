@@ -46,7 +46,7 @@ func newCoworkRig(t *testing.T, be Backend) *coworkRig {
 }
 
 func (r *coworkRig) newHub(be Backend) *Hub {
-	h := New(Config{PSK: testPSK, Store: r.st, Backend: be, ShareURL: "https://relay.exemplo/", ShareListen: func(id, secret string) (net.Listener, error) {
+	h := New(Config{PSK: testPSK, Store: r.st, Backend: be, ShareURL: "https://relay.exemplo/", ShareListen: func(ctx context.Context, id, secret string) (net.Listener, error) {
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			return nil, err
@@ -483,17 +483,17 @@ func TestCoworkSurvivesRestart(t *testing.T) {
 	clear(r.secrets)
 	r.h = r.newHub(&fakeBackend{})
 	listen := r.h.cfg.ShareListen
-	r.h.cfg.ShareListen = func(id, secret string) (net.Listener, error) {
-		if len(r.h.coworkListing(cwInst).Shares) != 0 {
+	r.h.cfg.ShareListen = func(ctx context.Context, id, secret string) (net.Listener, error) {
+		if list := r.h.coworkListing(cwInst).Shares; len(list) != 1 || !list[0].Pending || list[0].URL != "" {
 			t.Error("link publicado antes da confirmação")
 		}
-		return listen(id, secret)
+		return listen(ctx, id, secret)
 	}
 	changed := r.h.cowork.wait()
-	r.h.StartCowork()
+	r.h.LoadCowork()()
 	select {
 	case <-changed:
-	default:
+	case <-time.After(5 * time.Second):
 		t.Fatal("faltou avisar do registo")
 	}
 	_, seen := r.enter(inf, "iPhone")
@@ -672,9 +672,9 @@ func TestCoworkPendingRegistration(t *testing.T) {
 	s := r.session(own)
 	saved := r.create(own, s.ID, ShareFull)
 	r.h = r.newHub(&fakeBackend{})
-	r.h.cfg.ShareListen = func(string, string) (net.Listener, error) { return nil, net.ErrClosed }
-	r.h.StartCowork()
-	if len(r.h.coworkListing(cwInst).Shares) != 0 {
+	r.h.cfg.ShareListen = func(context.Context, string, string) (net.Listener, error) { return nil, net.ErrClosed }
+	r.h.LoadCowork()()
+	if list := r.h.coworkListing(cwInst).Shares; len(list) != 1 || !list[0].Pending || list[0].URL != "" {
 		t.Fatal("link sem registo anunciado")
 	}
 	r.h.cowork.mu.Lock()
@@ -691,5 +691,140 @@ func TestCoworkPendingRegistration(t *testing.T) {
 	var out struct{ Revoked bool }
 	if err := call(t, own, "cowork.revoke", map[string]string{"id": saved.ID}, &out, nil); err != nil || !out.Revoked {
 		t.Fatalf("revogação durante o registo: %v", err)
+	}
+}
+
+type lateShareListener struct {
+	net.Listener
+	closed chan struct{}
+}
+
+func (l *lateShareListener) Close() error {
+	close(l.closed)
+	return l.Listener.Close()
+}
+
+func TestCoworkRestoreBarrier(t *testing.T) {
+	r := newCoworkRig(t, &fakeBackend{})
+	own := r.owner(t.TempDir())
+	s := r.session(own)
+	fast := r.create(own, s.ID, ShareFull)
+	slow := r.create(own, s.ID, ShareView)
+	r.h = r.newHub(&fakeBackend{})
+	h := r.h
+	listen := h.cfg.ShareListen
+	arrived := make(chan context.Context, 1)
+	release := make(chan struct{})
+	closed := make(chan struct{})
+	h.cfg.ShareListen = func(ctx context.Context, id, secret string) (net.Listener, error) {
+		ln, err := listen(ctx, id, secret)
+		if id == slow.ID && err == nil {
+			arrived <- ctx
+			<-release // simular confirmação tardia mesmo após cancelamento
+			return &lateShareListener{ln, closed}, nil
+		}
+		return ln, err
+	}
+	start := h.LoadCowork()
+	list := h.coworkListing(cwInst).Shares
+	if len(list) != 2 || !list[0].Pending || !list[1].Pending || list[0].URL != "" || list[1].URL != "" {
+		t.Fatal("reservas em falta antes de Serve")
+	}
+	changed := h.cowork.wait()
+	started := make(chan struct{})
+	go func() { start(); close(started) }()
+	var ctx context.Context
+	select {
+	case ctx = <-arrived:
+	case <-time.After(5 * time.Second):
+		t.Fatal("não iniciou a escuta")
+	}
+	select {
+	case <-changed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a escuta lenta bloqueou a outra")
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("o arranque esperou pela rede")
+	}
+	list = h.coworkListing(cwInst).Shares
+	if len(list) != 2 || list[0].URL != fast.URL || list[0].Pending || !list[1].Pending || list[1].URL != "" {
+		t.Fatal("estado dos registos")
+	}
+	own = r.owner(t.TempDir())
+	if err := call(t, own, "cowork.revoke", map[string]string{"id": slow.ID}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("não cancelou a espera")
+	}
+	close(release)
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("escuta tardia ficou aberta")
+	}
+	if len(h.coworkListing(cwInst).Shares) != 1 {
+		t.Fatal("link revogado voltou")
+	}
+}
+
+func TestCoworkCreateReservation(t *testing.T) {
+	r := newCoworkRig(t, &fakeBackend{})
+	own := r.owner(t.TempDir())
+	s := r.session(own)
+	h := r.h
+	for i := range maxShares - 1 {
+		id := string(rune('a' + i))
+		h.cowork.shares[id] = &share{Share: Share{ID: id}, creating: true}
+	}
+	arrived, release := make(chan struct{}, 2), make(chan struct{})
+	listen := h.cfg.ShareListen
+	h.cfg.ShareListen = func(ctx context.Context, id, secret string) (net.Listener, error) {
+		arrived <- struct{}{}
+		<-release
+		return listen(ctx, id, secret)
+	}
+	data, _ := json.Marshal(map[string]string{"session": s.ID, "level": ShareFull, "password": cwPass})
+	create := func() <-chan error {
+		done := make(chan error, 1)
+		go func() { _, err := h.coworkCreate(own, cwInst, data); done <- err }()
+		return done
+	}
+	first := create()
+	select {
+	case <-arrived:
+	case <-time.After(5 * time.Second):
+		t.Fatal("não tentou o registo")
+	}
+	select {
+	case err := <-create():
+		if err == nil || !strings.Contains(err.Error(), "32") {
+			t.Fatal("não respeitou o limite", err)
+		}
+	case <-arrived:
+		t.Fatal("deixou abrir o 33.º link")
+	case <-time.After(5 * time.Second):
+		t.Fatal("a vaga não foi reservada")
+	}
+	if err := call(t, own, "session.delete", map[string]string{"session": s.ID}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	if err := <-first; err == nil {
+		t.Fatal("instalou um link para conversa apagada")
+	}
+	b, err := os.ReadFile(h.sharesPath())
+	if err != nil || string(b) != "[]" {
+		t.Fatal("gravou uma reserva provisória", err)
+	}
+	h.cowork.mu.Lock()
+	defer h.cowork.mu.Unlock()
+	if len(h.cowork.shares) != maxShares-1 {
+		t.Fatal("não libertou a vaga")
 	}
 }

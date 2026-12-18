@@ -16,7 +16,7 @@ func TestShareListenerGuestKey(t *testing.T) {
 	ts := httptest.NewServer(relay.NewHub(relay.HubConfig{Token: token, DialWait: 2 * time.Second}))
 	defer ts.Close()
 	listen := shareListener(relay.Options{URL: ts.URL, Room: "compilot", Token: token}, nil)
-	ln, err := listen(id, secret)
+	ln, err := listen(t.Context(), id, secret)
 	if err != nil {
 		t.Fatal(err)
 	}

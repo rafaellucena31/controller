@@ -255,7 +255,12 @@ type Listener struct {
 
 // Listen só devolve a escuta depois da confirmação cifrada do registo.
 func Listen(o Options, logf func(format string, a ...any)) (*Listener, error) {
-	l, err := NewListener(o, logf)
+	return ListenContext(context.Background(), o, logf)
+}
+
+// ListenContext associa o registo e a escuta ao tempo de vida do link.
+func ListenContext(ctx context.Context, o Options, logf func(string, ...any)) (*Listener, error) {
+	l, err := newListener(ctx, o, logf)
 	if err != nil {
 		return nil, err
 	}
@@ -271,13 +276,17 @@ func Listen(o Options, logf func(format string, a ...any)) (*Listener, error) {
 // NewListener adia o primeiro registo até Accept. Serve os processos
 // permanentes que têm de arrancar e religar mesmo sem rede.
 func NewListener(o Options, logf func(format string, a ...any)) (*Listener, error) {
+	return newListener(context.Background(), o, logf)
+}
+
+func newListener(parent context.Context, o Options, logf func(string, ...any)) (*Listener, error) {
 	if err := o.Validate(); err != nil {
 		return nil, err
 	}
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(parent)
 	o.GuestKey = slices.Clone(o.GuestKey)
 	return &Listener{o: o, logf: logf, ctx: ctx, cancel: cancel}, nil
 }

@@ -160,6 +160,7 @@ func (r *syncRig) tick(d time.Duration) {
 	r.states.Store(0)
 	r.total.Store(0)
 	r.f.h.connTick(context.Background())
+	r.f.h.retryRelayCleanup(context.Background())
 }
 
 // counts dá os pedidos da última volta: registos, envios, commits, estados.

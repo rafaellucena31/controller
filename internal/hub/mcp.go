@@ -16,9 +16,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/rafaellucena31/controller/internal/link"
-	"github.com/rafaellucena31/controller/internal/protocol"
-	"github.com/rafaellucena31/controller/internal/tools"
+	"app/internal/link"
+	"app/internal/protocol"
+	"app/internal/tools"
 )
 
 // O Claude Code fala MCP com um processo filho por stdin/stdout. Esse processo

@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/rafaellucena31/controller/internal/memory"
+	"app/internal/memory"
 )
 
 // backendFunc é um Backend feito de uma função (para simular respostas).

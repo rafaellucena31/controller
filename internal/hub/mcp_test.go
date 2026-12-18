@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/rafaellucena31/controller/internal/link"
-	"github.com/rafaellucena31/controller/internal/secure"
+	"app/internal/link"
+	"app/internal/secure"
 )
 
 // linkPair devolve o lado do hub e o lado do agent de um canal cifrado. setup

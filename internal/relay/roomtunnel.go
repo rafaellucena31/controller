@@ -26,9 +26,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"app/internal/secure"
+	"app/internal/tunnelwire"
 	"github.com/coder/websocket"
-	"github.com/rafaellucena31/controller/internal/secure"
-	"github.com/rafaellucena31/controller/internal/tunnelwire"
 )
 
 // tunnelRoomMethod é o "método" do pacote que pede uma sala.
@@ -152,57 +152,14 @@ func (c *handshakeConn) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// openTunnel abre um túnel: o upgrade para u (com hc: o pin; nunca segue
-// redirecionamentos) e o canal secure com psk. O ctx limita só a abertura,
-// e o handshake dura no máximo tunnelHandshake. raw é a ligação por baixo
-// (fechá-la fecha tudo); a vida dela não depende do ctx.
-func openTunnel(ctx context.Context, u string, hc *http.Client, psk []byte, grace, every time.Duration) (*secure.Conn, net.Conn, error) {
-	client, under := recordDial(ctx, hc)
-	// Dial ainda pode ler o corpo de um 101 inválido depois de o HTTP
-	// largar a ligação. O corte cobre também essa leitura.
-	stopDial := context.AfterFunc(ctx, func() {
-		if c := under(); c != nil {
-			c.Close()
-		}
-	})
-	ws, resp, err := websocket.Dial(ctx, u, &websocket.DialOptions{HTTPClient: client})
-	if err != nil {
-		stopDial()
-		if c := under(); c != nil {
-			c.Close()
-		}
-		if ctx.Err() != nil {
-			return nil, nil, ctx.Err()
-		}
-		if resp != nil && resp.StatusCode != http.StatusSwitchingProtocols {
-			return nil, nil, &tunnelStatusError{resp.StatusCode}
-		}
-		return nil, nil, err
-	}
-	life, cancel := context.WithCancel(context.Background())
-	end := wsEnd{ws: ws, conn: under(), grace: grace}
-	nc := end.hard(websocket.NetConn(life, ws, websocket.MessageBinary))
-	raw := &tunRaw{Conn: nc, end: end, cancel: cancel}
-	ws.SetReadLimit(maxFrame) // depois do NetConn, que o tira
-	go pinger(life, ws, raw.abort, every)
-	dl := time.Now().Add(tunnelHandshake)
-	if d, ok := ctx.Deadline(); ok && d.Before(dl) {
-		dl = d
-	}
-	raw.SetWriteDeadline(dl)
-	nc.limitRead(dl)
-	stop := context.AfterFunc(ctx, raw.abort)
-	if !stopDial() {
-		stop()
-		raw.abort()
-		return nil, nil, ctx.Err()
-	}
+// O handshake e a interpretação da resposta são comuns aos dois transportes.
+func finishTunnel(ctx context.Context, raw net.Conn, psk []byte, stop func() bool) (*secure.Conn, net.Conn, error) {
 	sc, err := secure.Client(&handshakeConn{Conn: raw, waiting: true}, psk)
 	if !stop() && err == nil {
 		err = ctx.Err()
 	}
 	if err != nil {
-		raw.abort()
+		abortConn(raw)
 		switch {
 		case ctx.Err() != nil:
 			return nil, nil, ctx.Err()
@@ -238,6 +195,9 @@ func connect(ctx context.Context, o Options, role string) (net.Conn, error) {
 	}
 	return connectRoom(ctx, o, role, nil)
 }
+
+// ErrRoomFull indica que o relay recusou a entrada por falta de vaga.
+var ErrRoomFull = errors.New("relay: sala cheia; tente mais tarde")
 
 // ErrGuestAuth indica que o relay fechou antes de responder à chave do link.
 var ErrGuestAuth = errors.New("relay: link inválido ou revogado")
@@ -361,7 +321,7 @@ func connectRoom(ctx context.Context, o Options, role string, guestPSK []byte) (
 	case status == http.StatusNotFound:
 		err = ErrNoListener
 	case status == http.StatusTooManyRequests:
-		err = errors.New("relay: sala cheia; tente mais tarde")
+		err = ErrRoomFull
 	case status == http.StatusNotImplemented:
 		err = errors.New("relay: este relay não tem as salas pelo túnel (é uma versão antiga: atualiza-o)")
 	default:

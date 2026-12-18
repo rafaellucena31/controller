@@ -26,8 +26,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/rafaellucena31/controller/internal/memshare"
-	"github.com/rafaellucena31/controller/internal/secure"
+	"app/internal/memshare"
+	"app/internal/secure"
 )
 
 var (

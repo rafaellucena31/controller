@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/rafaellucena31/controller/internal/secure"
+	"app/internal/secure"
 )
 
 var testPSK = secure.DeriveKey("password-de-teste-do-tunel-1")

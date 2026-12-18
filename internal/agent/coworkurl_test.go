@@ -11,9 +11,9 @@ import (
 
 	"github.com/coder/websocket"
 
-	"github.com/rafaellucena31/controller/internal/hub"
-	"github.com/rafaellucena31/controller/internal/relay"
-	"github.com/rafaellucena31/controller/internal/tunnelwire"
+	"app/internal/hub"
+	"app/internal/relay"
+	"app/internal/tunnelwire"
 )
 
 func TestShareBase(t *testing.T) {

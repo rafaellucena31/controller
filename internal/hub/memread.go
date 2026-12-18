@@ -10,7 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/rafaellucena31/controller/internal/memory"
+	"app/internal/memory"
 )
 
 // O leitor da memória automática: um turno curto do Claude lê um bocado de

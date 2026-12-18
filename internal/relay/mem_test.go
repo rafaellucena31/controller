@@ -18,8 +18,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/rafaellucena31/controller/internal/memory"
-	"github.com/rafaellucena31/controller/internal/memshare"
+	"app/internal/memory"
+	"app/internal/memshare"
 )
 
 // memEnv é um relay com memória externa e um conector por registar.

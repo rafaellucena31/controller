@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/rafaellucena31/controller/internal/memshare"
+	"app/internal/memshare"
 )
 
 // tapListener guarda tudo o que passa no fio, nos dois sentidos.

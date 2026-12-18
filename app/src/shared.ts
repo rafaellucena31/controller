@@ -1,5 +1,11 @@
 // Tipos partilhados entre o processo principal e a interface.
 
+// O esbuild escolhe o canal. Por omissão usam-se os nomes da app do dono.
+declare const __GUEST_PAGE__: boolean;
+const guestPage = typeof __GUEST_PAGE__ !== 'undefined' && __GUEST_PAGE__;
+export const PRODUCT_NAME = guestPage ? 'assistente' : 'COMPILOT';
+export const EVENT_PREFIX = guestPage ? 'hub_' : 'compilot_';
+
 export type Executor = 'claude' | 'copilot';
 
 /** Definições sem segredos: é isto que a interface vê. */

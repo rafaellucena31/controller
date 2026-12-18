@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/rafaellucena31/controller/internal/secure"
+	"app/internal/secure"
 )
 
 // Conn é a ligação a uma sala por cima do canal, como net.Conn: os dados

@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/rafaellucena31/controller/internal/memory"
+	"app/internal/memory"
 )
 
 type nopWriteCloser struct{}

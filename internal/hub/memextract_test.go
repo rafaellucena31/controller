@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/rafaellucena31/controller/internal/memory"
+	"app/internal/memory"
 )
 
 // Evento real do Claude Code 2.1.346 (só a parte que interessa).

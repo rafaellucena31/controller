@@ -19,7 +19,7 @@ import (
 	"io"
 	"sync"
 
-	"github.com/rafaellucena31/controller/internal/secure"
+	"app/internal/secure"
 )
 
 // Kind classifica cada frame.

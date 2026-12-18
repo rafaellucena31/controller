@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/rafaellucena31/controller/internal/link"
-	"github.com/rafaellucena31/controller/internal/secure"
+	"app/internal/link"
+	"app/internal/secure"
 )
 
 // O binário de testes faz de Codex CLI quando esta variável aponta para um

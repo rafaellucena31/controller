@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"app/internal/tunnelwire"
 	"github.com/coder/websocket"
-	"github.com/rafaellucena31/controller/internal/tunnelwire"
 )
 
 // logBuf junta o log do relay, para o teste o ler.

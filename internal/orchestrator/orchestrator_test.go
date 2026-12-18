@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/rafaellucena31/controller/internal/hub"
-	"github.com/rafaellucena31/controller/internal/tools"
+	"app/internal/hub"
+	"app/internal/tools"
 )
 
 // TestHelperCopilot faz de Copilot CLI quando o teste se lança a si próprio:

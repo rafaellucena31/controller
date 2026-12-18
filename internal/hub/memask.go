@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/rafaellucena31/controller/internal/memory"
+	"app/internal/memory"
 )
 
 // Os pedidos curtos que o próprio hub faz a um modelo («Pedir correção» e a

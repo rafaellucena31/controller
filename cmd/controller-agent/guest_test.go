@@ -14,11 +14,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/rafaellucena31/controller/internal/hub"
-	"github.com/rafaellucena31/controller/internal/link"
-	"github.com/rafaellucena31/controller/internal/relay"
-	"github.com/rafaellucena31/controller/internal/secure"
-	"github.com/rafaellucena31/controller/internal/tunnelwire"
+	"app/internal/hub"
+	"app/internal/link"
+	"app/internal/relay"
+	"app/internal/secure"
+	"app/internal/tunnelwire"
 )
 
 func TestAgentGuestDoor(t *testing.T) {

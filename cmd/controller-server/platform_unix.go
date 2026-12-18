@@ -11,7 +11,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/rafaellucena31/controller/internal/config"
+	"app/internal/config"
 )
 
 func platformInit() {}

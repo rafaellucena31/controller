@@ -25,7 +25,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/rafaellucena31/controller/internal/link"
+	"app/internal/link"
 )
 
 // liveSession é o processo vivo de uma conversa em controlo remoto.

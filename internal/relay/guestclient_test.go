@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/rafaellucena31/controller/internal/tunnelwire"
+	"app/internal/tunnelwire"
 )
 
 func TestDialGuestPair(t *testing.T) {
@@ -110,7 +110,7 @@ func TestDialGuestControls(t *testing.T) {
 			}
 			defer leave()
 		}
-		if _, err := DialGuest(ctx, o, "link"); err == nil || !strings.Contains(err.Error(), "sala cheia") {
+		if _, err := DialGuest(ctx, o, "link"); !errors.Is(err, ErrRoomFull) {
 			t.Fatalf("sem vaga: %v", err)
 		}
 	})

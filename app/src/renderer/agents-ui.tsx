@@ -1,6 +1,7 @@
 // Agentes de uma conversa: o bloco na resposta, o contador no cabeçalho e o
 // painel onde se vê o que cada um está a fazer.
 import { createContext, useContext, useEffect, useRef, useState } from 'react';
+import { PRODUCT_NAME } from '../shared';
 import { fmtDuration, fmtTokens, type AgentRun, type AgentStatus } from './agents';
 import { Markdown } from './md';
 
@@ -149,7 +150,7 @@ export function AgentsBadge({ agents }: { agents: AgentRun[] }) {
       ? `${plural(running.length, 'agente a correr', 'agentes a correr')} nesta conversa. Carrega para ver o que cada um está a fazer.`
       : agents.length > 0
         ? `Nenhum agente a correr. ${plural(agents.length, 'agente já terminou', 'agentes já terminaram')} nesta conversa: carrega para ver.`
-        : 'Nenhum agente nesta conversa. Quando o COMPILOT lançar agentes, aparecem aqui.';
+        : `Nenhum agente nesta conversa. Quando o ${PRODUCT_NAME} lançar agentes, aparecem aqui.`;
 
   return (
     <span className="agents-wrap" ref={wrap}>
@@ -176,7 +177,7 @@ export function AgentsBadge({ agents }: { agents: AgentRun[] }) {
             </span>
           </div>
           {agents.length === 0 ? (
-            <p className="agents-empty">Nenhum agente foi lançado nesta conversa. Quando o COMPILOT dividir o trabalho por agentes, aparecem aqui, cada um com o que está a fazer.</p>
+            <p className="agents-empty">Nenhum agente foi lançado nesta conversa. Quando o {PRODUCT_NAME} dividir o trabalho por agentes, aparecem aqui, cada um com o que está a fazer.</p>
           ) : (
             <div className="agents-list">
               {sorted.map((a) => (

@@ -17,10 +17,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/rafaellucena31/controller/internal/link"
-	"github.com/rafaellucena31/controller/internal/memory"
-	"github.com/rafaellucena31/controller/internal/memshare"
-	"github.com/rafaellucena31/controller/internal/relay"
+	"app/internal/link"
+	"app/internal/memory"
+	"app/internal/memshare"
+	"app/internal/relay"
 )
 
 // extRig é o syncRig com a ALS a partilhar (empresa e todos os projetos) e

@@ -6,8 +6,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/rafaellucena31/controller/internal/link"
-	"github.com/rafaellucena31/controller/internal/memory"
+	"app/internal/link"
+	"app/internal/memory"
 )
 
 // Métodos memory.* do módulo Memória da app. Quem os chama é o utilizador:

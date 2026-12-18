@@ -17,10 +17,10 @@ import (
 	"testing"
 	"time"
 
+	"app/internal/memshare"
+	"app/internal/secure"
+	"app/internal/tunnelwire"
 	"github.com/coder/websocket"
-	"github.com/rafaellucena31/controller/internal/memshare"
-	"github.com/rafaellucena31/controller/internal/secure"
-	"github.com/rafaellucena31/controller/internal/tunnelwire"
 )
 
 // legacyWS é o WebSocket de uma ponta pelo caminho antigo (um cliente por

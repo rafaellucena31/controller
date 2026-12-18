@@ -16,13 +16,14 @@ import (
 	"testing"
 	"time"
 
+	"app/internal/secure"
+	"app/internal/tunnelwire"
 	"github.com/coder/websocket"
-	"github.com/rafaellucena31/controller/internal/secure"
-	"github.com/rafaellucena31/controller/internal/tunnelwire"
 )
 
 func TestTunnelRoot(t *testing.T) {
 	h := NewHub(HubConfig{Token: testToken})
+	h.page = nil // relay compilado sem a página
 	for _, path := range []string{"/", "/v1/ws", "/desconhecido"} {
 		w := httptest.NewRecorder()
 		r := httptest.NewRequest("GET", path, nil)

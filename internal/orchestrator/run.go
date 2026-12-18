@@ -14,8 +14,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/rafaellucena31/controller/internal/hub"
-	"github.com/rafaellucena31/controller/internal/tools"
+	"app/internal/hub"
+	"app/internal/tools"
 )
 
 // Env é o que o orquestrador precisa de quem o aloja (o agent).

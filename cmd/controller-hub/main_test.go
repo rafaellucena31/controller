@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/rafaellucena31/controller/internal/relay"
+	"app/internal/relay"
 )
 
 func TestShareListenerGuestKey(t *testing.T) {

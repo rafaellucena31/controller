@@ -6,7 +6,7 @@ import (
 	"sort"
 	"time"
 
-	"github.com/rafaellucena31/controller/internal/memory"
+	"app/internal/memory"
 )
 
 // Fase 2 da memória: ler as conversas paradas e tirar delas o que o modelo se

@@ -22,10 +22,10 @@ import (
 	"sync"
 	"time"
 
+	"app/internal/memshare"
+	"app/internal/secure"
+	"app/internal/tunnelwire"
 	"github.com/coder/websocket"
-	"github.com/rafaellucena31/controller/internal/memshare"
-	"github.com/rafaellucena31/controller/internal/secure"
-	"github.com/rafaellucena31/controller/internal/tunnelwire"
 )
 
 // TunnelPath é o único caminho do túnel. Fixo e sem nada que identifique

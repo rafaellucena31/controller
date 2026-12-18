@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,8 +10,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/rafaellucena31/controller/internal/link"
-	"github.com/rafaellucena31/controller/internal/tools"
+	"app/internal/link"
+	"app/internal/tools"
 )
 
 // O lado de quem entra por um link de coworking (ver cowork.go). Um convidado
@@ -57,7 +58,7 @@ func (g *guest) register() {
 
 var (
 	errShareGone    = errors.New("esta conversa já não existe")
-	errShareOffline = errors.New("a máquina está desligada: abre o COMPILOT nela (pode estar bloqueado) e liga-o ao relay")
+	errShareOffline = errors.New("a máquina está desligada: pede ao dono que volte a ligar o assistente ao relay")
 	errShareView    = errors.New("este link só deixa ver a conversa")
 )
 
@@ -229,7 +230,7 @@ func (o *outbox) take(ctx context.Context) ([][]byte, error) {
 // watch envia ao convidado a conversa inteira e o que for acontecendo nela,
 // venha o pedido de onde vier: o estado (cowork_state), o histórico
 // (cowork_history), o início e o fim de cada pedido (cowork_turn, cowork_end)
-// e, pelo meio, os eventos dele tal como o COMPILOT os recebe.
+// e, pelo meio, os eventos dele com o prefixo do canal dos convidados.
 //
 // Quem perdeu a ligação a meio de um pedido volta com turn e from (quantos
 // eventos dele já tem) e continua daí, sem receber outra vez o histórico.
@@ -281,11 +282,43 @@ func (g *guest) watch(ctx context.Context, data []byte, stream func([]byte) erro
 			return nil, err
 		}
 		for _, b := range q {
-			if err := stream(b); err != nil {
+			if err := stream(guestEvent(b)); err != nil {
 				return nil, err
 			}
 		}
 	}
+}
+
+// guestEvent troca só o type de topo, à saída, também na retoma. O original
+// pode estar guardado no pedido e a ser lido ao mesmo tempo pelo dono.
+func guestEvent(b []byte) []byte {
+	const prefix = "compilot_"
+	if !bytes.Contains(b, []byte(prefix)) {
+		return b
+	}
+	d := json.NewDecoder(bytes.NewReader(b))
+	if tok, err := d.Token(); err != nil || tok != json.Delim('{') {
+		return b
+	}
+	for d.More() {
+		key, err := d.Token()
+		var value json.RawMessage
+		if err != nil || d.Decode(&value) != nil {
+			return b
+		}
+		if key != "type" {
+			continue
+		}
+		if bytes.HasPrefix(value, []byte(`"`+prefix)) {
+			start := int(d.InputOffset()) - len(value) + 1
+			out := make([]byte, 0, len(b))
+			out = append(out, b[:start]...)
+			out = append(out, "hub_"...)
+			return append(out, b[start+len(prefix):]...)
+		}
+		break
+	}
+	return b
 }
 
 // history envia a conversa até ao pedido em curso (se houver) e devolve o

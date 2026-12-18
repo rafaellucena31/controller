@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/rafaellucena31/controller/internal/client"
-	"github.com/rafaellucena31/controller/internal/relay"
-	"github.com/rafaellucena31/controller/internal/secure"
+	"app/internal/client"
+	"app/internal/relay"
+	"app/internal/secure"
 )
 
 func startRelayed(t *testing.T, mod func(*Config)) relay.Options {

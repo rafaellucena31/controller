@@ -14,12 +14,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/rafaellucena31/controller/internal/config"
-	"github.com/rafaellucena31/controller/internal/protocol"
-	"github.com/rafaellucena31/controller/internal/relay"
-	"github.com/rafaellucena31/controller/internal/runner"
-	"github.com/rafaellucena31/controller/internal/secure"
-	"github.com/rafaellucena31/controller/internal/server"
+	"app/internal/config"
+	"app/internal/protocol"
+	"app/internal/relay"
+	"app/internal/runner"
+	"app/internal/secure"
+	"app/internal/server"
 )
 
 func main() {

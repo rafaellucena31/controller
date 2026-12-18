@@ -16,10 +16,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/rafaellucena31/controller/internal/client"
-	"github.com/rafaellucena31/controller/internal/protocol"
-	"github.com/rafaellucena31/controller/internal/runner"
-	"github.com/rafaellucena31/controller/internal/secure"
+	"app/internal/client"
+	"app/internal/protocol"
+	"app/internal/runner"
+	"app/internal/secure"
 )
 
 const testPW = "password-de-teste-123"

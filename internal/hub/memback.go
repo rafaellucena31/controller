@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/rafaellucena31/controller/internal/memory"
+	"app/internal/memory"
 )
 
 // «Processar conversas anteriores»: lê o passado de cada conversa (o que já lá

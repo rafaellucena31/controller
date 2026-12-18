@@ -15,14 +15,14 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/rafaellucena31/controller/internal/config"
-	"github.com/rafaellucena31/controller/internal/hub"
-	"github.com/rafaellucena31/controller/internal/memory"
-	"github.com/rafaellucena31/controller/internal/protocol"
-	"github.com/rafaellucena31/controller/internal/relay"
-	"github.com/rafaellucena31/controller/internal/secure"
-	"github.com/rafaellucena31/controller/internal/tunnel"
-	"github.com/rafaellucena31/controller/internal/tunnelwire"
+	"app/internal/config"
+	"app/internal/hub"
+	"app/internal/memory"
+	"app/internal/protocol"
+	"app/internal/relay"
+	"app/internal/secure"
+	"app/internal/tunnel"
+	"app/internal/tunnelwire"
 )
 
 func main() {

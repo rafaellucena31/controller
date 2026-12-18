@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/rafaellucena31/controller/internal/memory"
+	"app/internal/memory"
 )
 
 // Assessment: encontrar os segredos guardados na memória e passá-los para

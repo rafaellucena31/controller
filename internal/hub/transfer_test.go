@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/rafaellucena31/controller/internal/link"
-	"github.com/rafaellucena31/controller/internal/tools"
+	"app/internal/link"
+	"app/internal/tools"
 )
 
 // copyRig é um pedido com ferramentas de cópia: hub e remote são as pastas de

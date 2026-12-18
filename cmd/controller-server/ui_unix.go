@@ -7,7 +7,7 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/rafaellucena31/controller/internal/server"
+	"app/internal/server"
 )
 
 // runUI bloqueia até SIGINT/SIGTERM ou até o servidor parar.

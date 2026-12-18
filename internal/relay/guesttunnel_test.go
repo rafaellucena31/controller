@@ -14,9 +14,9 @@ import (
 	"testing"
 	"time"
 
+	"app/internal/secure"
+	"app/internal/tunnelwire"
 	"github.com/coder/websocket"
-	"github.com/rafaellucena31/controller/internal/secure"
-	"github.com/rafaellucena31/controller/internal/tunnelwire"
 )
 
 func TestGuestTunnelKey(t *testing.T) {

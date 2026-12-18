@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/rafaellucena31/controller/internal/link"
+	"app/internal/link"
 )
 
 // liveHub cria um hub com o Claude falso e uma conversa já existente.

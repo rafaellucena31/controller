@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/rafaellucena31/controller/internal/relay"
+	"app/internal/relay"
 )
 
 const adminToken = "token-de-teste-com-tamanho-suficiente"

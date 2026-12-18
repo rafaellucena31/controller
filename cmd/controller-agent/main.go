@@ -19,15 +19,15 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/rafaellucena31/controller/internal/agent"
-	"github.com/rafaellucena31/controller/internal/config"
-	"github.com/rafaellucena31/controller/internal/hub"
-	"github.com/rafaellucena31/controller/internal/link"
-	"github.com/rafaellucena31/controller/internal/protocol"
-	"github.com/rafaellucena31/controller/internal/relay"
-	"github.com/rafaellucena31/controller/internal/secure"
-	"github.com/rafaellucena31/controller/internal/tools"
-	"github.com/rafaellucena31/controller/internal/tunnel"
+	"app/internal/agent"
+	"app/internal/config"
+	"app/internal/hub"
+	"app/internal/link"
+	"app/internal/protocol"
+	"app/internal/relay"
+	"app/internal/secure"
+	"app/internal/tools"
+	"app/internal/tunnel"
 )
 
 func main() {

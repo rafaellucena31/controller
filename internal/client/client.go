@@ -7,8 +7,8 @@ import (
 	"net"
 	"time"
 
-	"github.com/rafaellucena31/controller/internal/protocol"
-	"github.com/rafaellucena31/controller/internal/secure"
+	"app/internal/protocol"
+	"app/internal/secure"
 )
 
 // Session é uma ligação autenticada. Os pedidos são síncronos: cada chamada

@@ -31,8 +31,8 @@ import (
 
 	"golang.org/x/crypto/acme/autocert"
 
-	"github.com/rafaellucena31/controller/internal/protocol"
-	"github.com/rafaellucena31/controller/internal/relay"
+	"app/internal/protocol"
+	"app/internal/relay"
 )
 
 const minTokenLen = 24

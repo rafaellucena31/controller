@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -96,6 +97,9 @@ var errGuestKey = errors.New("relay: a chave de convidado tem de ter 32 bytes e 
 // caminho, consulta, fragmento): iria no upgrade, à vista de quem está no
 // caminho. Os erros não repetem o endereço.
 func (o Options) tunnelURL() (string, error) {
+	if runtime.GOOS == "js" && o.Pin != "" {
+		return "", errors.New("o browser não suporta o pin do relay")
+	}
 	if o.Pin != "" && !validPin(o.Pin) {
 		return "", errPin
 	}
@@ -176,12 +180,6 @@ func validRoom(s string) bool {
 
 func normalizePin(p string) string {
 	return strings.ToLower(strings.NewReplacer(":", "", " ", "").Replace(p))
-}
-
-func (o Options) httpClient() *http.Client {
-	tr := pinnedTransport(o.Pin)
-	tr.ResponseHeaderTimeout = 30 * time.Second
-	return &http.Client{Transport: tr}
 }
 
 // pinnedTransport é o transporte HTTP para um relay. Com pin, o certificado

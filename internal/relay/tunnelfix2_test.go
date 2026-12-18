@@ -18,8 +18,8 @@ import (
 	"testing"
 	"time"
 
+	"app/internal/tunnelwire"
 	"github.com/coder/websocket"
-	"github.com/rafaellucena31/controller/internal/tunnelwire"
 )
 
 // waitFree espera que o relay liberte todas as vagas de ligação.

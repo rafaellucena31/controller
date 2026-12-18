@@ -34,9 +34,9 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/rafaellucena31/controller/internal/memory"
-	"github.com/rafaellucena31/controller/internal/memshare"
-	"github.com/rafaellucena31/controller/internal/relay"
+	"app/internal/memory"
+	"app/internal/memshare"
+	"app/internal/relay"
 )
 
 const (

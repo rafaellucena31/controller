@@ -1,5 +1,6 @@
 // A conversa aberta por um link: mensagens, compositor e ficheiros.
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { PRODUCT_NAME } from '../shared';
 import { AgentsBadge, AgentsCtx } from '../renderer/agents-ui';
 import { EFFORTS, EngineCtx, MAX_ATTACHMENTS, MAX_ATTACH_BYTES, MODELS, MessageView, fmtSize, toBase64, type Att } from '../renderer/chat';
 import type { Hello, LinkState, Session } from './conn';
@@ -128,10 +129,10 @@ export function ChatView({ session, hello, onExit }: { session: Session; hello: 
   const hidden = Math.max(0, room.msgs.length - shown);
   const others = room.state.guests - 1;
   let notice = '';
-  if (linkState === 'gone') notice = 'Este link não está disponível: foi revogado, ou o computador que guarda a conversa está desligado. Continuo a tentar.';
+  if (typeof linkState === 'object') notice = linkState.refused;
   else if (!up) notice = 'Sem ligação. A tentar de novo…';
   else if (room.error) notice = room.error;
-  else if (room.loaded && !room.state.online) notice = 'A máquina desta conversa está desligada. Podes ler, mas não pedir nada, até o COMPILOT abrir nela.';
+  else if (room.loaded && !room.state.online) notice = `A máquina desta conversa está desligada. Podes ler a conversa, mas só podes fazer pedidos quando o ${PRODUCT_NAME} voltar a estar ligado.`;
 
   return (
     <div className="app room">
@@ -159,6 +160,7 @@ export function ChatView({ session, hello, onExit }: { session: Session; hello: 
       {notice && (
         <div className="banner" role="status">
           <span>{notice}</span>
+          {typeof linkState === 'object' && <button onClick={() => session.retry()}>Tentar de novo</button>}
         </div>
       )}
 
@@ -363,7 +365,7 @@ function Composer(p: {
               void addFiles(list);
             }
           }}
-          placeholder={p.offline ? 'Máquina desligada' : p.disabled ? 'Sem ligação' : `Escreve ao ${isCodex ? 'Codex' : 'COMPILOT'}…`}
+          placeholder={p.offline ? 'Máquina desligada' : p.disabled ? 'Sem ligação' : `Escreve ao ${isCodex ? 'Codex' : PRODUCT_NAME}…`}
           disabled={p.disabled}
           aria-label="Mensagem"
         />

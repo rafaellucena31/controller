@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/rafaellucena31/controller/internal/memory"
+	"app/internal/memory"
 )
 
 // «Pedir correção» (fase 1.1): o utilizador diz, no módulo Memória, o que está

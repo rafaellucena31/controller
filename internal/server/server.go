@@ -16,9 +16,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/rafaellucena31/controller/internal/protocol"
-	"github.com/rafaellucena31/controller/internal/runner"
-	"github.com/rafaellucena31/controller/internal/secure"
+	"app/internal/protocol"
+	"app/internal/runner"
+	"app/internal/secure"
 )
 
 // Config define o comportamento do servidor.

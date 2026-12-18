@@ -2,6 +2,7 @@
 // Codex, que o hub traduz para a mesma forma) entram nelas, e como se desenham.
 // Usado pelo COMPILOT e pela página dos links de coworking (src/cowork).
 import { createContext, memo, useContext } from 'react';
+import { PRODUCT_NAME } from '../shared';
 import { agentEvent, isAgentTool, toolDetail, toolName, type AgentRun } from './agents';
 import { AgentInline } from './agents-ui';
 import { Markdown } from './md';
@@ -109,14 +110,14 @@ export const MessageView = memo(function MessageView({ m }: { m: Msg }) {
   if (empty && !m.streaming && !m.note && !m.error) return null;
   return (
     <div className="msg assistant">
-      <div className="who">{engine === 'codex' ? 'CODEX' : 'COMPILOT'}</div>
+      <div className="who">{engine === 'codex' ? 'CODEX' : PRODUCT_NAME}</div>
       {m.parts.map((p, i) =>
         p.kind === 'text' ? (
           <Markdown key={i} text={p.text} />
         ) : p.kind === 'agent' ? (
           <AgentInline key={p.id} id={p.id} />
         ) : (
-          <div key={i} className="tool" title="O COMPILOT usou isto nesta máquina">
+          <div key={i} className="tool" title={`O ${PRODUCT_NAME} usou isto nesta máquina`}>
             <span className="tool-name">{p.name}</span>
             {p.detail && <span className="tool-detail">{p.detail}</span>}
           </div>
@@ -191,7 +192,7 @@ export function applyClaudeEvent(ev: any, update: (fn: (m: Msg) => Msg) => void,
 export function closeReply(m: Msg, text: string, isError: boolean): Msg {
   const hasText = m.parts.some((p) => p.kind === 'text' && p.text.trim() !== '');
   const withText = hasText || !text ? m : appendText(m, text);
-  return { ...withText, streaming: false, error: isError ? 'O COMPILOT terminou este pedido com erro.' : undefined };
+  return { ...withText, streaming: false, error: isError ? `O ${PRODUCT_NAME} terminou este pedido com erro.` : undefined };
 }
 
 /** Separa a resposta em curso: a mensagem enviada a meio fica a seguir ao que já chegou. */

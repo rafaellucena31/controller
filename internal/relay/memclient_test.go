@@ -12,7 +12,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/rafaellucena31/controller/internal/memshare"
+	"app/internal/memshare"
 )
 
 func init() { memAllowHTTP = true } // os servidores de teste são http://127.0.0.1

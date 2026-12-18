@@ -46,7 +46,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/rafaellucena31/controller/internal/memshare"
+	"app/internal/memshare"
 )
 
 const (

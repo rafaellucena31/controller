@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/rafaellucena31/controller/internal/link"
-	"github.com/rafaellucena31/controller/internal/secure"
+	"app/internal/link"
+	"app/internal/secure"
 )
 
 // stepBackend emite um evento por cada valor recebido em step e acaba quando

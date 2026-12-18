@@ -25,7 +25,7 @@ await build({
   format: 'iife',
   target: 'chrome130',
   minify: true,
-  define: { 'process.env.NODE_ENV': '"production"' },
+  define: { 'process.env.NODE_ENV': '"production"', __GUEST_PAGE__: 'false' },
 });
 
 cpSync('src/renderer/index.html', 'build/index.html');

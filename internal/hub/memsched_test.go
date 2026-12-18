@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/rafaellucena31/controller/internal/memory"
+	"app/internal/memory"
 )
 
 // schedFixture: memória com extração ligada na instância A, relógio falso

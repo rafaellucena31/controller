@@ -4,7 +4,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/rafaellucena31/controller/internal/memory"
+	"app/internal/memory"
 )
 
 func TestEnvMentions(t *testing.T) {

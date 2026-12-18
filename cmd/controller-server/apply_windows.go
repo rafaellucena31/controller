@@ -9,7 +9,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/rafaellucena31/controller/internal/server"
+	"app/internal/server"
 )
 
 // runApplyUpdate corre a partir do executável novo (controller-server.new.exe),

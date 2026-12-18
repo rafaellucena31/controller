@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/rafaellucena31/controller/internal/hub"
-	"github.com/rafaellucena31/controller/internal/tools"
+	"app/internal/hub"
+	"app/internal/tools"
 )
 
 // Handles diz se method é um pedido da interface para o orquestrador.

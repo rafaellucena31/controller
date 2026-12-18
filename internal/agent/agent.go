@@ -26,12 +26,12 @@ import (
 
 	"github.com/coder/websocket"
 
-	"github.com/rafaellucena31/controller/internal/hub"
-	"github.com/rafaellucena31/controller/internal/link"
-	"github.com/rafaellucena31/controller/internal/orchestrator"
-	"github.com/rafaellucena31/controller/internal/relay"
-	"github.com/rafaellucena31/controller/internal/secure"
-	"github.com/rafaellucena31/controller/internal/tools"
+	"app/internal/hub"
+	"app/internal/link"
+	"app/internal/orchestrator"
+	"app/internal/relay"
+	"app/internal/secure"
+	"app/internal/tools"
 )
 
 // Target diz como chegar ao hub. HubAddr (host:porta) tem prioridade sobre o relay.

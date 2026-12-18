@@ -21,11 +21,11 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/rafaellucena31/controller/internal/link"
-	"github.com/rafaellucena31/controller/internal/memory"
-	"github.com/rafaellucena31/controller/internal/protocol"
-	"github.com/rafaellucena31/controller/internal/secure"
-	"github.com/rafaellucena31/controller/internal/tunnel"
+	"app/internal/link"
+	"app/internal/memory"
+	"app/internal/protocol"
+	"app/internal/secure"
+	"app/internal/tunnel"
 )
 
 // Config define o hub.

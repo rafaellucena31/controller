@@ -5,7 +5,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/rafaellucena31/controller/internal/memory"
+	"app/internal/memory"
 )
 
 // Variáveis de ambiente na memória. A app manda só os NOMES das variáveis da

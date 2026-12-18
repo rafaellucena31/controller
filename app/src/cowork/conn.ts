@@ -12,16 +12,19 @@ export interface Wire {
 
 interface Api {
   derive(password: string, secret: string): Promise<number>;
-  connect(url: string, key: number, onClose: () => void): Promise<Wire>;
+  connect(url: string, key: number): Promise<Wire>;
 }
 
 /** Carrega o WebAssembly. Chama-se ao abrir a página, para estar pronto quando for preciso. */
 async function load(): Promise<Api> {
   const ready = new Promise<Api>((resolve) => ((globalThis as any).coworkReady = resolve));
   const go = new Go();
-  const res = await fetch('/s/app.wasm');
-  if (!res.ok) throw new Error('não consegui carregar a página toda');
-  const { instance } = await WebAssembly.instantiate(await res.arrayBuffer(), go.importObject);
+  const wasm = document.getElementById('wasm')!;
+  const raw = atob(wasm.textContent!);
+  const bytes = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+  const { instance } = await WebAssembly.instantiate(bytes, go.importObject);
+  wasm.remove();
   void go.run(instance);
   return ready;
 }
@@ -29,20 +32,17 @@ async function load(): Promise<Api> {
 let loading: Promise<Api> | null = null;
 export function api(): Promise<Api> {
   loading ??= load().catch((e) => {
-    loading = null; // a próxima tentativa volta a descarregar
+    loading = null;
     throw e;
   });
   return loading;
 }
 
-/** O link: o id vai no caminho, o segredo depois do # (nunca chega ao servidor). */
-export function readLink(): { id: string; secret: string } | null {
-  const id = /^\/s\/([0-9a-f]{32})$/.exec(location.pathname)?.[1];
+/** Só o fragmento identifica o link. Nunca chega ao servidor. */
+export function readLink(): string | null {
   const secret = location.hash.slice(1);
-  return id && /^[A-Za-z0-9_-]{43}$/.test(secret) ? { id, secret } : null;
+  return location.pathname === '/' && !location.search && /^[A-Za-z0-9_-]{43}$/.test(secret) ? secret : null;
 }
-
-export const doorOf = (id: string) => `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/v1/guest/${id}`;
 
 /** O que o browser diz de si, para o dono saber quem está ligado. */
 export function deviceName(): string {
@@ -71,7 +71,7 @@ export interface Hello {
   codex?: { default: string; models: { slug: string; description: string; default_effort: string; efforts: string[] }[] };
 }
 
-export type LinkState = 'on' | 'retry' | 'gone';
+export type LinkState = 'on' | 'retry' | { refused: string };
 
 const CHECK = 20000; // de quanto em quanto tempo se confirma que a ligação está viva
 const ANSWER = 8000; // quanto se espera pela resposta
@@ -86,7 +86,6 @@ export class Session {
   private wire: Wire | null = null;
   private ended = false;
   private wake: (() => void) | null = null;
-  private tries = 0;
   private drop: () => void = () => {}; // dá a ligação atual por perdida
   private gone: Promise<void> = new Promise(() => {}); // quando isso aconteceu
   private since = 0; // quando a ligação atual começou
@@ -99,43 +98,44 @@ export class Session {
 
   private constructor(
     private api: Api,
-    private url: string,
     private key: number,
   ) {}
 
   /** Abre o link pela primeira vez. Falha com error.code se não der. */
-  static async open(link: { id: string; secret: string }, password: string): Promise<{ session: Session; hello: Hello }> {
+  static async open(secret: string, password: string): Promise<{ session: Session; hello: Hello }> {
     const a = await api();
-    const key = await a.derive(password, link.secret);
-    const s = new Session(a, doorOf(link.id), key);
+    const key = await a.derive(password, secret);
+    const s = new Session(a, key);
     const hello = await s.dial();
     return { session: s, hello };
   }
 
   private async dial(): Promise<Hello> {
-    const w = await this.api.connect(this.url, this.key, () => {
-      if (this.wire === w) this.wire = null;
-      this.poke();
-    });
-    const hello = JSON.parse(await w.call('guest.hello', JSON.stringify({ device: deviceName() }))) as Hello;
-    this.wire = w;
-    return hello;
+    const w = await this.api.connect(location.origin, this.key);
+    try {
+      const hello = JSON.parse(await w.call('guest.hello', JSON.stringify({ device: deviceName() }))) as Hello;
+      if (this.ended) w.close();
+      else this.wire = w;
+      return hello;
+    } catch (e) {
+      w.close();
+      throw e;
+    }
   }
 
-  /** Segue a conversa até close(), religando as vezes que forem precisas. */
+  /** Só uma queda de rede depois da entrada dá lugar a novas tentativas. */
   async run(): Promise<void> {
     const poke = () => {
       if (document.visibilityState !== 'visible') return;
-      this.poke();
       void this.check();
     };
     document.addEventListener('visibilitychange', poke);
     window.addEventListener('online', poke);
     const timer = setInterval(poke, CHECK);
+    let delay = 1000;
     while (!this.ended) {
       const w = this.wire;
       if (w) {
-        this.tries = 0;
         this.onState('on');
         this.gone = new Promise((r) => (this.drop = r));
         this.since = Date.now();
@@ -149,15 +149,24 @@ export class Session {
         if (this.wire === w) this.wire = null;
         w.close();
         if (this.ended) break;
-        this.onState('retry');
+        if (Date.now() - this.since >= CHECK) delay = 1000;
       }
+      this.onState('retry');
+      await this.pause(delay);
+      if (this.ended) break;
+      delay = Math.min(delay * 2, 15000);
       try {
         await this.dial();
       } catch (e: any) {
-        this.tries++;
-        // A chave já serviu: uma recusa agora é o link cheio ou à espera, não a password.
-        this.onState(e?.code === 'sem-link' ? 'gone' : 'retry');
-        await this.pause(Math.min(1000 * 2 ** Math.min(this.tries - 1, 4), 15000));
+        if (this.ended) break;
+        // Cada chave recusada conta no limite do IP. Nem o relógio nem
+        // voltar a pôr a página em primeiro plano autorizam outra tentativa.
+        if (e?.code !== 'rede') {
+          this.onState({ refused: e?.message || 'Não foi possível voltar a entrar.' });
+          await new Promise<void>((resolve) => (this.wake = resolve));
+          this.wake = null;
+          delay = 1000;
+        }
       }
     }
     clearInterval(timer);
@@ -165,7 +174,7 @@ export class Session {
     window.removeEventListener('online', poke);
   }
 
-  /** Espera, a não ser que entretanto haja razão para tentar já. */
+  /** Espera interrompida ao sair. */
   private async pause(ms: number): Promise<void> {
     await Promise.race([sleep(ms), new Promise<void>((r) => (this.wake = r))]);
     this.wake = null;
@@ -185,7 +194,7 @@ export class Session {
     if (!ok && this.wire === w) this.drop();
   }
 
-  private poke(): void {
+  retry(): void {
     this.wake?.();
   }
 
@@ -207,6 +216,6 @@ export class Session {
     this.ended = true;
     this.wire?.close();
     this.drop();
-    this.poke();
+    this.wake?.();
   }
 }

@@ -1,4 +1,4 @@
-module github.com/rafaellucena31/controller
+module app
 
 go 1.26.0
 

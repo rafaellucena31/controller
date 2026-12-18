@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/rafaellucena31/controller/internal/tools"
+	"app/internal/tools"
 )
 
 // Um link de coworking leva dois bilhetes para a pasta do projeto: um com

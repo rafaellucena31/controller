@@ -10,7 +10,7 @@ import (
 
 	"fyne.io/systray"
 
-	"github.com/rafaellucena31/controller/internal/server"
+	"app/internal/server"
 )
 
 // runUI mostra o ícone no system tray e bloqueia até o utilizador escolher Sair.

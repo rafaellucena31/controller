@@ -19,9 +19,9 @@ import (
 	"testing"
 	"time"
 
+	"app/internal/memshare"
+	"app/internal/secure"
 	"github.com/coder/websocket"
-	"github.com/rafaellucena31/controller/internal/memshare"
-	"github.com/rafaellucena31/controller/internal/secure"
 )
 
 // wsPayloads tira as mensagens de um fluxo de tramas WebSocket (já sem o

@@ -15,9 +15,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/rafaellucena31/controller/internal/memory"
-	"github.com/rafaellucena31/controller/internal/memshare"
-	"github.com/rafaellucena31/controller/internal/relay"
+	"app/internal/memory"
+	"app/internal/memshare"
+	"app/internal/relay"
 )
 
 // MemRelay é o relay onde o hub cria os conectores novos (o mesmo das salas).

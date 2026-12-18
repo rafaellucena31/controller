@@ -15,8 +15,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/rafaellucena31/controller/internal/memory"
-	"github.com/rafaellucena31/controller/internal/memshare"
+	"app/internal/memory"
+	"app/internal/memshare"
 )
 
 func benchEnv(b *testing.B) *memEnv {

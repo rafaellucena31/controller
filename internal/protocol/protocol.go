@@ -4,7 +4,7 @@ package protocol
 import (
 	"encoding/json"
 
-	"github.com/rafaellucena31/controller/internal/secure"
+	"app/internal/secure"
 )
 
 // Version é a versão do controller.

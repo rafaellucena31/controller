@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/rafaellucena31/controller/internal/memory"
+	"app/internal/memory"
 )
 
 // Memória automática: de 5 em 5 minutos, o hub escolhe UMA conversa parada

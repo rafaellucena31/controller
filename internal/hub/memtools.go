@@ -9,7 +9,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/rafaellucena31/controller/internal/memory"
+	"app/internal/memory"
 )
 
 // MemoryServerName é o servidor MCP da memória: as ferramentas aparecem como

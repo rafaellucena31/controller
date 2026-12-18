@@ -18,11 +18,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/rafaellucena31/controller/internal/client"
-	"github.com/rafaellucena31/controller/internal/config"
-	"github.com/rafaellucena31/controller/internal/protocol"
-	"github.com/rafaellucena31/controller/internal/relay"
-	"github.com/rafaellucena31/controller/internal/secure"
+	"app/internal/client"
+	"app/internal/config"
+	"app/internal/protocol"
+	"app/internal/relay"
+	"app/internal/secure"
 )
 
 const (

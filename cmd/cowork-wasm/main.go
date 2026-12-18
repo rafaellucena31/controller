@@ -7,7 +7,7 @@
 // Fica em globalThis.coworkReady(api) com:
 //
 //	api.derive(password, segredo)      -> Promise<chave>   (um número, não a chave)
-//	api.connect(url, chave, onClose)   -> Promise<ligação>
+//	api.connect(url, chave)            -> Promise<ligação>
 //	ligação.call(método, json, onChunk) -> Promise<json>
 //	ligação.close()
 //
@@ -22,16 +22,17 @@ import (
 	"syscall/js"
 	"time"
 
-	"github.com/coder/websocket"
-
-	"github.com/rafaellucena31/controller/internal/link"
-	"github.com/rafaellucena31/controller/internal/secure"
+	"app/internal/link"
+	"app/internal/relay"
+	"app/internal/secure"
+	"app/internal/tunnelwire"
 )
 
 // Os erros que a interface distingue vão com um código em error.code.
 const (
 	codeNoLink   = "sem-link" // ninguém à espera na sala: revogado, ou o hub desligado
 	codePassword = "password" // o hub recusou a chave (ou está a obrigar a esperar)
+	codeFull     = "cheia"
 	codeNetwork  = "rede"
 )
 
@@ -42,9 +43,14 @@ type coded struct {
 
 func (e coded) Error() string { return e.msg }
 
+type guestKey struct {
+	secret string
+	hub    []byte
+}
+
 var (
 	mu   sync.Mutex
-	keys [][]byte
+	keys []guestKey
 )
 
 func main() {
@@ -83,13 +89,13 @@ func derive(_ js.Value, args []js.Value) any {
 		k := secure.DeriveShareKey(password, secret)
 		mu.Lock()
 		defer mu.Unlock()
-		keys = append(keys, k)
+		keys = append(keys, guestKey{secret, k})
 		return len(keys) - 1, nil
 	})
 }
 
 func connect(_ js.Value, args []js.Value) any {
-	url, n, onClose := args[0].String(), args[1].Int(), args[2]
+	url, n := args[0].String(), args[1].Int()
 	return promise(func() (any, error) {
 		mu.Lock()
 		if n < 0 || n >= len(keys) {
@@ -101,34 +107,29 @@ func connect(_ js.Value, args []js.Value) any {
 
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		ws, _, err := websocket.Dial(ctx, url, nil)
-		if err != nil {
-			return nil, coded{codeNetwork, "não consegui chegar ao servidor"}
+		nc, err := relay.DialGuest(ctx, relay.Options{URL: url}, key.secret)
+		switch {
+		case errors.Is(err, relay.ErrGuestAuth), errors.Is(err, relay.ErrNoListener):
+			return nil, coded{codeNoLink, "Este link não está disponível."}
+		case errors.Is(err, relay.ErrRoomFull):
+			return nil, coded{codeFull, "A sala está cheia. Tenta mais tarde."}
+		case err != nil:
+			return nil, coded{codeNetwork, "Não consegui chegar ao servidor."}
 		}
-		ws.SetReadLimit(1 << 20)
-		// O relay diz "ready" quando o hub atende do outro lado.
-		typ, data, err := ws.Read(ctx)
-		if err != nil || typ != websocket.MessageText || string(data) != "ready" {
-			ws.CloseNow()
-			// No browser o Read não traz o código de fecho: o relay diz por extenso.
-			if err == nil && string(data) == "ausente" {
-				return nil, coded{codeNoLink, "este link não está disponível"}
-			}
-			return nil, coded{codeNetwork, "o servidor não respondeu"}
-		}
-		nc := websocket.NetConn(context.Background(), ws, websocket.MessageBinary)
 		nc.SetDeadline(time.Now().Add(15 * time.Second))
-		sc, err := secure.Client(nc, key)
+		sc, err := secure.Client(nc, key.hub)
 		if err != nil {
 			nc.Close()
-			return nil, coded{codePassword, "password errada"}
+			if errors.Is(err, tunnelwire.ErrDropped) {
+				return nil, coded{codeNetwork, "A ligação caiu."}
+			}
+			return nil, coded{codePassword, "O computador recusou a ligação. Verifica a password ou tenta mais tarde."}
 		}
 		nc.SetDeadline(time.Time{})
 		lc := link.New(sc)
 		go func() {
 			lc.Serve()
-			ws.CloseNow()
-			onClose.Invoke()
+			lc.Close()
 		}()
 		return js.ValueOf(map[string]any{
 			"call":  js.FuncOf(func(_ js.Value, a []js.Value) any { return call(lc, a) }),

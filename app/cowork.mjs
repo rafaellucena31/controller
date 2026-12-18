@@ -1,9 +1,9 @@
 // Compila a página dos links de coworking para internal/relay/web, onde o
 // controller-relay a vai buscar (go:embed). Precisa do Go: a cifra é o mesmo
 // código do COMPILOT, em WebAssembly. Uso: npm run cowork
-import { build } from 'esbuild';
+import { createRequire } from 'node:module';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, openSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,37 +14,46 @@ const repo = resolve(app, '..');
 const out = join(repo, 'internal', 'relay', 'web');
 const tmp = mkdtempSync(join(tmpdir(), 'cowork-'));
 
-const go = (args, env = {}) => execFileSync('go', args, { cwd: repo, env: { ...process.env, ...env }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] });
-
 try {
   const wasm = join(tmp, 'app.wasm');
-  go(['build', '-trimpath', '-ldflags', '-s -w', '-o', wasm, './cmd/cowork-wasm'], { GOOS: 'js', GOARCH: 'wasm' });
-  // Tem de ser o da mesma versão do Go que compilou o .wasm.
-  const glue = join(go(['env', 'GOROOT']).trim(), 'lib', 'wasm', 'wasm_exec.js');
-
-  await build({
-    absWorkingDir: app,
-    entryPoints: { app: 'src/cowork/main.tsx' },
-    outdir: tmp,
-    bundle: true,
-    minify: true,
-    platform: 'browser',
-    format: 'iife',
-    target: ['chrome109', 'safari16', 'firefox115'],
-    charset: 'utf8',
-    alias: { 'wasm-exec': glue },
-    define: { 'process.env.NODE_ENV': '"production"' },
-    logLevel: 'warning',
+  // O build ID inclui a versão anterior do embed do relay. Omiti-lo para
+  // que recompilar a mesma página não altere o ETag.
+  execFileSync('go', ['build', '-trimpath', '-buildvcs=false', '-ldflags', '-s -w -buildid=', '-o', wasm, './cmd/cowork-wasm'], {
+    cwd: repo, env: { ...process.env, GOOS: 'js', GOARCH: 'wasm' }, stdio: 'inherit',
   });
-
-  mkdirSync(out, { recursive: true });
-  const files = { 'index.html': join(app, 'src', 'cowork', 'index.html'), 'app.js': join(tmp, 'app.js'), 'app.css': join(tmp, 'app.css'), 'app.wasm': wasm };
-  for (const [name, from] of Object.entries(files)) {
-    const raw = readFileSync(from);
-    const gz = gzipSync(raw, { level: 9 });
-    writeFileSync(join(out, name + '.gz'), gz);
-    console.log(`  ${name.padEnd(11)} ${(raw.length / 1024).toFixed(0)} KB, ${(gz.length / 1024).toFixed(0)} KB comprimido`);
+  // O wasm_exec.js tem de ser o do Go que compilou o .wasm. Usar ficheiros
+  // e a CLI do esbuild também em ambientes que não permitem pipes do Node.
+  const root = join(tmp, 'goroot');
+  const fd = openSync(root, 'w');
+  try {
+    execFileSync('go', ['env', 'GOROOT'], { cwd: repo, stdio: ['inherit', fd, 'inherit'] });
+  } finally {
+    closeSync(fd);
   }
+  const glue = join(readFileSync(root, 'utf8').trim(), 'lib', 'wasm', 'wasm_exec.js');
+  const cli = createRequire(import.meta.url).resolve('esbuild/bin/esbuild');
+  const [bin, ...args] = process.platform === 'win32' ? [process.execPath, cli] : [cli];
+  execFileSync(bin, [
+    ...args, 'src/cowork/main.tsx', '--outfile=' + join(tmp, 'app.js'), '--bundle', '--minify',
+    '--platform=browser', '--format=iife', '--target=chrome109,safari16,firefox115',
+    '--charset=utf8', '--alias:wasm-exec=' + glue, '--define:process.env.NODE_ENV="production"',
+    '--define:__GUEST_PAGE__=true', '--log-level=warning',
+  ], { cwd: app, stdio: 'inherit' });
+
+  const js = readFileSync(join(tmp, 'app.js'), 'utf8');
+  const css = readFileSync(join(tmp, 'app.css'), 'utf8');
+  const binary = readFileSync(wasm);
+  const template = readFileSync(join(app, 'src', 'cowork', 'index.html'), 'utf8');
+  const html = template
+    .replace('<!-- CSS -->', () => css)
+    .replace('<!-- WASM -->', () => binary.toString('base64'))
+    .replace('<!-- JS -->', () => js)
+    .replace(/\r\n?/g, '\n'); // os hashes da CSP têm de coincidir com o texto no DOM
+  const gz = gzipSync(html, { level: 9 });
+  mkdirSync(out, { recursive: true });
+  writeFileSync(join(out, 'index.html.gz'), gz);
+  for (const name of ['app.js.gz', 'app.css.gz', 'app.wasm.gz']) rmSync(join(out, name), { force: true });
+  console.log(`  index.html: ${Buffer.byteLength(html)} bytes, ${gz.length} bytes comprimido. WASM: ${binary.length} bytes.`);
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

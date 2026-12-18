@@ -7,7 +7,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/rafaellucena31/controller/internal/protocol"
+	"app/internal/protocol"
 )
 
 // handleGetFile lê um ficheiro do servidor e devolve-o com o seu SHA-256.

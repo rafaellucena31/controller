@@ -2,6 +2,7 @@
 // envia por guest.watch: assim todos os dispositivos veem a mesma coisa, venha
 // o pedido do COMPILOT, de outro link ou do telemóvel.
 import { settleAgents, type AgentRun } from '../renderer/agents';
+import { EVENT_PREFIX } from '../shared';
 import { appendText, applyClaudeEvent, closeReply, replayText, splitForInject, textMsg, tidyPrompt, type Att, type Msg } from '../renderer/chat';
 
 export interface RoomState {
@@ -103,7 +104,7 @@ export class Room {
         this.free(false);
         break;
       }
-      case 'compilot_remote':
+      case EVENT_PREFIX + 'remote':
         this.live = ev.state === 'on';
         if (this.live && ev.busy) this.reply((m) => m);
         else if (!this.live && this.busy) {
@@ -112,7 +113,7 @@ export class Room {
         }
         break;
       default:
-        if (this.turn) this.seen = ev?.type === 'compilot_gap' && typeof ev.next === 'number' ? ev.next : this.seen + 1;
+        if (this.turn) this.seen = ev?.type === EVENT_PREFIX + 'gap' && typeof ev.next === 'number' ? ev.next : this.seen + 1;
         this.inside(ev);
     }
     this.changed();
@@ -120,10 +121,10 @@ export class Room {
 
   /** Um evento do Claude ou do Codex (ou do hub, a meio de um pedido). */
   private inside(ev: any): void {
-    if (ev?.type === 'compilot_session') return;
-    if (ev?.type === 'compilot_gap') {
+    if (ev?.type === EVENT_PREFIX + 'session') return;
+    if (ev?.type === EVENT_PREFIX + 'gap') {
       this.reply((m) => appendText(m, '\n\n_(parte desta resposta já não está no hub; abre a página de novo no fim para a ver inteira)_\n\n'));
-    } else if (ev?.type === 'compilot_inject') {
+    } else if (ev?.type === EVENT_PREFIX + 'inject') {
       this.msgs = splitForInject(this.msgs, this.user(ev.prompt ?? '', ev.by));
     } else if (this.live && ev?.type === 'user' && ev.isReplay) {
       // Em controlo remoto todas as mensagens chegam repetidas pelo Claude. As que

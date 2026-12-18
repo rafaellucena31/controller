@@ -11,7 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/rafaellucena31/controller/internal/link"
+	"app/internal/link"
 )
 
 // Um pedido (chat.send) com "detach" corre no hub sem depender da ligação de

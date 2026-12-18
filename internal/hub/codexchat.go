@@ -16,7 +16,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/rafaellucena31/controller/internal/link"
+	"app/internal/link"
 )
 
 // Conversas com o Codex: o segundo motor do hub. Cada pedido é um `codex exec`

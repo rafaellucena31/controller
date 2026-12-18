@@ -11,7 +11,7 @@ import (
 
 	"github.com/coder/websocket"
 
-	"github.com/rafaellucena31/controller/internal/hub"
+	"app/internal/hub"
 )
 
 // cutProxy fica entre o agent e o hub: cut() corta as ligações abertas e

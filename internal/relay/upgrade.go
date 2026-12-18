@@ -1,3 +1,5 @@
+//go:build !js
+
 package relay
 
 import (
@@ -11,6 +13,8 @@ import (
 	"sync"
 	"time"
 
+	"app/internal/secure"
+	"github.com/coder/websocket"
 	"golang.org/x/net/idna"
 )
 
@@ -193,4 +197,58 @@ func (t tunnelTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	resp.Body = &tunnelBody{r, &tunnelWriterWS{w: c}, c}
 	upgraded = true
 	return resp, nil
+}
+
+func (o Options) httpClient() *http.Client {
+	tr := pinnedTransport(o.Pin)
+	tr.ResponseHeaderTimeout = 30 * time.Second
+	return &http.Client{Transport: tr}
+}
+
+// openTunnel abre um túnel: o upgrade para u (com hc: o pin; nunca segue
+// redirecionamentos) e o canal secure com psk. O ctx limita só a abertura,
+// e o handshake dura no máximo tunnelHandshake. raw é a ligação por baixo
+// (fechá-la fecha tudo); a vida dela não depende do ctx.
+func openTunnel(ctx context.Context, u string, hc *http.Client, psk []byte, grace, every time.Duration) (*secure.Conn, net.Conn, error) {
+	client, under := recordDial(ctx, hc)
+	// Dial ainda pode ler o corpo de um 101 inválido depois de o HTTP
+	// largar a ligação. O corte cobre também essa leitura.
+	stopDial := context.AfterFunc(ctx, func() {
+		if c := under(); c != nil {
+			c.Close()
+		}
+	})
+	ws, resp, err := websocket.Dial(ctx, u, &websocket.DialOptions{HTTPClient: client})
+	if err != nil {
+		stopDial()
+		if c := under(); c != nil {
+			c.Close()
+		}
+		if ctx.Err() != nil {
+			return nil, nil, ctx.Err()
+		}
+		if resp != nil && resp.StatusCode != http.StatusSwitchingProtocols {
+			return nil, nil, &tunnelStatusError{resp.StatusCode}
+		}
+		return nil, nil, err
+	}
+	life, cancel := context.WithCancel(context.Background())
+	end := wsEnd{ws: ws, conn: under(), grace: grace}
+	nc := end.hard(websocket.NetConn(life, ws, websocket.MessageBinary))
+	raw := &tunRaw{Conn: nc, end: end, cancel: cancel}
+	ws.SetReadLimit(maxFrame) // depois do NetConn, que o tira
+	go pinger(life, ws, raw.abort, every)
+	dl := time.Now().Add(tunnelHandshake)
+	if d, ok := ctx.Deadline(); ok && d.Before(dl) {
+		dl = d
+	}
+	raw.SetWriteDeadline(dl)
+	nc.limitRead(dl)
+	stop := context.AfterFunc(ctx, raw.abort)
+	if !stopDial() {
+		stop()
+		raw.abort()
+		return nil, nil, ctx.Err()
+	}
+	return finishTunnel(ctx, raw, psk, stop)
 }

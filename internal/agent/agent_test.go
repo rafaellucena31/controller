@@ -12,8 +12,8 @@ import (
 
 	"github.com/coder/websocket"
 
-	"github.com/rafaellucena31/controller/internal/hub"
-	"github.com/rafaellucena31/controller/internal/secure"
+	"app/internal/hub"
+	"app/internal/secure"
 )
 
 var testPSK = secure.DeriveKey("password-de-teste-do-agent-1")

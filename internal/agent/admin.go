@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/rafaellucena31/controller/internal/relay"
+	"app/internal/relay"
 )
 
 // Modo administração: enquanto estiver ligado, o agent espera no relay (numa

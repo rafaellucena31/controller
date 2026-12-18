@@ -18,9 +18,9 @@ import (
 	"testing/synctest"
 	"time"
 
+	"app/internal/memshare"
+	"app/internal/secure"
 	"github.com/coder/websocket"
-	"github.com/rafaellucena31/controller/internal/memshare"
-	"github.com/rafaellucena31/controller/internal/secure"
 )
 
 func receive[T any](t *testing.T, ch <-chan T) T {

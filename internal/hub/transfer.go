@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/rafaellucena31/controller/internal/tools"
+	"app/internal/tools"
 )
 
 // upload_file e download_file copiam um ficheiro entre esta máquina e a do

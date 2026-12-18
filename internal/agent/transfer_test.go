@@ -12,10 +12,10 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/rafaellucena31/controller/internal/hub"
-	"github.com/rafaellucena31/controller/internal/link"
-	"github.com/rafaellucena31/controller/internal/secure"
-	"github.com/rafaellucena31/controller/internal/tools"
+	"app/internal/hub"
+	"app/internal/link"
+	"app/internal/secure"
+	"app/internal/tools"
 )
 
 // O log do agent diz que ficheiro foi copiado, mas nunca o conteúdo, nem uma

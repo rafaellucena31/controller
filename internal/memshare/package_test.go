@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/rafaellucena31/controller/internal/memory"
+	"app/internal/memory"
 )
 
 var testKeys = DeriveKeys("password de teste comprida", bytes.Repeat([]byte{1}, SecretSize))

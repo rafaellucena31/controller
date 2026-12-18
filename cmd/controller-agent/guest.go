@@ -14,10 +14,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/rafaellucena31/controller/internal/agent"
-	"github.com/rafaellucena31/controller/internal/link"
-	"github.com/rafaellucena31/controller/internal/relay"
-	"github.com/rafaellucena31/controller/internal/secure"
+	"app/internal/agent"
+	"app/internal/link"
+	"app/internal/relay"
+	"app/internal/secure"
 )
 
 // guestDoor separa o endereço do relay do segredo, que nunca vai no upgrade.

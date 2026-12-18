@@ -16,9 +16,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/rafaellucena31/controller/internal/link"
-	"github.com/rafaellucena31/controller/internal/secure"
-	"github.com/rafaellucena31/controller/internal/tools"
+	"app/internal/link"
+	"app/internal/secure"
+	"app/internal/tools"
 )
 
 const cwInst, cwPass = "instancia-cowork-1", "senha-do-link"
@@ -173,6 +173,57 @@ func (e *events) count(substr string) int {
 		}
 	}
 	return n
+}
+
+func checkGuestTypes(t *testing.T, e *events) {
+	t.Helper()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, line := range e.list {
+		var ev struct {
+			Type string `json:"type"`
+		}
+		if err := json.Unmarshal([]byte(line), &ev); err != nil || strings.HasPrefix(ev.Type, "compilot_") {
+			t.Errorf("evento indevido no canal do convidado: %s", line)
+		}
+	}
+}
+
+func TestCoworkEventTypes(t *testing.T) {
+	r := newCoworkRig(t, &stepBackend{})
+	own := r.owner(t.TempDir())
+	s := r.session(own)
+	inf := r.create(own, s.ID, ShareFull)
+
+	// O início já saiu do buffer. A sessão e o agente chegam por retoma.
+	run := newTurnRun(s.ID, cwInst, s.Project, "", "teste", true)
+	run.first = 1
+	run.emit([]byte(`{"type":"compilot_session"}`))
+	const nested = `{"data":{"type":"compilot_agent"},"text":"compilot_agent","type":`
+	run.emit([]byte(nested + `"compilot_agent"}`))
+	if err := r.h.startRun(run, runningTurn{}); err != nil {
+		t.Fatal(err)
+	}
+	_, seen := r.enter(inf, "browser")
+	seen.wait(t, `"type":"hub_gap"`)
+	seen.wait(t, `"type":"hub_session"`)
+	seen.wait(t, nested+`"hub_agent"}`)
+	run.emit([]byte(`{"type":"compilot_inject","prompt":"compilot_inject"}`))
+	seen.wait(t, `"type":"hub_inject","prompt":"compilot_inject"`)
+	r.h.endRun(run, []byte(`{}`), nil)
+	seen.wait(t, `"cowork_end"`)
+	checkGuestTypes(t, seen)
+
+	// O dono retoma os mesmos eventos depois de os convidados os lerem.
+	var owner events
+	if err := call(t, own, "chat.attach", AttachRequest{Session: s.ID, Turn: run.id}, nil, owner.add); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"type":"compilot_gap"`, `"type":"compilot_session"`, nested + `"compilot_agent"}`, `"type":"compilot_inject"`} {
+		if !owner.has(want) {
+			t.Errorf("faltou %s no canal do dono: %v", want, owner.list)
+		}
+	}
 }
 
 func TestCoworkSharedTurns(t *testing.T) {
@@ -556,10 +607,11 @@ func TestCoworkWithRemoteControl(t *testing.T) {
 		t.Fatal(err)
 	}
 	seen.wait(t, `"live":true`)
-	seen.wait(t, `"compilot_remote"`)
+	seen.wait(t, `"hub_remote"`)
 	var compilot events
 	go own.Call(context.Background(), "remote.watch", []byte(`{"session":"`+s.ID+`"}`), compilot.add)
 	compilot.wait(t, `"state":"on"`)
+	compilot.wait(t, `"compilot_remote"`)
 
 	if err := call(t, g, "guest.send", map[string]string{"prompt": "olá do link"}, nil, nil); err != nil {
 		t.Fatal(err)
@@ -567,7 +619,7 @@ func TestCoworkWithRemoteControl(t *testing.T) {
 	seen.wait(t, "eco: olá do link")
 	compilot.wait(t, "eco: olá do link")
 	compilot.wait(t, `"by":"iPhone"`)
-	if seen.has(`"compilot_inject"`) {
+	if seen.has(`"hub_inject"`) {
 		t.Fatal("o convidado já vê a mensagem repetida pelo Claude: não devia vê-la duas vezes")
 	}
 
@@ -585,6 +637,7 @@ func TestCoworkWithRemoteControl(t *testing.T) {
 		t.Fatal(err)
 	}
 	seen.wait(t, `"state":"off"`)
+	checkGuestTypes(t, seen)
 	if err := call(t, g, "guest.hello", nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}

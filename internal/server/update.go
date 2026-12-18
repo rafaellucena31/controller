@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/rafaellucena31/controller/internal/protocol"
+	"app/internal/protocol"
 )
 
 // StagingName é o nome do executável novo, gravado ao lado do atual enquanto

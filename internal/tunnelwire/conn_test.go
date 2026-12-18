@@ -14,7 +14,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/rafaellucena31/controller/internal/secure"
+	"app/internal/secure"
 )
 
 // slowConn parte a escrita número slowAt (um registo do canal) a meio do

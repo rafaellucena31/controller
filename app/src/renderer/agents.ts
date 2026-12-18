@@ -12,6 +12,7 @@
 // hub, que conta o que ele faz em eventos compilot_agent (started, tool, said,
 // done) com o id da chamada que o lançou.
 // Aqui só se transforma isso em estado; quem desenha é agents-ui.tsx.
+import { EVENT_PREFIX } from '../shared';
 
 /** Ferramenta usada por um agente. */
 export interface AgentTool {
@@ -239,7 +240,7 @@ export interface AgentOp {
 
 /** Lê um evento do Claude Code; devolve null se ele não tem nada a ver com agentes. */
 export function agentEvent(ev: any): AgentOp | null {
-  if (ev?.type === 'compilot_agent') return codexEvent(ev);
+  if (ev?.type === EVENT_PREFIX + 'agent') return codexEvent(ev);
   const parent = str(ev?.parent_tool_use_id);
 
   if (ev?.type === 'stream_event') {

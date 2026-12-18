@@ -13,8 +13,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"app/internal/secure"
 	"github.com/coder/websocket"
-	"github.com/rafaellucena31/controller/internal/secure"
 )
 
 func TestTunnelSilentHandshake(t *testing.T) {

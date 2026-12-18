@@ -117,6 +117,7 @@ type Hub struct {
 	guestKeys map[guestKey]*guestRegistration
 	fails     *failTable
 
+	page   *webPage
 	guests guestDoor // convidados dos links de coworking (ver cowork.go)
 
 	mem       http.Handler // os pedidos da memória, já decifrados (ver memtunnel.go)
@@ -149,6 +150,7 @@ type peer struct {
 func NewHub(cfg HubConfig) *Hub {
 	cfg.setDefaults()
 	h := &Hub{
+		page:      loadWeb(),
 		cfg:       cfg,
 		sem:       make(chan struct{}, cfg.MaxConns),
 		rooms:     map[string]*room{},

@@ -93,6 +93,9 @@ type Hub struct {
 	cowork      *cowork     // links de coworking
 	guestRAM    sync.Map    // marcas de convidado que não se conseguiram gravar (inst/sessão)
 
+	conversations  map[conversationKey]*conversationLock
+	projectChanges sync.Mutex // não mover conversas enquanto se apaga o projeto
+
 	relayMu   sync.RWMutex // uma mudança exclui pedidos de conectores e visitas
 	memRelays memoryRelays
 	relayErr  error
@@ -135,6 +138,8 @@ func New(cfg Config) *Hub {
 		cfg.Lockout = 10 * time.Minute
 	}
 	h := &Hub{cfg: cfg, running: map[string]runningTurn{}, finished: map[string]*turnRun{}, live: map[string]*liveSession{}, cowork: newCowork(), arts: newArtifactCache(filepath.Join(cfg.Store.dir, "artifacts")), accounts: newAccounts(filepath.Join(cfg.Store.dir, "usage-accounts.json")), extract: &extractor{now: time.Now}, conns: newConnSyncer(), exts: newExtSyncer()}
+	h.conversations = make(map[conversationKey]*conversationLock)
+	h.reconcileConnectorMarks()
 	h.loadMemoryRelay()
 	h.sweepOrphanNotes()
 	return h
@@ -528,6 +533,9 @@ func (h *Hub) sessionMove(inst string, data []byte) ([]byte, error) {
 	if err := decode(data, &req); err != nil {
 		return nil, err
 	}
+	h.projectChanges.Lock()
+	defer h.projectChanges.Unlock()
+	defer h.lockConversation(inst, req.Session)()
 	s, ok := h.cfg.Store.Session(req.Session)
 	if !ok {
 		return nil, errors.New("sessão desconhecida")
@@ -620,6 +628,10 @@ func (h *Hub) sessionDelete(inst string, data []byte) ([]byte, error) {
 		h.dropLive(lv)
 		lv.shutdown()
 	}
+	defer h.lockConversation(inst, s.ID)()
+	if h.sessionBusy(s.ID) {
+		return nil, errors.New("esta conversa tem um pedido em curso: cancela-o primeiro")
+	}
 	if err := h.cfg.Store.DeleteSession(s.ID); err != nil {
 		return nil, err
 	}
@@ -633,6 +645,7 @@ func (h *Hub) sessionDelete(inst string, data []byte) ([]byte, error) {
 	}
 	h.forgetReading(inst, s.ID)
 	h.forgetGuest(inst, s.ID)
+	h.forgetConnector(inst, s.ID)
 	h.cfg.Log.Printf("conversa removida: projeto=%s sessão=%s", p.Name, s.ID)
 	return reply(map[string]bool{"deleted": true})
 }
@@ -673,6 +686,13 @@ func (h *Hub) projectDelete(inst string, data []byte) ([]byte, error) {
 		h.dropLive(lv)
 		lv.shutdown()
 	}
+	// O extrator pode estar a aplicar uma leitura. Espera por ele antes
+	// de tirar as conversas do índice e apagar as marcas e os cursores.
+	h.projectChanges.Lock()
+	defer h.projectChanges.Unlock()
+	for _, s := range h.cfg.Store.Sessions(req.Project) {
+		defer h.lockConversation(inst, s.ID)()
+	}
 	p, sessions, managed, err := h.cfg.Store.DeleteProject(req.Project, inst)
 	if err != nil {
 		return nil, err
@@ -685,6 +705,7 @@ func (h *Hub) projectDelete(inst string, data []byte) ([]byte, error) {
 		}
 		h.forgetReading(inst, s.ID)
 		h.forgetGuest(inst, s.ID)
+		h.forgetConnector(inst, s.ID)
 	}
 	if managed {
 		os.RemoveAll(p.Dir)
@@ -930,6 +951,11 @@ func (h *Hub) chat(ctx context.Context, lc *link.Conn, inst string, req ChatRequ
 	forkAt := 0
 	if req.Fork {
 		memID = "fork-" + run.id
+		if err := h.inheritConnector(inst, *existing, memID); err != nil {
+			cancel()
+			h.endRun(run, nil, err)
+			return nil, err
+		}
 		if initial == nil {
 			initial = existing.MemoryFrom
 		}
@@ -945,6 +971,9 @@ func (h *Hub) chat(ctx context.Context, lc *link.Conn, inst string, req ChatRequ
 	run.setMem(sess.mem)
 	args, cleanup, names, err := h.turnArgs(tctx, lc, req.Scope, p.Dir, sess, run.emit, t.PermissionMode)
 	if err != nil {
+		if req.Fork {
+			h.forgetConnector(inst, memID)
+		}
 		cancel()
 		h.endRun(run, nil, err)
 		return nil, err
@@ -973,10 +1002,20 @@ func (h *Hub) chat(ctx context.Context, lc *link.Conn, inst string, req ChatRequ
 			run.emit(ev)
 		})
 		sess.endCopies()
+		sess.mem.close()
 		if err != nil {
+			if req.Fork {
+				h.forgetConnector(inst, memID)
+			}
 			h.cfg.Log.Printf("turno falhou: projeto=%s sessão=%s: %v", p.Name, t.SessionID, err)
 			h.endRun(run, nil, err)
 			return
+		}
+		if newSession && memID != res.SessionID {
+			if err := h.finishFork(inst, memID, res.SessionID); err != nil {
+				h.endRun(run, nil, err)
+				return
+			}
 		}
 		// O fork leva a marca de convidado da original antes de entrar no
 		// índice: não a perde se a original for apagada nem se o hub cair a
@@ -986,9 +1025,11 @@ func (h *Hub) chat(ctx context.Context, lc *link.Conn, inst string, req ChatRequ
 		}
 		if err := h.cfg.Store.TouchSessionPrefixed(res.SessionID, p.ID, req.Prompt, req.TitlePrefix); err != nil {
 			h.cfg.Log.Printf("gravar índice: %v", err)
+		} else if newSession && memID != res.SessionID {
+			h.forgetConnector(inst, memID)
 		}
 		if newSession {
-			h.settleMemory(inst, memID, res.SessionID, initial)
+			h.settleMemory(inst, res.SessionID, initial)
 		}
 		if req.Fork && res.SessionID != existing.ID {
 			if err := h.cfg.Store.SetSessionFork(res.SessionID, inst, existing.ID, forkAt); err != nil {

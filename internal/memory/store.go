@@ -55,6 +55,9 @@ type Store struct {
 	// checked marca as instâncias cujo diário já foi conferido com as notas
 	// desde que o hub arrancou.
 	checked map[string]bool
+	// Provisórias que não foi possível recuperar no arranque. A cópia no
+	// disco fica para o arranque seguinte. Até lá, a origem é desconhecida.
+	connectorPending sync.Map // caminho da marca definitiva → true
 }
 
 // Open abre (e cria, se preciso) a memória em root.

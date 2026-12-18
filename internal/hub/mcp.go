@@ -389,6 +389,10 @@ func (m *mcpServer) handle(ctx context.Context, sess *mcpSession, req rpcRequest
 			} `json:"_meta"`
 		}
 		if err := json.Unmarshal(req.Params, &p); err != nil || p.Name == "" {
+			// A chamada foi admitida em pin mas não vai chegar a mem.call.
+			if pin, ok := ctx.Value(pinKey{}).(pinned); ok && !pin.closed {
+				sess.mem.calls.Done()
+			}
 			send(rpcResponse{ID: req.ID, Error: &rpcError{Code: -32602, Message: "invalid params"}})
 			return
 		}

@@ -285,7 +285,9 @@ func TestMemoryForkAlias(t *testing.T) {
 		t.Fatalf("memory_from da conversa nova: %+v", s.MemoryFrom)
 	}
 	mem.Create(memInstA, memory.ProjectScope(p.ID), memory.Note{Name: "a", Description: "d", Type: "project", Body: "b"}, memory.Origin{Session: "fork-x", Author: "claude"})
-	h.settleMemory(memInstA, "fork-x", "real-1", nil)
+	if err := h.finishFork(memInstA, "fork-x", "real-1"); err != nil {
+		t.Fatal(err)
+	}
 	if j, _ := mem.Journal(memInstA, memory.Filter{Session: "real-1"}); len(j) != 1 {
 		t.Fatalf("%+v", j)
 	}

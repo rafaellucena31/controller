@@ -200,6 +200,16 @@ func (s *Store) reconcileLocked(key string) error {
 	return nil
 }
 
+func sessionAliases(entries []Entry) map[string]string {
+	alias := map[string]string{}
+	for _, e := range entries {
+		if e.Action == ActAlias {
+			alias[e.Origin.Session] = e.Version
+		}
+	}
+	return alias
+}
+
 // Journal devolve as entradas do diário da instância que passam no filtro,
 // das mais recentes para as mais antigas.
 func (s *Store) Journal(inst string, f Filter) ([]Entry, error) {
@@ -212,12 +222,7 @@ func (s *Store) Journal(inst string, f Filter) ([]Entry, error) {
 	if err != nil {
 		return nil, err
 	}
-	alias := map[string]string{}
-	for _, e := range entries {
-		if e.Action == ActAlias {
-			alias[e.Origin.Session] = e.Version
-		}
-	}
+	alias := sessionAliases(entries)
 	var out []Entry
 	for i := len(entries) - 1; i >= 0; i-- {
 		e := entries[i]

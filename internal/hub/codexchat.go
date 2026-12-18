@@ -315,11 +315,8 @@ func (h *Hub) codexChat(ctx context.Context, lc *link.Conn, inst string, p Proje
 		if x.Remote != nil {
 			x.Remote.endCopies()
 		}
-		if x.Memory != nil {
-			x.Memory.close()
-			if s == nil && initial != nil {
-				h.settleMemory(inst, id, id, initial)
-			}
+		if x.Memory != nil && s == nil && initial != nil {
+			h.settleMemory(inst, id, initial)
 		}
 		h.endRun(run, out, err)
 	}()
@@ -333,6 +330,8 @@ func (h *Hub) codexTurn(tctx context.Context, cli *CodexCLI, run *turnRun, p Pro
 	start := time.Now()
 	st := &codexChatState{emit: run.emit}
 	stderr, werr := cli.exec(tctx, h.mcp, x, st.see)
+	// O id já é definitivo. Espera pelas marcas antes de publicar a conversa.
+	x.Memory.close()
 	text, failure, said := st.result()
 
 	// A conversa fica no índice assim que o Codex a criou, mesmo que o pedido

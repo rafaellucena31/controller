@@ -315,6 +315,10 @@ func (h *Hub) underDailyLimit(inst string) bool {
 }
 
 func (h *Hub) extractFailed(job extractJob, now time.Time, err error) {
+	defer h.lockConversation(job.Inst, job.Session.ID)()
+	if errors.Is(err, errExtractionChanged) || !h.sameProject(job.Inst, job.Session.ID, job.Project.ID) {
+		return
+	}
 	st, ok, rerr := h.cfg.Memory.SessionState(job.Inst, job.Session.ID)
 	if rerr != nil {
 		return

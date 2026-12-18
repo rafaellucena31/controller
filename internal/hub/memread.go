@@ -72,6 +72,7 @@ func (h *Hub) readChunk(ctx context.Context, job extractJob) error {
 		return errNoMemory
 	}
 	ask.Prompt = extractPrompt(job, mem.snapshot())
+	before := h.cfg.Memory.ConnectorMark(job.Inst, job.Session.ID)
 	text, err := h.askModel(ctx, ask)
 	if err != nil {
 		return err
@@ -80,11 +81,30 @@ func (h *Hub) readChunk(ctx context.Context, job extractJob) error {
 	if err != nil {
 		return fmt.Errorf("%s: %w", ask.Engine, err)
 	}
+	// O modelo corre sem o lock. Até ele responder, a conversa pode ter
+	// mudado de projeto ou desaparecido. Candidatas e cursor são inseparáveis.
+	return h.withConnectorMark(job.Inst, job.Session.ID, func(mark memory.ConnectorMark) error {
+		if !h.sameProject(job.Inst, job.Session.ID, job.Project.ID) ||
+			mark.Unknown != before.Unknown || !slices.Equal(mark.Sources, before.Sources) {
+			return errExtractionChanged
+		}
+		return h.saveExtraction(job, ex, ask.Engine)
+	})
+}
+
+var errExtractionChanged = errors.New("a conversa foi apagada ou mudou de projeto ou de fontes durante a leitura")
+
+func (h *Hub) sameProject(inst, session, project string) bool {
+	_, p, ok := h.cfg.Store.SessionIn(session, inst)
+	return ok && p.ID == project
+}
+
+func (h *Hub) saveExtraction(job extractJob, ex extraction, engine string) error {
 	if err := h.applyExtraction(job, ex); err != nil {
 		return err
 	}
 	st := job.State
-	st.Session, st.Project, st.Engine = job.Session.ID, job.Project.ID, ask.Engine
+	st.Session, st.Project, st.Engine = job.Session.ID, job.Project.ID, engine
 	if job.Past {
 		// O passado tem cursor e resumo próprios; o da extração automática
 		// (e as falhas dela) fica como está.

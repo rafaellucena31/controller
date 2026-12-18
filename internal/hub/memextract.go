@@ -51,7 +51,14 @@ func (h *Hub) baseline(inst string) (int, error) {
 			}
 			c := cursorAt(msgs, len(msgs))
 			st := memory.SessionState{Session: s.ID, Project: p.ID, Cursor: c, Baseline: &c}
-			if err := h.cfg.Memory.PutSessionState(inst, st); err != nil {
+			unlock := h.lockConversation(inst, s.ID)
+			if !h.sameProject(inst, s.ID, p.ID) {
+				unlock()
+				continue
+			}
+			err = h.cfg.Memory.PutSessionState(inst, st)
+			unlock()
+			if err != nil {
 				return n, err
 			}
 			n++

@@ -335,6 +335,10 @@ func (h *Hub) backfillChunk(ctx context.Context, inst string, it pastItem) (done
 	}
 	from, end, ok := pastRange(st, msgs)
 	if !ok {
+		defer h.lockConversation(inst, it.Session.ID)()
+		if !h.sameProject(inst, it.Session.ID, it.Project.ID) {
+			return true, nil
+		}
 		return true, h.mergePastSummary(inst, it.Session.ID)
 	}
 	if from == 0 && st.Past.Messages != 0 {

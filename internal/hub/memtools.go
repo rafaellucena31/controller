@@ -64,6 +64,7 @@ type memSession struct {
 	initial *[]string // memórias ligadas pedidas numa conversa nova, até ela entrar no índice
 	role    string
 	closed  bool
+	calls   sync.WaitGroup // chamadas admitidas antes do fecho
 	// guest é o convidado de coworking que conta no trabalho em curso: com ele,
 	// o papel efetivo fica restringido até esse trabalho acabar (ver taint).
 	guest   *guestMark
@@ -172,10 +173,21 @@ type pinned struct {
 
 type pinKey struct{}
 
-// pin fixa no contexto da chamada o papel e a origem de agora (ver who).
+// pin admite a chamada e fixa o papel e a origem antes de a pôr na fila.
 func (m *memSession) pin(ctx context.Context) context.Context {
+	return context.WithValue(ctx, pinKey{}, m.admit())
+}
+
+// Cada chamada admitida faz Done em call (ou no MCP se nem tiver nome).
+func (m *memSession) admit() pinned {
 	role, o, closed := m.who()
-	return context.WithValue(ctx, pinKey{}, pinned{role, o, closed})
+	m.mu.Lock()
+	closed = closed || m.closed
+	if !closed {
+		m.calls.Add(1)
+	}
+	m.mu.Unlock()
+	return pinned{role, o, closed}
 }
 
 // who fixa o papel e a origem de uma chamada quando ela começa: o fim do
@@ -264,9 +276,13 @@ func (m *memSession) setRole(role string) {
 }
 
 func (m *memSession) close() {
+	if m == nil {
+		return
+	}
 	m.mu.Lock()
 	m.closed = true
 	m.mu.Unlock()
+	m.calls.Wait()
 }
 
 // linked devolve os projetos ligados desta conversa, lidos a cada chamada
@@ -314,13 +330,15 @@ func (m *memSession) scopeArg(arg string) (sc memory.Scope, label string, linked
 
 // call trata uma chamada a uma ferramenta da memória.
 func (m *memSession) call(ctx context.Context, name string, raw json.RawMessage) (string, bool) {
-	role, o, closed := m.who()
-	if p, ok := ctx.Value(pinKey{}).(pinned); ok {
-		role, o, closed = p.role, p.o, closed || p.closed
+	p, ok := ctx.Value(pinKey{}).(pinned)
+	if !ok {
+		p = m.admit()
 	}
-	if closed {
+	if p.closed {
 		return "error: this request has ended", true
 	}
+	defer m.calls.Done()
+	role, o := p.role, p.o
 	if role == "" {
 		return "error: memory is not available in this request", true
 	}
@@ -785,17 +803,11 @@ func memorySpecs() json.RawMessage {
 // memoryToolNames são os nomes das ferramentas, para --allowedTools.
 var memoryToolNames = []string{"memory_list", "memory_read", "memory_write", "memory_delete", "search", "sessions_list", "session_read"}
 
-// settleMemory, no fim do primeiro turno de uma conversa nova, grava as
-// memórias ligadas que ela pediu e liga o id provisório (fork) ao definitivo.
-func (h *Hub) settleMemory(inst, provisional, real string, initial *[]string) {
+// settleMemory grava as memórias ligadas depois de a conversa entrar no índice.
+func (h *Hub) settleMemory(inst, real string, initial *[]string) {
 	if initial != nil {
 		if err := h.cfg.Store.SetSessionMemory(real, inst, initial); err != nil {
 			h.cfg.Log.Printf("memória ligada da conversa %s: %v", real, err)
-		}
-	}
-	if h.cfg.Memory != nil && inst != "" {
-		if err := h.cfg.Memory.AliasSession(inst, provisional, real); err != nil {
-			h.cfg.Log.Printf("memória: %v", err)
 		}
 	}
 }

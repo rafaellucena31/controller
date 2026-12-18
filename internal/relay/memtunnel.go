@@ -198,7 +198,9 @@ func (h *Hub) serveTunnel(w http.ResponseWriter, r *http.Request) {
 	// No fim, tudo o que tinha de sair já saiu (e com o fecho limpo).
 	defer func() { cancel(); end.closeNow() }()
 
-	raw.SetDeadline(time.Now().Add(h.cfg.handshake))
+	dl := time.Now().Add(h.cfg.handshake)
+	raw.SetWriteDeadline(dl)
+	raw.limitRead(dl)
 	sc, err := secure.Server(raw, tunnelKey(h.cfg.Token))
 	if err != nil {
 		if errors.Is(err, secure.ErrAuth) {
@@ -214,7 +216,6 @@ func (h *Hub) serveTunnel(w http.ResponseWriter, r *http.Request) {
 	// O prazo do handshake acaba aqui; o primeiro pacote tem o de qualquer
 	// pacote (um primeiro pedido grande numa rede lenta pode demorar).
 	raw.SetDeadline(time.Time{})
-	raw.SetReadDeadline(time.Now().Add(tunnelIdle))
 	sc.MaxMessage = h.tunnelMaxMessage()
 	t := &tunServer{h: h, ctx: ctx, cancel: cancel, end: end, sc: sc, raw: raw, up: r}
 	first, charged, err := t.read(true)
@@ -227,7 +228,6 @@ func (h *Hub) serveTunnel(w http.ResponseWriter, r *http.Request) {
 		h.cfg.Log.Printf("túnel: pacote inválido de %s; a fechar", ip)
 		return
 	}
-	raw.SetReadDeadline(time.Time{})
 	switch {
 	case head.Method == tunnelRoomMethod:
 		h.tunBudget.give(charged)
@@ -267,7 +267,7 @@ type tunServer struct {
 	cancel context.CancelFunc
 	end    wsEnd
 	sc     *secure.Conn
-	raw    net.Conn
+	raw    *hardConn
 	up     *http.Request // o upgrade: o IP e o X-Forwarded-For de cada pedido
 	wmu    sync.Mutex
 	once   sync.Once
@@ -278,6 +278,8 @@ type tunServer struct {
 // início do primeiro pacote não conta: é pequeno (um registo) e já está
 // contado na vaga da ligação, e assim uma sala abre sempre.
 func (t *tunServer) read(first bool) ([]byte, int64, error) {
+	t.raw.limitRead(time.Now().Add(tunnelIdle))
+	defer t.raw.SetReadDeadline(time.Time{})
 	var charged int64
 	start := true
 	msg, err := t.sc.ReadMessageCharged(func(n int) error {
@@ -357,7 +359,6 @@ func (t *tunServer) loop(head tunnelHead, body []byte, charged int64) {
 		case <-t.ctx.Done():
 			return
 		}
-		t.raw.SetReadDeadline(time.Now().Add(tunnelIdle))
 		msg, n, err := t.read(false)
 		if err != nil {
 			return

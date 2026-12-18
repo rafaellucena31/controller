@@ -4,15 +4,14 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
-	"encoding/base64"
 	"io"
 	"net"
 	"net/http"
-	"net/url"
+	"net/netip"
 	"sync"
 	"time"
 
-	"golang.org/x/net/proxy"
+	"golang.org/x/net/idna"
 )
 
 // O Transport de net/http começa a ler antes do primeiro pedido e pode
@@ -22,7 +21,7 @@ type tunnelTransport struct {
 	tr *http.Transport
 }
 
-// recordDial guarda a TCP (mesmo com proxy) para a poder cortar durante
+// recordDial guarda a TCP para a poder cortar durante
 // o upgrade e, depois, durante a vida do túnel.
 func recordDial(open context.Context, hc *http.Client) (*http.Client, func() net.Conn) {
 	client := *hc
@@ -72,23 +71,33 @@ func recordDial(open context.Context, hc *http.Client) (*http.Client, func() net
 	}
 }
 
-func upgradeAddr(u *url.URL) string {
-	port := u.Port()
+// O mesmo nome serve para a TCP, o TLS e o cabeçalho Host. Os literais
+// IPv6 (incluindo os que têm zona) já vêm entre parênteses retos no URL.
+func upgradeTarget(req *http.Request) (*http.Request, string, error) {
+	host, port := req.URL.Hostname(), req.URL.Port()
+	if _, err := netip.ParseAddr(host); err != nil {
+		host, err = idna.Lookup.ToASCII(host)
+		if err != nil {
+			return nil, "", errTunnelNet
+		}
+		req = req.Clone(req.Context())
+		req.URL.Host = host
+		if port != "" {
+			req.URL.Host = net.JoinHostPort(host, port)
+		}
+		req.Host = req.URL.Host
+	}
 	if port == "" {
-		switch u.Scheme {
-		case "https":
+		port = "80"
+		if req.URL.Scheme == "https" {
 			port = "443"
-		case "socks5", "socks5h":
-			port = "1080"
-		default:
-			port = "80"
 		}
 	}
-	return net.JoinHostPort(u.Hostname(), port)
+	return req, net.JoinHostPort(host, port), nil
 }
 
-func (t tunnelTransport) tls(ctx context.Context, c net.Conn, host string, cfg *tls.Config) (net.Conn, error) {
-	cfg = cfg.Clone()
+func (t tunnelTransport) tls(ctx context.Context, c net.Conn, host string) (net.Conn, error) {
+	cfg := t.tr.TLSClientConfig.Clone()
 	if cfg == nil {
 		cfg = &tls.Config{}
 	}
@@ -105,57 +114,6 @@ func (t tunnelTransport) tls(ctx context.Context, c net.Conn, host string, cfg *
 	return tc, tc.HandshakeContext(ctx)
 }
 
-// A ligação ao proxy já está registada para o corte.
-type proxyConn struct{ net.Conn }
-
-func (c proxyConn) Dial(string, string) (net.Conn, error) { return c.Conn, nil }
-
-func (t tunnelTransport) viaProxy(ctx context.Context, c net.Conn, p *url.URL, req *http.Request) (net.Conn, error) {
-	switch p.Scheme {
-	case "socks5", "socks5h":
-		d, err := proxy.FromURL(p, proxyConn{c})
-		if err != nil {
-			return nil, err
-		}
-		dialer, ok := d.(proxy.ContextDialer)
-		if !ok {
-			return nil, errTunnelNet
-		}
-		return dialer.DialContext(ctx, "tcp", upgradeAddr(req.URL))
-	case "https":
-		var err error
-		// O pin é do relay. O certificado do proxy segue a validação normal.
-		c, err = t.tls(ctx, c, p.Hostname(), nil)
-		if err != nil {
-			return nil, err
-		}
-	case "http":
-	default:
-		return nil, errTunnelNet
-	}
-	h := make(http.Header)
-	if p.User != nil {
-		pw, _ := p.User.Password()
-		h.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(p.User.Username()+":"+pw)))
-	}
-	if req.URL.Scheme == "http" {
-		for k, v := range h {
-			req.Header[k] = v
-		}
-		return c, nil
-	}
-	addr := upgradeAddr(req.URL)
-	connect := &http.Request{Method: "CONNECT", URL: &url.URL{Opaque: addr}, Host: addr, Header: h}
-	if err := connect.Write(c); err != nil {
-		return nil, err
-	}
-	resp, _, err := t.response(c, connect)
-	if err != nil || resp.StatusCode != http.StatusOK {
-		return nil, errTunnelNet
-	}
-	return c, nil
-}
-
 // O limite cobre também as respostas provisórias. Depois do 101 ficam
 // disponíveis os bytes da primeira trama que vieram com os cabeçalhos.
 func (t tunnelTransport) response(c net.Conn, req *http.Request) (*http.Response, io.Reader, error) {
@@ -169,7 +127,7 @@ func (t tunnelTransport) response(c net.Conn, req *http.Request) (*http.Response
 		if err != nil {
 			return nil, nil, err
 		}
-		if resp.StatusCode == http.StatusSwitchingProtocols || resp.StatusCode >= 200 {
+		if resp.StatusCode < 100 || resp.StatusCode == http.StatusSwitchingProtocols || resp.StatusCode >= 200 {
 			return resp, io.MultiReader(io.LimitReader(br, int64(br.Buffered())), c), nil
 		}
 	}
@@ -185,19 +143,17 @@ func (t tunnelTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if t.tr == nil {
 		return nil, errTunnelNet
 	}
-	var p *url.URL
+	req, addr, err := upgradeTarget(req)
+	if err != nil {
+		return nil, err
+	}
 	if t.tr.Proxy != nil {
-		var err error
-		if p, err = t.tr.Proxy(req); err != nil {
-			return nil, err
+		if p, err := t.tr.Proxy(req); p != nil || err != nil {
+			return nil, errTunnelProxy
 		}
 	}
-	target := req.URL
-	if p != nil {
-		target = p
-	}
 	ctx := req.Context()
-	tcp, err := t.tr.DialContext(ctx, "tcp", upgradeAddr(target))
+	tcp, err := t.tr.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, err
 	}
@@ -210,14 +166,8 @@ func (t tunnelTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	stop := context.AfterFunc(ctx, func() { tcp.Close() })
 	defer stop()
 	c := tcp
-	if p != nil {
-		req = req.Clone(ctx)
-		if c, err = t.viaProxy(ctx, c, p, req); err != nil {
-			return nil, err
-		}
-	}
 	if req.URL.Scheme == "https" {
-		if c, err = t.tls(ctx, c, req.URL.Hostname(), t.tr.TLSClientConfig); err != nil {
+		if c, err = t.tls(ctx, c, req.URL.Hostname()); err != nil {
 			return nil, err
 		}
 	}
@@ -226,12 +176,7 @@ func (t tunnelTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 			return nil, err
 		}
 	}
-	if p != nil && (p.Scheme == "http" || p.Scheme == "https") && req.URL.Scheme == "http" {
-		err = req.WriteProxy(c)
-	} else {
-		err = req.Write(c)
-	}
-	if err != nil {
+	if err := req.Write(c); err != nil {
 		return nil, err
 	}
 	resp, r, err := t.response(c, req)

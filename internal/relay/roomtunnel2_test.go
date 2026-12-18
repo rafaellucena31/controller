@@ -472,7 +472,13 @@ func TestListenerReparks(t *testing.T) {
 	tr := startTunnel(t, HubConfig{DialWait: 5 * time.Second})
 	o := Options{URL: "ws" + strings.TrimPrefix(tr.ts.URL, "http"), Room: "sala", Token: testToken}
 	echoRoom(t, o)
-	time.Sleep(200 * time.Millisecond)
+	until := time.Now().Add(5 * time.Second)
+	for tr.hub.waiting(o.Room) != 1 {
+		if time.Now().After(until) {
+			t.Fatal("a escuta não estacionou")
+		}
+		time.Sleep(time.Millisecond)
+	}
 	before := tr.upgrades.Load()
 	tr.tap.cut() // corta a escuta estacionada
 	deadline := time.Now().Add(5 * time.Second)
@@ -496,22 +502,32 @@ var _ atomic.Int32
 
 // Esperar pelos bytes no fio, com limite local, sem presumir a velocidade
 // da rede ou do leitor. Só o teste em curso usa este relay.
-func (l *tapListener) counts() (int, int) {
+func (l *tapListener) single(t *testing.T) *tapConn {
+	t.Helper()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.in.Len(), l.out.Len()
+	if len(l.taps) != 1 {
+		t.Fatalf("%d ligações, queria uma", len(l.taps))
+	}
+	return l.taps[0]
 }
 
-func (l *tapListener) waitBytes(t *testing.T, in, out int) {
+func (c *tapConn) counts() (int, int) {
+	c.l.mu.Lock()
+	defer c.l.mu.Unlock()
+	return c.in.Len(), c.out.Len()
+}
+
+func (c *tapConn) waitBytes(t *testing.T, in, out int) {
 	t.Helper()
 	timeout := time.After(3 * time.Second)
 	for {
-		i, o := l.counts()
+		i, o := c.counts()
 		if i >= in && o >= out {
 			return
 		}
 		select {
-		case <-l.changed:
+		case <-c.l.changed:
 		case <-timeout:
 			t.Fatalf("no fio: %d/%d recebidos, %d/%d enviados", i, in, o, out)
 		}
@@ -530,7 +546,8 @@ func TestRoomRefuseWithUnread(t *testing.T) {
 		}
 		// O leitor começa antes de join. Impedir a entrada na sala (e o
 		// início da espera) até encher a fila de quatro mensagens.
-		in, out := tr.tap.counts()
+		tap := tr.tap.single(t)
+		in, out := tap.counts()
 		tr.hub.mu.Lock()
 		unlock := sync.OnceFunc(tr.hub.mu.Unlock)
 		defer unlock()
@@ -546,9 +563,9 @@ func TestRoomRefuseWithUnread(t *testing.T) {
 				}
 			}
 		}()
-		tr.tap.waitBytes(t, in+5*roomChunk, 0)
+		tap.waitBytes(t, in+5*roomChunk, 0)
 		unlock()
-		tr.tap.waitBytes(t, 0, out+1)
+		tap.waitBytes(t, 0, out+1)
 		raw.SetReadDeadline(time.Now().Add(3 * time.Second))
 		m, err := sc.ReadMessage()
 		if err != nil {
@@ -568,7 +585,10 @@ func TestRoomCloseWithUnread(t *testing.T) {
 	for i := range 3 {
 		tr := startTunnel(t, HubConfig{DialWait: 5 * time.Second})
 		o := Options{URL: tr.ts.URL, Token: testToken, Room: fmt.Sprintf("unread-%d", i)}
-		l := listen(t, o)
+		// Só a ligação do dial passa pelo tap.
+		lo := o
+		lo.URL = httpServer(t, tr.hub)
+		l := listen(t, lo)
 		lc := make(chan net.Conn, 1)
 		go func() { c, _ := l.Accept(); lc <- c }()
 
@@ -577,8 +597,9 @@ func TestRoomCloseWithUnread(t *testing.T) {
 		if lconn == nil {
 			t.Fatal("a escuta falhou")
 		}
-		_, out := tr.tap.counts()
-		// A escuta manda lixo ao dial, que nunca o lê.
+		tap := tr.tap.single(t)
+		_, out := tap.counts()
+		// A escuta manda lixo ao dial.
 		go func() {
 			junk := make([]byte, 32<<10)
 			for range 300 {
@@ -587,8 +608,14 @@ func TestRoomCloseWithUnread(t *testing.T) {
 				}
 			}
 		}()
-		// O leitor do dial fica parado a entregar o primeiro bloco.
-		tr.tap.waitBytes(t, 0, out+3*roomChunk)
+		// Esperar pela entrega do primeiro bloco e deixar o resto por ler.
+		// Sem outro Read, o leitor já não pode entregar o bloco seguinte.
+		dc.SetReadDeadline(time.Now().Add(3 * time.Second))
+		if _, err := io.ReadFull(dc, make([]byte, 1)); err != nil {
+			t.Fatal(err)
+		}
+		dc.SetReadDeadline(time.Time{})
+		tap.waitBytes(t, 0, out+3*roomChunk)
 		wrote := make(chan error, 1)
 		go func() {
 			_, err := dc.Write(data)
@@ -621,18 +648,30 @@ func TestTunnelUnknownWithUnread(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, out := tr.tap.counts()
+		defer abortConn(raw)
+		tap := tr.tap.single(t)
+		// Parar o relay quando já leu o pedido e vai escrever o 501.
+		ready, resume := make(chan struct{}), make(chan struct{})
+		release := sync.OnceFunc(func() { close(resume) })
+		defer release()
+		tap.l.mu.Lock()
+		tap.beforeWrite = func() { close(ready); <-resume }
+		tap.l.mu.Unlock()
+		raw.SetWriteDeadline(time.Now().Add(3 * time.Second))
 		pkt := mustPacket(t, tunnelHead{ID: 9, Method: "OUTRA"}, nil)
-		go func() {
-			sc.WriteMessage(pkt)
-			junk := make([]byte, 32<<10)
-			for range 200 {
-				if sc.WriteMessage(junk) != nil {
-					return
-				}
-			}
-		}()
-		tr.tap.waitBytes(t, 0, out+1)
+		if err := sc.WriteMessage(pkt); err != nil {
+			t.Fatal(err)
+		}
+		receive(t, ready)
+		in, out := tap.counts()
+		if err := sc.WriteMessage(make([]byte, roomChunk)); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := tap.counts(); got != in {
+			t.Fatal("o relay já leu os dados adicionais")
+		}
+		release()
+		tap.waitBytes(t, 0, out+1)
 		raw.SetReadDeadline(time.Now().Add(3 * time.Second))
 		m, err := sc.ReadMessage()
 		if err != nil {

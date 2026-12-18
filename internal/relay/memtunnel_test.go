@@ -70,8 +70,9 @@ func (l *tapListener) bytes() (in, out []byte) {
 
 type tapConn struct {
 	net.Conn
-	l       *tapListener
-	in, out bytes.Buffer // só desta ligação (com o mutex do tapListener)
+	l           *tapListener
+	beforeWrite func()       // uma só vez, com a ligação parada antes de escrever
+	in, out     bytes.Buffer // só desta ligação (com o mutex do tapListener)
 }
 
 func (l *tapListener) notify() {
@@ -93,12 +94,32 @@ func (c *tapConn) Read(p []byte) (int, error) {
 
 func (c *tapConn) Write(p []byte) (int, error) {
 	c.l.mu.Lock()
-	c.l.out.Write(p)
-	c.out.Write(p)
+	before := c.beforeWrite
+	c.beforeWrite = nil
 	c.l.mu.Unlock()
+	if before != nil {
+		before()
+	}
 	n, err := c.Conn.Write(p)
+	c.l.mu.Lock()
+	c.l.out.Write(p[:n])
+	c.out.Write(p[:n])
+	c.l.mu.Unlock()
 	c.l.notify()
 	return n, err
+}
+
+type shortWriteConn struct{ net.Conn }
+
+func (shortWriteConn) Write([]byte) (int, error) { return 1, net.ErrClosed }
+
+func TestTapPartialWrite(t *testing.T) {
+	l := &tapListener{}
+	c := &tapConn{Conn: shortWriteConn{}, l: l}
+	n, err := c.Write([]byte("abc"))
+	if n != 1 || err != net.ErrClosed || c.out.String() != "a" || l.out.String() != "a" {
+		t.Fatalf("escrita parcial: %d %v, %q na ligação, %q no total", n, err, c.out.String(), l.out.String())
+	}
 }
 
 // tunnelRelay é um relay com memória, a contar os upgrades do túnel.

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/rafaellucena31/controller/internal/secure"
 )
 
 func TestTunnelSilentHandshake(t *testing.T) {
@@ -61,6 +62,11 @@ func (l *pipeListener) Accept() (net.Conn, error) {
 func pipeClient(t *testing.T, h http.Handler) *http.Client {
 	t.Helper()
 	client, server := net.Pipe()
+	return pipeClientOn(t, h, client, server)
+}
+
+func pipeClientOn(t *testing.T, h http.Handler, client, server net.Conn) *http.Client {
+	t.Helper()
 	t.Cleanup(func() {
 		client.Close()
 		server.Close()
@@ -69,6 +75,59 @@ func pipeClient(t *testing.T, h http.Handler) *http.Client {
 	return &http.Client{Transport: &http.Transport{
 		DialContext: func(context.Context, string, string) (net.Conn, error) { return client, nil },
 	}}
+}
+
+// Simula uma leitura presa noutra operação: só fechar a ligação a solta.
+// Os prazos já passados continuam a funcionar para o Hijack de net/http.
+type stuckReadConn struct{ net.Conn }
+
+func (c stuckReadConn) SetReadDeadline(d time.Time) error {
+	if d.After(time.Now()) {
+		return nil
+	}
+	return c.Conn.SetReadDeadline(d)
+}
+
+func TestServerTerminalRead(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		packet bool
+	}{
+		{"handshake", false},
+		{"pacote", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client, server := net.Pipe()
+				h := NewHub(HubConfig{Token: testToken})
+				hc := pipeClientOn(t, h, client, stuckReadConn{server})
+				const url = "http://relay" + TunnelPath
+				wait := tunnelHandshake
+				if tc.packet {
+					_, raw, err := openTunnel(t.Context(), url, hc, tunnelKey(testToken), 0, 2*tunnelIdle)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer abortConn(raw)
+					wait = tunnelIdle
+				} else {
+					ws, _, err := websocket.Dial(t.Context(), url, &websocket.DialOptions{HTTPClient: hc})
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer ws.CloseNow()
+				}
+				// Observar o corte diretamente na outra ponta do pipe.
+				start := time.Now()
+				if err := client.SetReadDeadline(start.Add(2 * wait)); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := client.Read(make([]byte, 1)); err != io.EOF || time.Since(start) != wait {
+					t.Fatalf("leitura no cliente: %v ao fim de %s, queria EOF em %s", err, time.Since(start), wait)
+				}
+			})
+		})
+	}
 }
 
 func TestTunnelIdleDeadline(t *testing.T) {
@@ -111,7 +170,11 @@ func TestTunnelIdleDeadline(t *testing.T) {
 
 func pipeWebSocket(t *testing.T, fn func(*websocket.Conn)) *http.Client {
 	t.Helper()
-	return pipeClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return pipeClient(t, webSocketHandler(t, fn))
+}
+
+func webSocketHandler(t *testing.T, fn func(*websocket.Conn)) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ws, err := websocket.Accept(w, r, nil)
 		if err != nil {
 			t.Error(err)
@@ -119,7 +182,7 @@ func pipeWebSocket(t *testing.T, fn func(*websocket.Conn)) *http.Client {
 		}
 		defer ws.CloseNow()
 		fn(ws)
-	}))
+	})
 }
 
 func hardEcho(t *testing.T) *hardConn {
@@ -138,6 +201,103 @@ func hardEcho(t *testing.T) *hardConn {
 	t.Cleanup(func() { ws.CloseNow() })
 	end := wsEnd{ws: ws, conn: under()}
 	return end.hard(websocket.NetConn(ctx, ws, websocket.MessageBinary))
+}
+
+// Como uma leitura TLS que tem de escrever uma resposta. Ninguém lê
+// na outra ponta: o prazo de leitura da TCP, por si só, não a solta.
+type writeOnRead struct{ net.Conn }
+
+func (c writeOnRead) Read([]byte) (int, error) {
+	_, err := c.Write([]byte("x"))
+	return 0, err
+}
+
+func TestTerminalRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, b := net.Pipe()
+		defer a.Close()
+		defer b.Close()
+		end := wsEnd{conn: a}
+		c := end.hard(writeOnRead{a})
+		defer c.stop()
+		start := time.Now()
+		if err := c.limitRead(start.Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		// Se o corte faltar, o teste ainda acaba.
+		time.AfterFunc(2*time.Second, func() { b.Close() })
+		_, err := c.Read(make([]byte, 1))
+		if !errors.Is(err, os.ErrDeadlineExceeded) || time.Since(start) != time.Second {
+			t.Fatalf("leitura: %v ao fim de %s", err, time.Since(start))
+		}
+	})
+}
+
+func TestTerminalReadRenewal(t *testing.T) {
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	end := wsEnd{conn: a}
+	c := end.hard(a)
+	defer c.stop()
+	d := time.Now().Add(time.Hour)
+	for _, change := range []func() error{
+		func() error { return c.limitRead(d.Add(time.Hour)) },
+		func() error { return c.SetReadDeadline(time.Time{}) },
+		func() error { return c.SetDeadline(time.Time{}) },
+	} {
+		if err := c.limitRead(d); err != nil {
+			t.Fatal(err)
+		}
+		gen := c.readGen
+		if err := change(); err != nil {
+			t.Fatal(err)
+		}
+		c.expireRead(gen) // o temporizador antigo já tinha disparado
+		if err := a.SetWriteDeadline(d); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestMemIdleCut(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		psk := tunnelKey(testToken)
+		release := make(chan struct{})
+		defer close(release)
+		hc := pipeWebSocket(t, func(ws *websocket.Conn) {
+			raw := websocket.NetConn(t.Context(), ws, websocket.MessageBinary)
+			if _, err := secure.Server(raw, psk); err != nil {
+				t.Error(err)
+				return
+			}
+			<-release // nem sequer lê a trama de fecho
+		})
+		c := MemClient{ws: "ws://relay/", hc: hc, psk: psk, idle: time.Second, wto: time.Second}
+		tun, err := c.dial(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer abortConn(tun.raw)
+		tcp := tun.raw.(*tunRaw).end.conn
+		time.Sleep(c.idle / 2)
+		if !tun.acquire() {
+			t.Fatal("túnel fechado antes do pedido")
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		tun.roundTrip(ctx, tunnelHead{Method: "GET"}, nil)
+		time.Sleep(c.idle / 2)
+		synctest.Wait()
+		if tun.closedErr() != nil || tcp.SetDeadline(time.Time{}) != nil {
+			t.Fatal("o prazo antigo cortou a ligação")
+		}
+		time.Sleep(c.idle / 2)
+		synctest.Wait()
+		if tun.closedErr() != errTunnelIdle || tcp.SetDeadline(time.Time{}) == nil {
+			t.Fatal("a TCP não fechou no prazo de inatividade")
+		}
+	})
 }
 
 func TestHardConnExpiredRead(t *testing.T) {
@@ -185,17 +345,30 @@ func TestHardConnExpiredWrite(t *testing.T) {
 }
 
 func TestOpenTunnelSilentRelay(t *testing.T) {
+	testOpenTunnelSilentRelay(t, false)
+}
+
+func TestOpenTunnelTerminalRead(t *testing.T) {
+	testOpenTunnelSilentRelay(t, true)
+}
+
+func testOpenTunnelSilentRelay(t *testing.T, stuck bool) {
+	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 2*tunnelHandshake)
 		defer cancel()
-		hc := pipeWebSocket(t, func(ws *websocket.Conn) {
+		client, server := net.Pipe()
+		if stuck {
+			client = stuckReadConn{client}
+		}
+		hc := pipeClientOn(t, webSocketHandler(t, func(ws *websocket.Conn) {
 			if _, msg, err := ws.Read(ctx); err != nil || len(msg) == 0 {
 				t.Errorf("início do handshake: %d bytes, %v", len(msg), err)
 				return
 			}
 			// Ler até ao corte, sem responder ao handshake.
 			ws.Read(ctx)
-		})
+		}), client, server)
 		start := time.Now()
 		_, _, err := openTunnel(ctx, "http://relay/", hc, tunnelKey(testToken), 0, 0)
 		if !errors.Is(err, os.ErrDeadlineExceeded) || time.Since(start) != tunnelHandshake {

@@ -9,12 +9,83 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/rafaellucena31/controller/internal/memshare"
 )
 
 func init() { memAllowHTTP = true } // os servidores de teste são http://127.0.0.1
+
+func dialIdleTunnel(t *testing.T) *memTun {
+	t.Helper()
+	const idle = time.Second
+	h := NewHub(HubConfig{Token: testToken})
+	h.mem = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(2 * idle):
+			w.WriteHeader(http.StatusNoContent)
+		case <-r.Context().Done():
+		}
+	})
+	c := MemClient{ws: "ws://relay" + TunnelPath, hc: pipeClient(t, h), psk: tunnelKey(testToken),
+		idle: idle, wto: memTunWriteTimeout}
+	tun, err := c.dial(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { abortConn(tun.raw) })
+	return tun
+}
+
+func TestMemIdleBeforeFirstRequest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tun := dialIdleTunnel(t)
+		start := time.Now()
+		select {
+		case <-tun.done:
+			if err := tun.closedErr(); err != errTunnelIdle || time.Since(start) != tun.idleAfter {
+				t.Fatalf("túnel sem pedidos: %v ao fim de %s", err, time.Since(start))
+			}
+		case <-time.After(2 * tun.idleAfter):
+			t.Fatal("o túnel sem pedidos não fechou")
+		}
+	})
+}
+
+func TestMemIdleDuringRequest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tun := dialIdleTunnel(t)
+		if !tun.acquire() {
+			t.Fatal("túnel fechado antes do pedido")
+		}
+		start := time.Now()
+		r, _, err := tun.roundTrip(t.Context(), tunnelHead{Method: "GET", Path: "/v1/mem"}, nil)
+		if err != nil || r.Status != http.StatusNoContent || time.Since(start) <= tun.idleAfter {
+			t.Fatalf("pedido lento: HTTP %d, %v ao fim de %s", r.Status, err, time.Since(start))
+		}
+	})
+}
+
+func TestMemIdleLateTimer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tun := dialIdleTunnel(t)
+		tun.mu.Lock()
+		old := tun.idleTimer
+		tun.mu.Unlock()
+		if old == nil || !tun.acquire() {
+			t.Fatal("esperava um túnel aberto com temporizador de inatividade")
+		}
+		// Voltar a executar a função do temporizador parado simula um disparo
+		// que já tinha começado mas só conseguiu tomar mu depois de acquire.
+		old.Reset(tun.idleAfter)
+		time.Sleep(tun.idleAfter)
+		synctest.Wait()
+		if err := tun.closedErr(); err != nil {
+			t.Fatalf("o temporizador antigo fechou o túnel em uso: %v", err)
+		}
+	})
+}
 
 func wantCode(t *testing.T, err error, code memshare.Code, what string) {
 	t.Helper()

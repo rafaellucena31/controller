@@ -411,10 +411,12 @@ func (c *MemClient) dial(ctx context.Context) (*memTun, error) {
 	sc.MaxMessage = memTunMax
 	t := &memTun{sc: sc, raw: raw, idleAfter: c.idle, wto: c.wto, pending: map[uint64]chan memTunResp{},
 		queue: make(chan memTunWrite, memTunQueue), slots: make(chan struct{}, memTunQueue),
-		done: make(chan struct{}), last: time.Now()}
+		done: make(chan struct{})}
+	t.mu.Lock()
+	t.armIdle()
+	t.mu.Unlock()
 	go t.read()
 	go t.write()
-	go t.idle()
 	return t, nil
 }
 
@@ -429,13 +431,13 @@ type memTun struct {
 	queue     chan memTunWrite
 	slots     chan struct{} // vagas de pacotes montados (na fila ou a sair)
 
-	mu       sync.Mutex
-	next     uint64
-	pending  map[uint64]chan memTunResp
-	inflight int
-	last     time.Time
-	err      error // o motivo do fecho; não nil = fechado
-	done     chan struct{}
+	mu        sync.Mutex
+	next      uint64
+	pending   map[uint64]chan memTunResp
+	inflight  int
+	idleTimer *time.Timer
+	err       error // o motivo do fecho; não nil = fechado
+	done      chan struct{}
 }
 
 type memTunResp struct {
@@ -464,6 +466,7 @@ func (t *memTun) acquire() bool {
 	if t.err != nil {
 		return false
 	}
+	t.stopIdle()
 	t.inflight++
 	return true
 }
@@ -478,6 +481,7 @@ func (t *memTun) fail(err error) {
 		t.mu.Unlock()
 		return
 	}
+	t.stopIdle()
 	t.err = err
 	close(t.done)
 	t.mu.Unlock()
@@ -560,28 +564,30 @@ func (t *memTun) drain() {
 	}
 }
 
-// idle fecha o túnel quando fica sem pedidos idleAfter.
-func (t *memTun) idle() {
-	tick := time.NewTicker(t.idleAfter / 4)
-	defer tick.Stop()
-	for {
-		select {
-		case <-t.done:
-			return
-		case <-tick.C:
-		}
-		t.mu.Lock()
-		quiet := t.inflight == 0 && time.Since(t.last) >= t.idleAfter && t.err == nil
-		if quiet {
-			t.err = errTunnelIdle // já ninguém o apanha em acquire
-			close(t.done)
-		}
-		t.mu.Unlock()
-		if quiet {
-			t.sc.Close()
-			return
-		}
+// Com mu tomado. A própria identidade do temporizador distingue as
+// gerações: um disparo atrasado não pode cortar uma ligação retomada.
+func (t *memTun) stopIdle() {
+	if t.idleTimer != nil {
+		t.idleTimer.Stop()
+		t.idleTimer = nil
 	}
+}
+
+func (t *memTun) armIdle() {
+	var timer *time.Timer
+	timer = time.AfterFunc(t.idleAfter, func() {
+		t.mu.Lock()
+		if t.idleTimer != timer {
+			t.mu.Unlock()
+			return
+		}
+		t.idleTimer = nil
+		t.err = errTunnelIdle
+		close(t.done)
+		t.mu.Unlock()
+		abortConn(t.raw)
+	})
+	t.idleTimer = timer
 }
 
 // roundTrip manda um pedido (já contado em inflight) e espera pela
@@ -599,7 +605,9 @@ func (t *memTun) roundTrip(ctx context.Context, head tunnelHead, body []byte) (t
 		t.mu.Lock()
 		delete(t.pending, id)
 		t.inflight--
-		t.last = time.Now()
+		if t.inflight == 0 && t.err == nil {
+			t.armIdle()
+		}
 		t.mu.Unlock()
 	}()
 	head.ID = id

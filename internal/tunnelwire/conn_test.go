@@ -52,6 +52,9 @@ func (c *slowConn) Write(p []byte) (int, error) {
 func pair(t *testing.T, slowAt int32) (*Conn, *Conn, net.Conn) {
 	t.Helper()
 	a, b := net.Pipe()
+	dl := time.Now().Add(5 * time.Second)
+	a.SetDeadline(dl)
+	b.SetDeadline(dl)
 	sa := &slowConn{Conn: a, slowAt: slowAt}
 	psk := Key("um-token-qualquer-para-o-teste-0123456789")
 	ch := make(chan *secure.Conn, 1)
@@ -75,10 +78,38 @@ func pair(t *testing.T, slowAt int32) (*Conn, *Conn, net.Conn) {
 	if other == nil {
 		t.Fatal("handshake")
 	}
+	a.SetDeadline(time.Time{})
+	b.SetDeadline(time.Time{})
 	sa.n.Store(0)
 	ca, cb := NewConn(sc, sa, nil), NewConn(other, b, nil)
 	t.Cleanup(func() { ca.Close(); cb.Close() })
 	return ca, cb, b
+}
+
+func TestCloseWaitPublished(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		for _, fail := range []bool{false, true} {
+			a, _, peer := pair(t, 0)
+			if fail {
+				peer.Close()
+			}
+			wait, stop := context.WithTimeout(t.Context(), time.Second)
+			want := a.CloseWait(wait)
+			stop()
+			if (want != nil) != fail || errors.Is(want, context.DeadlineExceeded) {
+				t.Fatalf("primeiro fecho: %v", want)
+			}
+			for range 32 {
+				for _, c := range []context.Context{t.Context(), ctx} {
+					if got := a.CloseWait(c); got != want {
+						t.Fatalf("novo fecho: %v, queria %v", got, want)
+					}
+				}
+			}
+		}
+	})
 }
 
 func TestCloseWait(t *testing.T) {

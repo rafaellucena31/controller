@@ -49,6 +49,8 @@ var errTunnelDropped = errors.New("o relay fechou a ligação durante o handshak
 // (pode trazer cabeçalhos ou páginas de quem está no caminho).
 var errTunnelNet = errors.New("a ligação ao relay falhou")
 
+var errTunnelProxy = errors.New("o túnel do relay não passa por proxies: tira o proxy deste endereço (NO_PROXY)")
+
 // errTunnelTimeout: um prazo da ligação ao relay passou.
 var errTunnelTimeout = errors.New("a ligação ao relay não respondeu a tempo")
 
@@ -74,6 +76,8 @@ func tunnelErr(err error) error {
 		errors.Is(err, errTunnelIdle), errors.Is(err, errTunnelNet), errors.Is(err, errTunnelTimeout),
 		errors.Is(err, errTunnelBadHandshake), errors.Is(err, errClientRetired):
 		return err
+	case errors.Is(err, errTunnelProxy):
+		return errTunnelProxy
 	case errors.Is(err, errPinMismatch):
 		return errPinMismatch
 	case errors.As(err, &se):
@@ -185,7 +189,8 @@ func openTunnel(ctx context.Context, u string, hc *http.Client, psk []byte, grac
 	if d, ok := ctx.Deadline(); ok && d.Before(dl) {
 		dl = d
 	}
-	raw.SetDeadline(dl)
+	raw.SetWriteDeadline(dl)
+	nc.limitRead(dl)
 	stop := context.AfterFunc(ctx, raw.abort)
 	if !stopDial() {
 		stop()

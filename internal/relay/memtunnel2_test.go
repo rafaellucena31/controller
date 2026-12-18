@@ -333,7 +333,7 @@ func pipeTunQ(t *testing.T, queue chan memTunWrite, writer bool) (*memTun, *secu
 		t.Fatal("handshake")
 	}
 	tun := &memTun{sc: sc, raw: a, idleAfter: time.Hour, wto: time.Minute, pending: map[uint64]chan memTunResp{},
-		queue: queue, slots: make(chan struct{}, memTunQueue), done: make(chan struct{}), last: time.Now()}
+		queue: queue, slots: make(chan struct{}, memTunQueue), done: make(chan struct{})}
 	go tun.read()
 	if writer {
 		go tun.write()

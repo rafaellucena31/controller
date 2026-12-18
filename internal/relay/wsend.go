@@ -53,6 +53,8 @@ type hardConn struct {
 	stopped     bool
 	read, write time.Time
 	writing     bool
+	readTimer   *time.Timer
+	readGen     uint64
 }
 
 func (c *hardConn) SetDeadline(t time.Time) error {
@@ -61,6 +63,7 @@ func (c *hardConn) SetDeadline(t time.Time) error {
 	if c.stopped {
 		return net.ErrClosed
 	}
+	c.cancelReadTimer()
 	c.read, c.write = t, t
 	if c.writing {
 		return c.under.SetDeadline(t)
@@ -68,13 +71,48 @@ func (c *hardConn) SetDeadline(t time.Time) error {
 	return c.under.SetReadDeadline(t)
 }
 
+// Mesmo a ler, o TLS ou o WebSocket podem ficar presos numa escrita.
+// Se o prazo for terminal, cortar a TCP solta também essa escrita.
+func (c *hardConn) limitRead(t time.Time) error {
+	return c.setReadDeadline(t, true)
+}
+
 func (c *hardConn) SetReadDeadline(t time.Time) error {
+	return c.setReadDeadline(t, false)
+}
+
+// Com mu tomado. Stop pode já encontrar o temporizador a correr.
+func (c *hardConn) cancelReadTimer() {
+	c.readGen++
+	if c.readTimer != nil {
+		c.readTimer.Stop()
+		c.readTimer = nil
+	}
+}
+
+func (c *hardConn) expireRead(gen uint64) {
+	c.mu.Lock()
+	if gen != c.readGen {
+		c.mu.Unlock()
+		return
+	}
+	c.stopped = true
+	c.mu.Unlock()
+	c.under.Close()
+}
+
+func (c *hardConn) setReadDeadline(t time.Time, terminal bool) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.stopped {
 		return net.ErrClosed
 	}
+	c.cancelReadTimer()
 	c.read = t
+	if terminal && !t.IsZero() {
+		gen := c.readGen
+		c.readTimer = time.AfterFunc(time.Until(t), func() { c.expireRead(gen) })
+	}
 	return c.under.SetReadDeadline(t)
 }
 
@@ -102,7 +140,16 @@ func (c *hardConn) Read(p []byte) (int, error) {
 	if !d.IsZero() && !time.Now().Before(d) {
 		return 0, os.ErrDeadlineExceeded
 	}
-	return c.Conn.Read(p)
+	n, err := c.Conn.Read(p)
+	if err != nil {
+		c.mu.Lock()
+		expired := c.stopped && c.readTimer != nil
+		c.mu.Unlock()
+		if expired {
+			return n, os.ErrDeadlineExceeded
+		}
+	}
+	return n, err
 }
 
 // O canal tem um só escritor. Entre escritas, um prazo da aplicação
@@ -138,6 +185,7 @@ func (c *hardConn) Write(p []byte) (int, error) {
 func (c *hardConn) stop() {
 	if c != nil {
 		c.mu.Lock()
+		c.cancelReadTimer()
 		c.stopped = true
 		c.mu.Unlock()
 	}

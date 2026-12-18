@@ -122,6 +122,11 @@ func main() {
 			fail(exitConn, "%v", err)
 		}
 		if sess, err = client.NewSession(c, secure.DeriveKey(password), *connectTimeout); err != nil {
+			// NewSession já esperou pelo fim. Com o contexto cancelado
+			// consultamos o resultado sem voltar a esperar.
+			if room, ok := c.(interface{ CloseWait(context.Context) error }); ok {
+				warnEnd(room.CloseWait(ctx))
+			}
 			fail(exitConn, "autenticação pelo relay falhou: %v", err)
 		}
 	} else {
@@ -130,10 +135,16 @@ func main() {
 			fail(exitConn, "ligação a %s falhou: %v", addr, err)
 		}
 	}
-	defer sess.Close()
+	closeSession := func() {
+		err := sess.Close()
+		if *relayURL != "" {
+			warnEnd(err)
+		}
+	}
+	defer closeSession()
 	// fail termina com os.Exit, sem correr o defer.
 	failSession := func(code int, format string, a ...any) {
-		sess.Close()
+		closeSession()
 		fail(code, format, a...)
 	}
 
@@ -212,8 +223,14 @@ func main() {
 		failSession(exitConn, "pedido falhou: %v", err)
 	}
 	code := report(resp, *asJSON)
-	sess.Close() // os.Exit não corre os defer; fecha a sessão de forma limpa
+	closeSession() // os.Exit não corre os defer; fecha a sessão de forma limpa
 	os.Exit(code)
+}
+
+func warnEnd(err error) {
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "aviso: falhou o envio do fim autenticado da sala")
+	}
 }
 
 // report escreve a resposta e devolve o código de saída.

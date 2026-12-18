@@ -13,9 +13,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
-	"net/url"
 	"os"
+	"os/exec"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -27,15 +28,31 @@ import (
 // o temporizador antigo pode disparar mesmo depois da retirada.
 type watchDeadlines struct {
 	net.Conn
-	armed bool
+	mu          sync.Mutex
+	armed       bool
+	read, write time.Time
+}
+
+func (w *watchDeadlines) SetDeadline(d time.Time) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.armed = w.armed || !d.IsZero()
+	w.read, w.write = d, d
+	return w.Conn.SetDeadline(d)
 }
 
 func (w *watchDeadlines) SetReadDeadline(d time.Time) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.read = d
 	w.armed = w.armed || !d.IsZero()
 	return w.Conn.SetReadDeadline(d)
 }
 
 func (w *watchDeadlines) SetWriteDeadline(d time.Time) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.write = d
 	w.armed = w.armed || !d.IsZero()
 	return w.Conn.SetWriteDeadline(d)
 }
@@ -78,14 +95,14 @@ func TestWebSocketDeadlineRenewal(t *testing.T) {
 			t.Fatalf("eco: %q, %v", b, err)
 		}
 	}
-	if nc.armed {
-		t.Error("o prazo armou um temporizador do NetConn")
-	}
 	c.SetDeadline(time.Now().Add(-time.Second))
 	for _, op := range []func([]byte) (int, error){c.Write, c.Read} {
 		if n, err := op([]byte("x")); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
 			t.Fatalf("prazo passado: %d, %v", n, err)
 		}
+	}
+	if nc.armed {
+		t.Error("o prazo armou um temporizador do NetConn")
 	}
 	unknown := wsEnd{ws: ws}
 	if err := unknown.hard(nc).SetDeadline(time.Now()); !errors.Is(err, net.ErrClosed) {
@@ -117,50 +134,54 @@ func TestRecordDialCancel(t *testing.T) {
 	}
 }
 
-// O upgrade dedicado continua a atravessar um proxy HTTP. O CONNECT
-// chega ao proxy, o pin é verificado no TLS da ligação ao relay.
-func TestTunnelProxyUpgrade(t *testing.T) {
-	ts := testRelay(true, NewHub(HubConfig{Token: testToken}))
-	defer ts.Close()
-	target := ts.Listener.Addr().String()
-	var connected atomic.Bool
-	p := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodConnect || r.Host != target {
-			http.Error(w, "CONNECT", 400)
-			return
-		}
-		up, err := net.DialTimeout("tcp", target, time.Second)
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		defer up.Close()
-		c, _, err := w.(http.Hijacker).Hijack()
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		defer c.Close()
-		connected.Store(true)
-		c.SetDeadline(time.Now().Add(5 * time.Second))
-		io.WriteString(c, "HTTP/1.1 200 OK\r\n\r\n")
-		go func() { io.Copy(up, c); up.Close() }()
-		io.Copy(c, up)
-	}))
-	defer p.Close()
-	sum := sha256.Sum256(ts.Certificate().Raw)
-	tr := pinnedTransport(hex.EncodeToString(sum[:]))
-	u, _ := url.Parse(p.URL)
-	tr.Proxy = http.ProxyURL(u)
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+// ProxyFromEnvironment guarda o ambiente na primeira chamada.
+func TestTunnelProxy(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	_, raw, err := openTunnel(ctx, ts.URL, &http.Client{Transport: tr}, tunnelKey(testToken), 0, 0)
+	if os.Getenv("TEST_RELAY_PROXY") != "1" {
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestTunnelProxy$")
+		cmd.Env = append(os.Environ(), "TEST_RELAY_PROXY=1",
+			"HTTPS_PROXY=http://nome:segredo@proxy.invalid:8080", "NO_PROXY=direct.invalid")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+		return
+	}
+	ts := testRelay(true, NewHub(HubConfig{Token: testToken, DialWait: time.Millisecond}))
+	defer ts.Close()
+	sum := sha256.Sum256(ts.Certificate().Raw)
+	o := Options{URL: "wss://relay.invalid", Room: "sala", Token: testToken, Pin: hex.EncodeToString(sum[:])}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	var calls atomic.Int32
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		calls.Add(1)
+		if addr != "direct.invalid:443" {
+			return nil, errors.New("ligação inesperada")
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, ts.Listener.Addr().String())
+	}
+	http.DefaultTransport = tr
+	m, err := MemClientFor(o.URL, o.Pin, o.Token)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer abortConn(raw)
-	if !connected.Load() {
-		t.Fatal("o upgrade não passou pelo proxy")
+	defer m.retire()
+	const want = "o túnel do relay não passa por proxies: tira o proxy deste endereço (NO_PROXY)"
+	// A memória e a sala partilham a porta. Nenhuma tentativa a põe em espera.
+	for range 2 {
+		if _, err := Dial(ctx, o); err == nil || err.Error() != "relay: "+want {
+			t.Fatalf("sala: %v", err)
+		}
+		if _, err := m.Caps(ctx); err == nil || err.Error() != "relay https://relay.invalid: "+want {
+			t.Fatalf("memória: %v", err)
+		}
+	}
+	if calls.Load() != 0 {
+		t.Fatal("houve uma tentativa de ligação")
+	}
+	o.URL = "wss://direct.invalid"
+	if _, err := Dial(ctx, o); !errors.Is(err, ErrNoListener) || calls.Load() != 1 {
+		t.Fatalf("NO_PROXY: %v, %d ligações", err, calls.Load())
 	}
 }
 
@@ -194,6 +215,16 @@ func TestTunnelEarlyLog(t *testing.T) {
 	}
 }
 
+type watchListener struct{ net.Listener }
+
+func (l watchListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &watchDeadlines{Conn: c}, nil
+}
+
 // O mesmo túnel de memória e a mesma sala continuam a servir depois
 // do prazo HTTP. Verificar a reutilização pelo número de upgrades.
 func TestRelayAfterHijack(t *testing.T) {
@@ -209,7 +240,21 @@ func TestRelayAfterHijack(t *testing.T) {
 		upgrades.Add(1)
 		h.ServeHTTP(w, r)
 	}))
+	ts.Listener = watchListener{ts.Listener}
 	s := ts.Config
+	var taken atomic.Int32
+	s.ConnState = func(c net.Conn, state http.ConnState) {
+		if state != http.StateHijacked {
+			return
+		}
+		w := c.(*watchDeadlines)
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		if !w.armed || !w.read.IsZero() || !w.write.IsZero() {
+			t.Errorf("prazos no Hijack: armado=%v leitura=%v escrita=%v", w.armed, w.read, w.write)
+		}
+		taken.Add(1)
+	}
 	s.ReadTimeout /= 100
 	s.WriteTimeout /= 100
 	s.IdleTimeout /= 100
@@ -240,6 +285,9 @@ func TestRelayAfterHijack(t *testing.T) {
 	<-time.After(s.IdleTimeout + 100*time.Millisecond)
 	if _, err := m.Caps(ctx); err != nil {
 		t.Fatal(err)
+	}
+	if n := taken.Load(); n != 3 {
+		t.Fatalf("%d ligações tomadas, queria 3", n)
 	}
 	if n := upgrades.Load(); n != 3 {
 		t.Fatalf("%d upgrades, queria 3", n)

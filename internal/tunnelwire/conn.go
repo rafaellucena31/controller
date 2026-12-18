@@ -220,13 +220,20 @@ func (c *Conn) Close() error {
 }
 
 // CloseWait espera pelo envio do fim autenticado, mesmo depois de Close.
-// Não espera pela resposta ao fecho do WebSocket.
+// Não espera pela resposta ao fecho do WebSocket. O resultado já
+// publicado prevalece sobre o cancelamento da espera.
 func (c *Conn) CloseWait(ctx context.Context) error {
 	c.Close()
+	if isClosed(c.endDone) {
+		return c.endErr
+	}
 	select {
 	case <-c.endDone:
 		return c.endErr
 	case <-ctx.Done():
+		if isClosed(c.endDone) {
+			return c.endErr
+		}
 		c.abort()
 		return ctx.Err()
 	}

@@ -2,8 +2,7 @@ package hub
 
 // Memória externa, lado de quem consome: adicionar um conector de outro hub
 // (pelo link e pela password), escolher o de-para com os meus projetos, e
-// manter um espelho local, por gerações, dos projetos ligados. O modelo
-// ainda não vê nada disto (fase 6).
+// manter um espelho local, por gerações, dos projetos ligados.
 //
 // Ver o plano «memória externa por conectores», secção 6.
 
@@ -977,4 +976,43 @@ func (h *Hub) memExtSetLinks(inst string, data []byte) ([]byte, error) {
 		return nil, err
 	}
 	return h.extSyncReply(ctx, e, extStored)
+}
+
+// Consulta local do dono, independente das conversas e do estado do relay.
+func (h *Hub) memExtNotes(inst string, data []byte) ([]byte, error) {
+	return h.extNotes(inst, data, false)
+}
+
+func (h *Hub) memExtRead(inst string, data []byte) ([]byte, error) {
+	return h.extNotes(inst, data, true)
+}
+
+func (h *Hub) extNotes(inst string, data []byte, read bool) ([]byte, error) {
+	if _, err := h.memScope(inst, ""); err != nil {
+		return nil, err
+	}
+	var req struct {
+		ID      string `json:"id"`
+		Project string `json:"project"`
+		Name    string `json:"name"`
+	}
+	if err := decode(data, &req); err != nil {
+		return nil, err
+	}
+	notes, _, err := h.cfg.Memory.ExternalNotes(inst, req.ID, req.Project)
+	if err != nil {
+		return nil, err
+	}
+	if read {
+		n, err := externalNote(notes, req.Name)
+		if err != nil {
+			return nil, err
+		}
+		return reply(n)
+	}
+	out := make([]memory.Note, 0, len(notes))
+	for _, n := range notes {
+		out = append(out, memory.Note{Name: n.Name, Description: n.Description, Type: n.Type})
+	}
+	return reply(out)
 }

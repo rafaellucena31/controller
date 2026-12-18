@@ -511,7 +511,7 @@ func (m *Manager) runChecks(ctx context.Context, r *run, t *Task) (out, failed s
 func (m *Manager) chat(ctx context.Context, p *Plan, set *tools.Set, session, prompt, who string) (hub.TurnResult, error) {
 	scope, release := m.env.Grant(set)
 	defer release()
-	req := hub.ChatRequest{Project: p.Project, Session: session, Prompt: prompt, Model: p.Model, Effort: p.Effort, Scope: scope, Memory: hub.MemoryRead}
+	req := hub.ChatRequest{Project: p.Project, Session: session, Prompt: prompt, Model: p.Model, Effort: p.Effort, Scope: scope, Memory: hub.MemoryRead, Orchestrator: true}
 	lg := &eventLog{emit: func(line string) { m.logf(p, "%s %s", who, line) }}
 	res, err := m.env.Chat(ctx, req, lg.event)
 	lg.flush()

@@ -759,7 +759,8 @@ type ChatRequest struct {
 	Detach bool `json:"detach,omitempty"`
 	// Memory "read": o pedido só pode ler a memória (modo Só leitura da app,
 	// e os pedidos do orquestrador). Vazio = pode escrever.
-	Memory string `json:"memory,omitempty"`
+	Memory       string `json:"memory,omitempty"`
+	Orchestrator bool   `json:"orchestrator,omitempty"` // só a memória própria, mesmo em controlo remoto
 	// MemoryFrom, numa conversa nova, são os projetos cuja memória ela lê
 	// (substitui a lista do projeto). nil = segue o projeto.
 	MemoryFrom *[]string `json:"memory_from,omitempty"`
@@ -963,7 +964,7 @@ func (h *Hub) chat(ctx context.Context, lc *link.Conn, inst string, req ChatRequ
 			forkAt = len(before)
 		}
 	}
-	sess.mem = h.newMemSession(p, memID, "claude", memRole(req, t.PermissionMode), initial)
+	sess.mem = h.chatMemory(p, memID, EngineClaude, req, t.PermissionMode, initial)
 	if req.by != "" {
 		sess.mem.taint(guestOf(req), "")
 		h.guestWrote(p.Instance, req.Session, req.guestTrusted)

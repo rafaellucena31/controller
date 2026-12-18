@@ -70,6 +70,8 @@ func (h *Hub) registerMemory(lc *link.Conn, with func(fn func(string, []byte) ([
 	lc.Handle("memory.ext.probe", with(h.memExtProbe))
 	lc.Handle("memory.ext.add", with(h.memExtAdd))
 	lc.Handle("memory.ext.list", with(h.memExtList))
+	lc.Handle("memory.ext.notes", with(h.memExtNotes))
+	lc.Handle("memory.ext.read", with(h.memExtRead))
 	lc.Handle("memory.ext.sync", with(h.memExtSync))
 	lc.Handle("memory.ext.remove", with(h.memExtRemove))
 	lc.Handle("memory.ext.setLinks", with(h.memExtSetLinks))

@@ -97,7 +97,7 @@ func (h *Hub) startLive(lc *link.Conn, scope string, p Project, sessionID, title
 		h: h, id: sessionID, project: p, conf: conf, tools: &mcpSession{}, stop: stop,
 		done: make(chan struct{}), watchers: map[*link.Conn]*watcher{}, ctl: map[string]chan ctlReply{},
 	}
-	lv.tools.mem = h.newMemSession(p, sessionID, "claude", liveMemRole(conf), nil)
+	lv.tools.mem = h.chatMemory(p, sessionID, EngineClaude, ChatRequest{Memory: conf.Memory}, mode, nil)
 	targs, cleanup, names, err := h.turnArgs(ctx, lc, scope, p.Dir, lv.tools, lv.event, mode)
 	if err != nil {
 		stop()
@@ -687,11 +687,10 @@ func (h *Hub) liveChat(ctx context.Context, lc *link.Conn, inst string, lv *live
 		h.mu.Unlock()
 	}()
 
-	// O papel na memória é o deste pedido (um convidado não tem memória). Um
-	// pedido do dono também atualiza o papel guardado, que vale para o que
+	// Só um pedido do dono atualiza o papel guardado, que vale para o que
 	// chegar pelo claude.ai e para quando o hub voltar a ligar o processo.
 	lv.mu.Lock()
-	if req.by == "" && lv.conf.Memory != req.Memory {
+	if !req.Orchestrator && req.by == "" && lv.conf.Memory != req.Memory {
 		lv.conf.Memory = req.Memory
 		saved := lv.conf
 		lv.mu.Unlock()
@@ -709,6 +708,9 @@ func (h *Hub) liveChat(ctx context.Context, lc *link.Conn, inst string, lv *live
 	o, err := lv.own(lc, uuid, stream)
 	if err != nil {
 		return nil, err
+	}
+	if req.Orchestrator {
+		lv.tools.mem.restrictOrchestrator(uuid)
 	}
 	if req.by != "" {
 		lv.tools.mem.taint(guestOf(req), uuid)

@@ -288,7 +288,7 @@ func (h *Hub) codexChat(ctx context.Context, lc *link.Conn, inst string, p Proje
 	if s == nil {
 		initial = req.MemoryFrom
 	}
-	if x.Memory = h.newMemSession(p, id, "codex", memRole(req, mode), initial); x.Memory != nil {
+	if x.Memory = h.chatMemory(p, id, EngineCodex, req, mode, initial); x.Memory != nil {
 		if req.by != "" {
 			x.Memory.taint(guestOf(req), "")
 			h.guestWrote(p.Instance, id, req.guestTrusted)

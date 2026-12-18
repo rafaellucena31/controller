@@ -312,7 +312,7 @@ test('Ver, nomes locais, alias, ligações por projeto e para todos, limpeza e r
     'memory.ext.remove': { removed: true },
   });
   await click(dom, 'Memória externa');
-  assert.match(dom.textContent, /conversas ainda não leem as notas externas/);
+  assert.match(dom.textContent, /conversas dos projetos ligados leem estas notas/);
   await click(dom, 'Adicionar memória');
   change(dom, 'Link da memória', link);
   change(dom, 'Password', password);

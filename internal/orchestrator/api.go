@@ -214,7 +214,7 @@ func (m *Manager) create(ctx context.Context, root, project, session, request, m
 	ask := func(session, prompt string) (hub.TurnResult, error) {
 		scope, release := m.env.Grant(set)
 		defer release()
-		req := hub.ChatRequest{Project: project, Session: session, Prompt: prompt, Model: model, Effort: effort, Scope: scope, Memory: hub.MemoryRead}
+		req := hub.ChatRequest{Project: project, Session: session, Prompt: prompt, Model: model, Effort: effort, Scope: scope, Memory: hub.MemoryRead, Orchestrator: true}
 		res, err := m.env.Chat(ctx, req, func(ev []byte) {
 			if stream != nil && json.Valid(ev) {
 				stream(json.RawMessage(ev))

@@ -365,7 +365,7 @@ export function ExternalMemory({ client, projects }: Props) {
         <button disabled={busy} onClick={() => setEditing('new')}>Adicionar memória</button>
       </div>}
     </div>
-    <div className="hint">As conversas ainda não leem as notas externas. Essa função chega com uma atualização do hub.</div>
+    <div className="hint">As conversas dos projetos ligados leem estas notas. Depois de as ler, o que a conversa quiser gravar vai para «Por rever».</div>
     {editing ? <ExternalForm client={client} projects={mine} initial={editing === 'new' ? undefined : editing}
       cancel={() => setEditing(undefined)} save={update} /> : <>
       {status}

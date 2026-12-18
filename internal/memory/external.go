@@ -677,6 +677,17 @@ func (s *Store) ExternalNotes(inst, id, project string) ([]Note, ExtProject, err
 // ExternalFile é ExternalNotes com as notas que ficaram de fora à entrada
 // (para reaproveitar o projeto numa geração nova).
 func (s *Store) ExternalFile(inst, id, project string) ([]Note, []ExtRejected, ExtProject, error) {
+	return s.externalFile(inst, id, project, nil)
+}
+
+// ExternalViewNotes lê apenas a cópia que autorizou a vista. Uma troca de
+// geração, configuração ou adição obriga o consumidor a resolver a vista de novo.
+func (s *Store) ExternalViewNotes(e External, project string) ([]Note, error) {
+	notes, _, _, err := s.externalFile(e.Instance, e.ID, project, &e)
+	return notes, err
+}
+
+func (s *Store) externalFile(inst, id, project string, view *External) ([]Note, []ExtRejected, ExtProject, error) {
 	key, unlock, err := s.lock(inst)
 	if err != nil {
 		return nil, nil, ExtProject{}, err
@@ -685,6 +696,9 @@ func (s *Store) ExternalFile(inst, id, project string) ([]Note, []ExtRejected, E
 	e, err := s.extLoadLocked(key, id)
 	if err != nil {
 		return nil, nil, ExtProject{}, err
+	}
+	if view != nil && (view.Epoch != e.Epoch || view.Rev != e.Rev || view.Gen != e.Gen || view.State != e.State) {
+		return nil, nil, ExtProject{}, ErrExtChanged
 	}
 	p, ok := e.MirrorProject(project)
 	if !ok {

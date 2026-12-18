@@ -344,8 +344,8 @@ func (l *fakeLink) ready(ctx context.Context) error {
 	return nil
 }
 
-func (l *fakeLink) refuse(context.Context, int) {}
-func (l *fakeLink) ping(context.Context) error  { return nil }
+func (l *fakeLink) refuse(int)                 {}
+func (l *fakeLink) ping(context.Context) error { return nil }
 func (l *fakeLink) close() {
 	if l.closed.CompareAndSwap(false, true) && l.done != nil {
 		close(l.done)
@@ -391,7 +391,7 @@ func TestPumpKeepsQueue(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 				wg.Go(func() {
 					defer cancel()
-					h.meet(ctx, cancel, l, "sala", "sala x", role, "127.0.0.1", 5*time.Second)
+					h.meet(ctx, cancel, l, "sala", "sala x", role, "127.0.0.1")
 				})
 				return ctx
 			}

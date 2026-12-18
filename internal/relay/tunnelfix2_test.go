@@ -140,7 +140,7 @@ func TestRoomsMapCleared(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			wg.Go(func() {
 				defer cancel()
-				h.meet(ctx, cancel, l, name, name, role, "127.0.0.1", 5*time.Second)
+				h.meet(ctx, cancel, l, name, name, role, "127.0.0.1")
 			})
 		}
 		run(a, roleListen)

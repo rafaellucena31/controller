@@ -56,8 +56,10 @@ func TestLocalShareURLs(t *testing.T) {
 	}
 
 	// Um link (cowork.create, cowork.attach): muda o endereço, fica o resto.
-	one := localShareURLs(base, []byte(`{"id":"abc","url":"https://203-0-113-10.sslip.io/s/abc#seg-redo","level":"write","guests":[]}`))
-	if got := url(one, "url"); got != "https://feed.exemplo.com/s/abc#seg-redo" {
+	secret := strings.Repeat("a", 41) + "-_"
+	link := `{"id":"abc","url":"https://velho:8443/#` + secret + `","level":"write","guests":[]}`
+	one := localShareURLs(base, []byte(link))
+	if got := url(one, "url"); got != base+"/#"+secret {
 		t.Errorf("um link: %q", got)
 	}
 	if url(one, "id") != "abc" || url(one, "level") != "write" {
@@ -65,22 +67,13 @@ func TestLocalShareURLs(t *testing.T) {
 	}
 
 	// A lista (cowork.list, cowork.watch).
-	list := localShareURLs(base, []byte(`{"enabled":true,"shares":[{"id":"a","url":"https://velho:8443/s/a#1"},{"id":"b","url":"https://feed.exemplo.com/s/b#2"}]}`))
-	if got := url(list, "shares", "0", "url"); got != "https://feed.exemplo.com/s/a#1" {
+	other := strings.Repeat("b", 43)
+	list := localShareURLs(base, []byte(`{"enabled":true,"shares":[`+link+`,{"url":"https://feed.exemplo.com/#`+other+`"}]}`))
+	if got := url(list, "shares", "0", "url"); got != base+"/#"+secret {
 		t.Errorf("lista 0: %q", got)
 	}
-	if got := url(list, "shares", "1", "url"); got != "https://feed.exemplo.com/s/b#2" {
+	if got := url(list, "shares", "1", "url"); got != base+"/#"+other {
 		t.Errorf("lista 1: %q", got)
-	}
-
-	secret := strings.Repeat("a", 41) + "-_"
-	link := `{"url":"https://velho:8443/#` + secret + `"}`
-	if got := url(localShareURLs(base, []byte(link)), "url"); got != base+"/#"+secret {
-		t.Errorf("novo link: %q", got)
-	}
-	list = localShareURLs(base, []byte(`{"shares":[`+link+`]}`))
-	if got := url(list, "shares", "0", "url"); got != base+"/#"+secret {
-		t.Errorf("novo link na lista: %q", got)
 	}
 
 	// Fica como veio: sem relay, sem links, o que não é um link, o que não é JSON.
@@ -95,8 +88,7 @@ func TestLocalShareURLs(t *testing.T) {
 			t.Errorf("%s mudou para %s", same, got)
 		}
 	}
-	in := `{"id":"abc","url":"https://velho/s/abc#x"}`
-	if got := localShareURLs("", []byte(in)); string(got) != in {
+	if got := localShareURLs("", []byte(link)); string(got) != link {
 		t.Errorf("sem base mudou: %s", got)
 	}
 }
@@ -109,6 +101,7 @@ func TestLocalShareURLsRejectsInvalidRoots(t *testing.T) {
 		"https://eu@relay/#" + secret,
 		"https://relay/#%61" + secret[1:],
 		"https://relay/outra#" + secret,
+		"https://relay/s/" + strings.Repeat("a", 32) + "#" + secret,
 	} {
 		in := `{"url":"` + link + `"}`
 		if got := localShareURLs("https://local", []byte(in)); string(got) != in {

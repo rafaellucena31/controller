@@ -30,99 +30,50 @@ import (
 
 const testShare = "0123456789abcdef0123456789abcdef"
 
-// guestDial abre a porta de um convidado, sem token nem cabeçalhos.
-func guestDial(t *testing.T, o Options, id string) (*websocket.Conn, *http.Response, error) {
+func testWebPage(t *testing.T, content string) *webPage {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	ws, resp, err := websocket.Dial(ctx, o.URL+"/v1/guest/"+id, nil)
-	if err == nil {
-		t.Cleanup(func() { ws.CloseNow() })
-	}
-	return ws, resp, err
-}
-
-func TestGuestDoor(t *testing.T) {
-	o := startHub(t, nil)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	// Sem ninguém à escuta, o convidado fica a sabê-lo.
-	ws, _, err := guestDial(t, o, testShare)
-	if err != nil {
+	var gz bytes.Buffer
+	z := gzip.NewWriter(&gz)
+	if _, err := io.WriteString(z, "<style>a{}</style>"+content+"<script>f()</script>"); err != nil {
 		t.Fatal(err)
 	}
-	if _, b, err := ws.Read(ctx); err != nil || string(b) != guestNoHost {
-		t.Fatalf("sem hub = %q, %v", b, err)
-	}
-	if _, _, err := ws.Read(ctx); websocket.CloseStatus(err) != statusNoListener {
-		t.Fatalf("fecho = %v", err)
-	}
-
-	// Com o hub na sala do link, os bytes passam nos dois sentidos.
-	room := o
-	room.Room = ShareRoom(testShare)
-	l := listen(t, room)
-	go func() {
-		c, err := l.Accept()
-		if err == nil {
-			io.Copy(c, c)
-		}
-	}()
-	ws, _, err = guestDial(t, o, testShare)
-	if err != nil {
+	if err := z.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, b, err := ws.Read(ctx); err != nil || string(b) != readyMsg {
-		t.Fatalf("ready = %q, %v", b, err)
-	}
-	ws.Write(ctx, websocket.MessageBinary, []byte("olá"))
-	if _, b, err := ws.Read(ctx); err != nil || string(b) != "olá" {
-		t.Fatalf("eco = %q, %v", b, err)
-	}
+	return makeWebPage(gz.Bytes())
 }
 
-// Sem o token só se chega às salas dos links: nunca à do COMPILOT nem à de
-// administração, por mais voltas que o endereço dê.
-func TestGuestOnlyReachesShares(t *testing.T) {
-	o := startHub(t, nil)
-	listen(t, o)
-	for _, id := range []string{"sala", "", "cw-" + testShare, testShare + "0", strings.ToUpper(testShare), "../room/sala", "..%2Froom%2Fsala", testShare + "?role=listen&x=/"} {
-		ws, resp, err := guestDial(t, o, id)
-		if err != nil {
-			if resp == nil || resp.StatusCode < 400 {
-				t.Errorf("%q: %v", id, err)
+// Mesmo com --legacy-rooms e a página instalada, os caminhos antigos
+// não se distinguem de uma rota desconhecida.
+func TestOldGuestRoutes(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		h := NewHub(HubConfig{Token: testToken, LegacyRooms: legacy})
+		h.page = testWebPage(t, "página")
+		for _, upgrade := range []bool{false, true} {
+			request := func(path string) *httptest.ResponseRecorder {
+				r := httptest.NewRequest(http.MethodGet, path, nil)
+				if upgrade {
+					r.Header.Set("Connection", "Upgrade")
+					r.Header.Set("Upgrade", "websocket")
+					r.Header.Set("Sec-WebSocket-Version", "13")
+					r.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+				}
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, r)
+				return w
 			}
-			continue
-		}
-		// O último é um id válido: entra como convidado, e nunca como quem escuta.
-		_, b, _ := ws.Read(context.Background())
-		if string(b) != guestNoHost {
-			t.Errorf("%q entrou e recebeu %q", id, b)
-		}
-	}
-	// A página de outro site não abre a porta.
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if _, resp, err := websocket.Dial(ctx, o.URL+"/v1/guest/"+testShare, &websocket.DialOptions{HTTPHeader: http.Header{"Origin": {"https://outro.exemplo"}}}); err == nil || resp == nil || resp.StatusCode != http.StatusForbidden {
-		t.Errorf("outra origem = %v, %v", resp, err)
-	}
-}
-
-func TestGuestLimitPerIP(t *testing.T) {
-	o := startHub(t, func(c *HubConfig) { c.DialWait = 3 * time.Second; c.MaxWaiting = 100 })
-	for i := 0; i < maxGuestsPerIP; i++ {
-		if _, _, err := guestDial(t, o, testShare); err != nil {
-			t.Fatalf("convidado %d: %v", i, err)
+			want := request("/desconhecido")
+			if want.Code != http.StatusNotFound {
+				t.Fatalf("rota desconhecida: %d", want.Code)
+			}
+			for _, path := range []string{"/s/" + testShare, "/s/app.js", "/s/app.css", "/s/app.wasm", "/v1/guest/" + testShare} {
+				got := request(path)
+				if got.Code != want.Code || !reflect.DeepEqual(got.Header(), want.Header()) || !bytes.Equal(got.Body.Bytes(), want.Body.Bytes()) {
+					t.Errorf("%s (legacy=%t, upgrade=%t): %v, queria %v", path, legacy, upgrade, got, want)
+				}
+			}
 		}
 	}
-	if _, resp, err := guestDial(t, o, testShare); err == nil || resp == nil || resp.StatusCode != http.StatusTooManyRequests {
-		t.Fatalf("acima do limite = %v, %v", resp, err)
-	}
-	// Os convidados não gastam o lugar do COMPILOT.
-	l := listen(t, o)
-	go l.Accept()
-	dialT(t, o)
 }
 
 func TestCoworkPageHTTP(t *testing.T) {
@@ -138,15 +89,7 @@ func TestCoworkPageHTTP(t *testing.T) {
 	const root = "https://relay.example:8443/"
 	var etag string
 	for _, content := range []string{"abc", "xyz"} {
-		var gz bytes.Buffer
-		z := gzip.NewWriter(&gz)
-		if _, err := io.WriteString(z, "<style>a{}</style>"+content+"<script>f()</script>"); err != nil {
-			t.Fatal(err)
-		}
-		if err := z.Close(); err != nil {
-			t.Fatal(err)
-		}
-		h.page = makeWebPage(gz.Bytes())
+		h.page = testWebPage(t, content)
 		w := request("GET", root, "gzip")
 		next := w.Header().Get("ETag")
 		if w.Code != 200 || next == "" || next == etag {
@@ -184,16 +127,14 @@ func TestCoworkPage(t *testing.T) {
 		h.ServeHTTP(w, r)
 		return w
 	}
-	for _, p := range []string{"/s/", "/s/curto", "/s/index.html", "/s/index.html.gz", "/s/LEIA-ME.txt", "/s/../hub.go", "/s/app.js/" + testShare, "/s/app.js", "/s/app.css", "/s/app.wasm"} {
+	for _, p := range []string{"/s/", "/s/curto", "/s/index.html", "/s/index.html.gz", "/s/LEIA-ME.txt", "/s/../hub.go", "/s/app.js/" + testShare} {
 		if w := request("GET", p, ""); w.Code != http.StatusNotFound {
 			t.Errorf("%s = %d", p, w.Code)
 		}
 	}
 	if _, err := webFiles.ReadFile("web/index.html.gz"); err != nil {
-		for _, p := range []string{"/", "/s/" + testShare} {
-			if w := request("GET", p, ""); w.Code != 404 {
-				t.Errorf("%s sem página = %d", p, w.Code)
-			}
+		if w := request("GET", "/", ""); w.Code != 404 {
+			t.Errorf("/ sem página = %d", w.Code)
 		}
 		return
 	}
@@ -215,9 +156,6 @@ func TestCoworkPage(t *testing.T) {
 		if hd.Get(k) != v {
 			t.Errorf("%s = %q, esperava %q", k, hd.Get(k), v)
 		}
-	}
-	if old := request("GET", "/s/"+testShare, ""); old.Code != 200 || !bytes.Equal(old.Body.Bytes(), w.Body.Bytes()) {
-		t.Error("a rota antiga deixou de servir a página")
 	}
 	head := request("HEAD", "/", "")
 	if head.Code != 200 || head.Body.Len() != 0 {

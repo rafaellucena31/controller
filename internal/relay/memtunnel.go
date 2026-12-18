@@ -235,7 +235,7 @@ func (h *Hub) serveTunnel(w http.ResponseWriter, r *http.Request) {
 		// Não há pedido inicial: desde o primeiro byte só se lê a sala.
 		sc.MaxMessage = roomChunk + 1
 		name := rooms[which]
-		h.meet(ctx, cancel, l, name, h.roomLabel(name), roleDial, ip, h.cfg.DialWait)
+		h.meet(ctx, cancel, l, name, h.roomLabel(name), roleDial, ip)
 		return
 	}
 	sc.MaxMessage = h.tunnelMaxMessage()

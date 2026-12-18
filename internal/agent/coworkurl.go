@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"net/url"
 	"regexp"
-	"strings"
 )
 
 // shareBase devolve o endereço web do relay por onde este agent chega ao hub
@@ -83,13 +82,10 @@ func localShareURL(base string, s map[string]json.RawMessage) bool {
 		return false
 	}
 	u, err := url.Parse(link)
-	if err != nil || u.Host == "" || u.User != nil || (u.Scheme != "https" && u.Scheme != "http") {
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || !ShareRoot(u) {
 		return false
 	}
-	if !ShareRoot(u) && !strings.HasPrefix(u.Path, "/s/") {
-		return false
-	}
-	local := base + u.RequestURI() + "#" + u.Fragment
+	local := base + "/#" + u.Fragment
 	if local == link {
 		return false
 	}

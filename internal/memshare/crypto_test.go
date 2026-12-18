@@ -123,7 +123,8 @@ func TestLink(t *testing.T) {
 		"",
 		"ftp://relay/m/" + testConn + "#x",
 		"http://relay.exemplo/m/" + testConn + "#" + b64.EncodeToString(secret),  // http fora de localhost
-		"https://relay.exemplo/s/" + testConn + "#" + b64.EncodeToString(secret), // link de coworking
+		"https://relay.exemplo/#" + b64.EncodeToString(secret),                   // link de coworking
+		"https://relay.exemplo/s/" + testConn + "#" + b64.EncodeToString(secret), // link antigo de coworking
 		"https://relay.exemplo/m/" + strings.ToUpper(testConn) + "#" + b64.EncodeToString(secret),
 		"https://relay.exemplo/m/abc#" + b64.EncodeToString(secret),
 		"https://relay.exemplo/m/" + testConn + "#curto",

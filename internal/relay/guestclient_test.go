@@ -1,8 +1,10 @@
 package relay
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"io"
@@ -15,9 +17,17 @@ import (
 	"app/internal/tunnelwire"
 )
 
-func TestDialGuestPair(t *testing.T) {
+// O tap vê só o convidado. A escuta regista a chave noutra porta do
+// mesmo relay. Com HTTP local vemos o que seria visível depois de abrir o TLS.
+func TestGuestTunnelWire(t *testing.T) {
 	tr := startTunnel(t, HubConfig{})
-	o := Options{URL: tr.ts.URL, Room: ShareRoom(testShare), Token: testToken, GuestKey: tunnelwire.GuestKey("link")}
+	if tr.hub.page == nil {
+		tr.hub.page = testWebPage(t, "sem página compilada")
+	}
+	const secret = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+	const question, answer = "PERGUNTA-DO-CONVIDADO", "RESPOSTA-DO-HUB"
+	key := tunnelwire.GuestKey(secret)
+	o := Options{URL: httpServer(t, tr.hub), Room: ShareRoom(testShare), Token: testToken, GuestKey: bytes.Clone(key)}
 	l := listen(t, o)
 	clear(o.GuestKey) // a escuta mantém a sua cópia
 	accepted := make(chan net.Conn, 1)
@@ -26,9 +36,25 @@ func TestDialGuestPair(t *testing.T) {
 		accepted <- c
 	}()
 	waitGuestRoom(t, tr.hub, o.Room, 1)
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	g, err := DialGuest(ctx, Options{URL: o.URL}, "link")
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, tr.ts.URL+"/#"+secret, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Close = true
+	req.Header.Set("Accept-Encoding", "gzip")
+	resp, err := tr.ts.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /: %d, %v", resp.StatusCode, err)
+	}
+
+	g, err := DialGuest(ctx, Options{URL: tr.ts.URL}, secret)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,18 +67,86 @@ func TestDialGuestPair(t *testing.T) {
 	defer c.Close()
 	c.SetDeadline(time.Now().Add(5 * time.Second))
 	g.SetDeadline(time.Now().Add(5 * time.Second))
-	for _, pair := range [][2]net.Conn{{g, c}, {c, g}} {
-		if _, err := io.WriteString(pair[0], "olá"); err != nil {
+	// Escrever diretamente na sala para testar a proteção do túnel mesmo
+	// sem a cifragem adicional do canal interno com o hub.
+	send := func(from, to net.Conn, msg string) {
+		t.Helper()
+		if _, err := io.WriteString(from, msg); err != nil {
 			t.Fatal(err)
 		}
-		buf := make([]byte, len("olá"))
-		if _, err := io.ReadFull(pair[1], buf); err != nil || string(buf) != "olá" {
+		buf := make([]byte, len(msg))
+		if _, err := io.ReadFull(to, buf); err != nil || string(buf) != msg {
 			t.Fatalf("recebi %q, %v", buf, err)
 		}
 	}
+	send(g, c, question)
+	send(c, g, answer)
 	g.Close()
 	if b, err := io.ReadAll(c); err != nil || len(b) != 0 {
 		t.Fatalf("fim do convidado: %q, %v", b, err)
+	}
+	c.Close()
+	// A vaga só volta depois de o relay fechar o WebSocket do convidado.
+	waitGuestCount(t, tr.hub, 0)
+	// As formas sem padding também apanham as codificações com "=".
+	checkGuestWire(t, tr, []string{
+		testShare, o.Room, secret, question, answer, string(key),
+		hex.EncodeToString(key), strings.ToUpper(hex.EncodeToString(key)),
+		base64.RawStdEncoding.EncodeToString(key), base64.RawURLEncoding.EncodeToString(key),
+	})
+}
+
+func checkGuestWire(t *testing.T, tr *tunnelRelay, markers []string) {
+	t.Helper()
+	in, out := tr.tap.each()
+	if len(in) != 2 {
+		t.Fatalf("%d ligações, esperava a página e o túnel", len(in))
+	}
+	for i, req := range in {
+		if !bytes.HasPrefix(req, []byte("GET / HTTP/1.1\r\n")) {
+			t.Fatalf("pedido %d fora da raiz", i)
+		}
+	}
+	headers, body, ok := bytes.Cut(out[0], []byte("\r\n\r\n"))
+	if !ok || !bytes.Equal(body, tr.hub.page.gz) || len(afterUpgrade(t, in[0])) != 0 {
+		t.Fatal("resposta diferente da página comum ou pedido adicional")
+	}
+	if !bytes.HasPrefix(out[1], []byte("HTTP/1.1 101 ")) {
+		t.Fatal("sem resposta ao upgrade")
+	}
+
+	check := func(where string, data []byte) {
+		t.Helper()
+		for _, marker := range markers {
+			if bytes.Contains(data, []byte(marker)) {
+				t.Errorf("%s: %q em claro", where, marker)
+			}
+		}
+	}
+	check("pedido da página", in[0])
+	check("cabeçalhos da página", headers)
+	for direction, wire := range map[string][]byte{"convidado → relay": in[1], "relay → convidado": out[1]} {
+		check(direction, wire)
+		var data bytes.Buffer
+		binary := 0
+		complete := visitWSFrames(afterUpgrade(t, wire), func(fin bool, op byte, p []byte) {
+			check(direction, p)
+			switch op {
+			case 8:
+				if !fin || !bytes.Equal(p, []byte{0x03, 0xe8}) {
+					t.Errorf("%s: fecho diferente de 1000 sem texto: %x", direction, p)
+				}
+			case 2:
+				binary++
+			}
+			if op < 8 {
+				data.Write(p)
+			}
+		})
+		if !complete || binary < 3 { // handshake, dados e fim ou aviso de emparelhamento
+			t.Fatalf("%s: captura incompleta (%d tramas binárias)", direction, binary)
+		}
+		check(direction, data.Bytes())
 	}
 }
 

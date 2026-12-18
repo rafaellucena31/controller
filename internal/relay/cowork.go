@@ -11,34 +11,21 @@ import (
 	"net/http"
 	"regexp"
 	"strconv"
-	"strings"
 	"sync"
-	"time"
 )
 
-// Links de coworking: a página que abre uma conversa do COMPILOT no browser, e
-// a porta por onde ela entra.
-//
-// GET / serve a página e o upgrade em / abre o túnel. Durante a transição
-// mantêm-se /s/<id> e a porta antiga /v1/guest/<id>.
-//
-// O convidado só consegue chegar a uma sala de coworking, e só se o hub lá
-// estiver à espera. O resto da prova (a password e o segredo do link, que vai
-// depois do # e nunca chega aqui) é pedido pelo hub, dentro do canal cifrado.
+// O link https://<relay>/#<segredo> abre a página num único GET /.
+// O upgrade em / abre o túnel. A chave derivada do segredo identifica a
+// sala de coworking. O hub verifica a password e o segredo do link no
+// canal cifrado de ponta a ponta. O fragmento nunca chega ao relay.
 
 const (
 	shareRoomPrefix = "cw-"
 
-	maxGuests      = 64 // convidados ao mesmo tempo; não gastam o limite das outras ligações
+	// Depois do handshake, os convidados deixam de ocupar uma vaga geral.
+	maxGuests      = 64
 	maxGuestsPerIP = 12
-	guestDialWait  = 6 * time.Second
-
-	// guestNoHost é o que se diz ao convidado quando o hub não está na sala:
-	// link revogado, ou hub desligado.
-	guestNoHost = "ausente"
 )
-
-var shareIDRe = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 // ShareRoom é a sala de um link de coworking.
 func ShareRoom(id string) string { return shareRoomPrefix + id }
@@ -105,27 +92,9 @@ func HasCoworkPage() bool { return loadWeb() != nil }
 
 // O upgrade para o túnel já foi tratado em ServeHTTP.
 func (h *Hub) servePage(w http.ResponseWriter, r *http.Request) bool {
-	root := r.URL.Path == "/"
-	if !root {
-		id, ok := strings.CutPrefix(r.URL.Path, "/s/")
-		if !ok || !shareIDRe.MatchString(id) {
-			return false
-		}
-	}
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		if root {
-			return false
-		}
-		http.Error(w, "método não suportado", http.StatusMethodNotAllowed)
-		return true
-	}
 	f := h.page
-	if f == nil {
-		if root {
-			return false
-		}
-		http.Error(w, "este relay foi compilado sem a página", http.StatusNotFound)
-		return true
+	if f == nil || r.URL.Path != "/" || (r.Method != http.MethodGet && r.Method != http.MethodHead) {
+		return false
 	}
 	hd := w.Header()
 	hd.Set("Vary", "Accept-Encoding")
@@ -169,14 +138,14 @@ func cspHost(host string) string {
 	return "invalid.invalid"
 }
 
-// guestDoor conta os convidados ligados, no total e por endereço.
-type guestDoor struct {
+// guestLimits conta os convidados ligados, no total e por endereço.
+type guestLimits struct {
 	mu   sync.Mutex
 	n    int
 	byIP map[string]int
 }
 
-func (d *guestDoor) enter(ip string) (leave func(), ok bool) {
+func (d *guestLimits) enter(ip string) (leave func(), ok bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.n >= maxGuests || d.byIP[ip] >= maxGuestsPerIP {
@@ -195,25 +164,4 @@ func (d *guestDoor) enter(ip string) (leave func(), ok bool) {
 			delete(d.byIP, ip)
 		}
 	}, true
-}
-
-// serveGuest liga um convidado à sala do link dele.
-func (h *Hub) serveGuest(w http.ResponseWriter, r *http.Request, ip string) bool {
-	id, ok := strings.CutPrefix(r.URL.Path, "/v1/guest/")
-	if !ok {
-		return false
-	}
-	if !shareIDRe.MatchString(id) {
-		http.NotFound(w, r)
-		return true
-	}
-	leave, ok := h.guests.enter(ip)
-	if !ok {
-		http.Error(w, "demasiadas ligações", http.StatusTooManyRequests)
-		return true
-	}
-	defer leave()
-	// websocket.Accept recusa páginas de outros sites (verifica a origem).
-	h.attend(w, r, ShareRoom(id), shareRoomPrefix+id[:8]+"…", roleDial, ip, min(guestDialWait, h.cfg.DialWait))
-	return true
 }

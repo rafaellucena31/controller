@@ -362,7 +362,7 @@ func (h *Hub) tunnelRoom(ctx context.Context, cancel context.CancelFunc, end wsE
 		l.key = &key
 	}
 	sc.MaxMessage = roomChunk + 1
-	h.meet(ctx, cancel, l, name, h.roomLabel(name), role, ip, h.cfg.DialWait)
+	h.meet(ctx, cancel, l, name, h.roomLabel(name), role, ip)
 }
 
 // roomLabel é o nome da sala no log do relay: um pseudónimo (HMAC com o
@@ -418,7 +418,7 @@ func (l *tunLink) finish(code int) {
 	l.end.close(websocket.StatusNormalClosure)
 }
 
-func (l *tunLink) refuse(_ context.Context, status int) { l.finish(status) }
+func (l *tunLink) refuse(status int) { l.finish(status) }
 
 func (l *tunLink) ping(ctx context.Context) error { return l.end.ws.Ping(ctx) }
 func (l *tunLink) close()                         { l.finish(tunnelwire.RoomEnd) }

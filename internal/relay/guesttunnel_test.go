@@ -286,39 +286,55 @@ func TestGuestTunnelRestricted(t *testing.T) {
 	}
 }
 
-func TestGuestTunnelLimits(t *testing.T) {
-	for _, total := range []bool{false, true} {
-		name := "por IP"
-		if total {
-			name = "total"
+func waitGuestCount(t *testing.T, h *Hub, want int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		h.guests.mu.Lock()
+		n := h.guests.n
+		h.guests.mu.Unlock()
+		if n == want {
+			break
 		}
-		t.Run(name, func(t *testing.T) {
-			tr := startTunnel(t, HubConfig{MaxConns: 1, MaxWaiting: 100})
+		if time.Now().After(deadline) {
+			t.Fatalf("ficaram %d convidados, queria %d", n, want)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestGuestTunnelLimits(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		limit int
+	}{
+		{"por IP", 12},
+		{"total", 64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := startTunnel(t, HubConfig{MaxConns: 1, MaxWaiting: 100, TrustedProxies: []string{"127.0.0.1"}})
 			key := tunnelwire.GuestKey("link")
 			room := ShareRoom(testShare)
 			parkGuestListener(t, tr, room, key).Close()
 			waitFree(t, tr.hub, 2*time.Second)
-			// Encher até à penúltima vaga. Por IP usamos a porta antiga.
-			o := Options{URL: "ws" + strings.TrimPrefix(tr.ts.URL, "http")}
-			if total {
-				for i := range 63 {
-					leave, ok := tr.hub.guests.enter(fmt.Sprintf("192.0.2.%d", i+1))
-					if !ok {
-						t.Fatalf("recusa no convidado %d", i+1)
-					}
-					defer leave()
-				}
-			} else {
-				for range 11 {
-					if _, _, err := guestDial(t, o, testShare); err != nil {
-						t.Fatal(err)
-					}
-				}
-				waitGuestRoom(t, tr.hub, room, 11)
-			}
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
-			ws, _, err := websocket.Dial(ctx, o.URL+"/", nil)
+			// Encher até à penúltima vaga. Para o limite total, cada
+			// convidado chega de um IP diferente pelo proxy de confiança.
+			waiting := tc.limit - 1
+			for i := range waiting {
+				hdr := http.Header{"Origin": {tr.ts.URL}}
+				if tc.name == "total" {
+					hdr.Set("X-Forwarded-For", fmt.Sprintf("192.0.2.%d", i+1))
+				}
+				_, raw, err := rawTunnel(ctx, tr.ts.URL, key, hdr)
+				if err != nil {
+					t.Fatalf("convidado %d: %v", i+1, err)
+				}
+				t.Cleanup(func() { abortConn(raw) })
+				waitGuestRoom(t, tr.hub, room, i+1)
+			}
+			ws, _, err := websocket.Dial(ctx, tr.ts.URL+"/", nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -329,7 +345,7 @@ func TestGuestTunnelLimits(t *testing.T) {
 			tr.hub.guests.mu.Lock()
 			initial := tr.hub.guests.n
 			tr.hub.guests.mu.Unlock()
-			if total && initial != 63 || !total && initial != 11 {
+			if initial != waiting {
 				t.Fatalf("antes do handshake: %d", initial)
 			}
 			raw := websocket.NetConn(ctx, ws, websocket.MessageBinary)
@@ -337,33 +353,15 @@ func TestGuestTunnelLimits(t *testing.T) {
 				t.Fatal(err)
 			}
 			waitFree(t, tr.hub, 2*time.Second)
-			// A última vaga está agora no túnel e conta para ambas as portas.
-			if _, resp, err := guestDial(t, o, testShare); err == nil || resp == nil || resp.StatusCode != 429 {
-				t.Fatalf("porta antiga: %v, %v", resp, err)
-			}
+			// A última vaga foi ocupada só depois do handshake.
+			waitGuestRoom(t, tr.hub, room, waiting+1)
 			denied := guestTestTunnel(t, tr, key)
 			guestControl(t, denied, 429)
 			denied.Close()
 			waitFree(t, tr.hub, 2*time.Second)
 			ws.CloseNow()
-			if total {
-				waitGuestRoom(t, tr.hub, room, 0)
-			} else {
-				waitGuestRoom(t, tr.hub, room, 11)
-			}
-			deadline := time.Now().Add(2 * time.Second)
-			for {
-				tr.hub.guests.mu.Lock()
-				n := tr.hub.guests.n
-				tr.hub.guests.mu.Unlock()
-				if n == initial {
-					break
-				}
-				if time.Now().After(deadline) {
-					t.Fatalf("ficaram %d convidados, queria %d", n, initial)
-				}
-				time.Sleep(time.Millisecond)
-			}
+			waitGuestRoom(t, tr.hub, room, waiting)
+			waitGuestCount(t, tr.hub, initial)
 		})
 	}
 }

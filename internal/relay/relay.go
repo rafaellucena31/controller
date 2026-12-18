@@ -1,10 +1,10 @@
 // Package relay liga duas máquinas que só conseguem fazer ligações de saída.
 //
-// Cada ponta abre um WebSocket para o relay e indica uma sala e um papel:
-// "listen" (quem espera, por exemplo o controller-server) ou "dial" (quem
-// inicia). O relay emparelha um listen com um dial, envia "ready" às duas
-// pontas e a partir daí só copia bytes. O conteúdo vai cifrado ponta a ponta
-// pelo canal Noise (internal/secure), por isso o relay nunca vê texto em claro.
+// Cada ponta abre um túnel WebSocket em / e indica uma sala e um papel,
+// "listen" ou "dial". Para os convidados de coworking, a chave do túnel
+// identifica a sala e o papel é sempre "dial". O relay avisa as duas pontas
+// quando as emparelha e passa os dados entre elas. O canal Noise de ponta
+// a ponta (internal/secure) mantém o conteúdo cifrado para o relay.
 package relay
 
 import (

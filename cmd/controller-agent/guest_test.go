@@ -30,7 +30,6 @@ func TestAgentGuestDoor(t *testing.T) {
 		}
 	}
 	for _, bad := range []string{
-		"https://relay/s/" + strings.Repeat("a", 32) + "#" + secret,
 		"https://relay/outra#" + secret, "https://relay/?x=1#" + secret,
 		"http://relay/#" + secret, "https:///#" + secret, "https://eu@relay/#" + secret,
 		"https://relay/?#" + secret, "https://relay/#" + secret[:42], "https://relay/#" + secret + "0",
@@ -39,6 +38,16 @@ func TestAgentGuestDoor(t *testing.T) {
 		if _, _, err := guestDoor(bad); err == nil || !strings.Contains(err.Error(), "/#<segredo>") || strings.Contains(err.Error(), secret) {
 			t.Errorf("recusa de %q: %v", bad, err)
 		}
+	}
+}
+
+func TestAgentGuestOldLink(t *testing.T) {
+	secret := strings.Repeat("b", 43)
+	old := "https://relay/s/" + strings.Repeat("a", 32) + "#" + secret
+	err := runGuest(old, relay.Options{}, "password", "teste", "olá", "", false, time.Second)
+	if err == nil || !strings.Contains(err.Error(), "os links antigos com /s/ já não abrem") ||
+		!strings.Contains(err.Error(), "https://<relay>/#<segredo>") || strings.Contains(err.Error(), secret) {
+		t.Fatalf("recusa do link antigo: %v", err)
 	}
 }
 

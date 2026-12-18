@@ -31,6 +31,22 @@ func wsPayloads(t *testing.T, b []byte) [][]byte {
 	var out [][]byte
 	var cur []byte
 	// A última trama pode não ter chegado toda antes de fechar: fica de fora.
+	visitWSFrames(b, func(fin bool, op byte, p []byte) {
+		if op >= 8 {
+			return // controlo (ping, pong, fecho)
+		}
+		cur = append(cur, p...)
+		if fin {
+			out = append(out, cur)
+			cur = nil
+		}
+	})
+	return out
+}
+
+// visitWSFrames desfaz a máscara de cada trama, incluindo as de controlo.
+// Devolve false se a captura acabar a meio de uma trama.
+func visitWSFrames(b []byte, visit func(fin bool, op byte, p []byte)) bool {
 	for len(b) >= 2 {
 		fin, op := b[0]&0x80 != 0, b[0]&0x0f
 		masked := b[1]&0x80 != 0
@@ -42,17 +58,17 @@ func wsPayloads(t *testing.T, b []byte) [][]byte {
 		case n == 127 && len(b) >= 8:
 			n, b = binary.BigEndian.Uint64(b), b[8:]
 		case n >= 126:
-			return out
+			return false
 		}
 		var mask []byte
 		if masked {
 			if len(b) < 4 {
-				return out
+				return false
 			}
 			mask, b = b[:4], b[4:]
 		}
 		if uint64(len(b)) < n {
-			return out
+			return false
 		}
 		p := bytes.Clone(b[:n])
 		b = b[n:]
@@ -61,16 +77,9 @@ func wsPayloads(t *testing.T, b []byte) [][]byte {
 				p[i] ^= mask[i%4]
 			}
 		}
-		if op >= 8 {
-			continue // controlo (ping, pong, fecho)
-		}
-		cur = append(cur, p...)
-		if fin {
-			out = append(out, cur)
-			cur = nil
-		}
+		visit(fin, op, p)
 	}
-	return out
+	return len(b) == 0
 }
 
 // afterUpgrade é o que vem depois do pedido (ou da resposta) do upgrade.

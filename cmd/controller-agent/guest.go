@@ -11,39 +11,36 @@ import (
 	"fmt"
 	"net/url"
 	"os"
-	"regexp"
 	"strings"
 	"time"
 
-	"github.com/coder/websocket"
-
+	"github.com/rafaellucena31/controller/internal/agent"
 	"github.com/rafaellucena31/controller/internal/link"
+	"github.com/rafaellucena31/controller/internal/relay"
 	"github.com/rafaellucena31/controller/internal/secure"
 )
 
-var guestLinkRE = regexp.MustCompile(`^/s/([0-9a-f]{32})$`)
-
-// guestDoor tira do link (https://relay/s/<id>#<segredo>) a porta do
-// websocket e o segredo. O segredo nunca vai ao servidor.
+// guestDoor separa o endereço do relay do segredo, que nunca vai no upgrade.
 func guestDoor(raw string) (door, secret string, err error) {
 	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil {
-		return "", "", err
+	if err != nil || u.Scheme != "https" || !agent.ShareRoot(u) {
+		return "", "", errors.New("link de coworking inválido: espera-se https://<relay>/#<segredo> (os links antigos com /s/ já não abrem)")
 	}
-	m := guestLinkRE.FindStringSubmatch(u.Path)
-	if m == nil || len(u.Fragment) != 43 {
-		return "", "", errors.New("link de coworking inválido: espera-se https://<relay>/s/<id>#<segredo>")
+	return "wss://" + u.Host, u.Fragment, nil
+}
+
+func guestOptions(door string, configured relay.Options) relay.Options {
+	o := relay.Options{URL: door}
+	// Sem --relay, um --relay-pin aplica-se ao relay do próprio link.
+	if configured.URL == "" || relay.SameRelay(door, "", configured.URL, "") {
+		o.Pin = configured.Pin
 	}
-	scheme := "wss"
-	if u.Scheme == "http" {
-		scheme = "ws"
-	}
-	return scheme + "://" + u.Host + "/v1/guest/" + m[1], u.Fragment, nil
+	return o
 }
 
 // runGuest faz um pedido pelo link e espera pelo fim dele. mode é "",
 // "readonly" ou "plan".
-func runGuest(rawLink, password, device, prompt, mode string, raw bool, timeout time.Duration) error {
+func runGuest(rawLink string, configured relay.Options, password, device, prompt, mode string, raw bool, timeout time.Duration) error {
 	door, secret, err := guestDoor(rawLink)
 	if err != nil {
 		return err
@@ -52,26 +49,28 @@ func runGuest(rawLink, password, device, prompt, mode string, raw bool, timeout 
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	dctx, dcancel := context.WithTimeout(ctx, 20*time.Second)
-	ws, _, err := websocket.Dial(dctx, door, nil)
-	dcancel()
+	nc, err := relay.DialGuest(ctx, guestOptions(door, configured), secret)
 	if err != nil {
-		return fmt.Errorf("não consegui chegar ao relay: %w", err)
-	}
-	ws.SetReadLimit(1 << 20)
-	typ, data, err := ws.Read(ctx)
-	if err != nil || typ != websocket.MessageText || string(data) != "ready" {
-		ws.CloseNow()
-		if err == nil {
-			return fmt.Errorf("o relay não abriu o link: %q", data)
-		}
 		return fmt.Errorf("o relay não abriu o link: %w", err)
 	}
-	nc := websocket.NetConn(context.Background(), ws, websocket.MessageBinary)
-	nc.SetDeadline(time.Now().Add(15 * time.Second))
+	// O processo sai logo a seguir ao pedido. Dar tempo ao fim autenticado
+	// para sair, mesmo se a autenticação no hub falhar.
+	defer func() {
+		end, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if room, ok := nc.(interface{ CloseWait(context.Context) error }); ok {
+			room.CloseWait(end)
+		} else {
+			nc.Close()
+		}
+	}()
+	deadline, _ := ctx.Deadline()
+	if limit := time.Now().Add(15 * time.Second); limit.Before(deadline) {
+		deadline = limit
+	}
+	nc.SetDeadline(deadline)
 	sc, err := secure.Client(nc, key)
 	if err != nil {
-		nc.Close()
 		return errors.New("password errada (ou link revogado)")
 	}
 	nc.SetDeadline(time.Time{})
@@ -106,10 +105,11 @@ func runGuest(rawLink, password, device, prompt, mode string, raw bool, timeout 
 		text string
 	}
 	done := make(chan end, 1)
-	sent := make(chan struct{})
+	history := make(chan struct{})
 	wctx, wcancel := context.WithCancel(ctx)
 	defer wcancel()
 	go func() {
+		ready := history
 		mine := ""
 		finished := false
 		var text strings.Builder
@@ -134,10 +134,18 @@ func runGuest(rawLink, password, device, prompt, mode string, raw bool, timeout 
 			if json.Unmarshal(b, &ev) != nil {
 				return
 			}
-			select {
-			case <-sent:
-			default:
-				return // ainda não pedimos nada: é o histórico
+			switch ev.Type {
+			case "cowork_history":
+				if ready != nil {
+					close(ready)
+					ready = nil
+				}
+				return
+			case "cowork_error":
+				finished = true
+				done <- end{err: ev.Error}
+				wcancel()
+				return
 			}
 			if raw && (mine != "" || ev.Type == "cowork_turn") {
 				fmt.Println(string(b))
@@ -173,7 +181,15 @@ func runGuest(rawLink, password, device, prompt, mode string, raw bool, timeout 
 	var started struct {
 		Started bool `json:"started"`
 	}
-	close(sent)
+	// Um pedido rápido pode acabar antes de o watch começar e ficar
+	// apenas no histórico, sem o cowork_end que esperamos.
+	select {
+	case <-history:
+	case e := <-done:
+		return fmt.Errorf("guest.watch: %s", e.err)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 	if err := ask(ctx, "guest.send", map[string]any{"prompt": prompt, "mode": mode}, &started, nil); err != nil {
 		return fmt.Errorf("guest.send: %w", err)
 	}

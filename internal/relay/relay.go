@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -57,7 +58,8 @@ type Options struct {
 	// Pin é o SHA-256 (hex) do certificado do relay. Quando definido, substitui
 	// a validação normal: serve para certificados autoassinados, por exemplo
 	// quando o relay só tem IP.
-	Pin string
+	Pin      string
+	GuestKey []byte // só em Listen de coworking: tunnelwire.GuestKey(segredo)
 
 	openTimeout time.Duration // prazo da abertura do túnel (testes; 0: roomOpenTimeout)
 }
@@ -70,23 +72,33 @@ func (o Options) Validate() error {
 	if _, err := o.tunnelURL(); err != nil {
 		return err
 	}
+	// A escuta aceita todas as opções. Dial restringe-as ao seu papel.
+	return o.validateRoom(roleListen)
+}
+
+func (o Options) validateRoom(role string) error {
 	if !validRoom(o.Room) {
 		return errors.New("sala do relay inválida: use 1 a 64 caracteres entre letras, dígitos, '-', '_' e '.'")
 	}
 	if o.Token == "" {
 		return errors.New("token do relay não definido")
 	}
-	if o.Pin != "" && !validPin(o.Pin) {
-		return errPin
+	if o.GuestKey != nil && (role != roleListen || !strings.HasPrefix(o.Room, shareRoomPrefix) || len(o.GuestKey) != sha256.Size) {
+		return errGuestKey
 	}
 	return nil
 }
+
+var errGuestKey = errors.New("relay: a chave de convidado tem de ter 32 bytes e só é válida na escuta de uma sala cw-")
 
 // tunnelURL é o endereço do túnel: só o esquema e o anfitrião do endereço
 // do relay, mais TunnelPath. O endereço não pode ter mais nada (utilizador,
 // caminho, consulta, fragmento): iria no upgrade, à vista de quem está no
 // caminho. Os erros não repetem o endereço.
 func (o Options) tunnelURL() (string, error) {
+	if o.Pin != "" && !validPin(o.Pin) {
+		return "", errPin
+	}
 	u, err := url.Parse(o.URL)
 	if err != nil || u.Host == "" || u.Opaque != "" {
 		return "", errors.New("endereço do relay inválido (ex.: wss://203.0.113.10:443)")
@@ -250,6 +262,7 @@ func Listen(o Options, logf func(format string, a ...any)) (*Listener, error) {
 		logf = func(string, ...any) {}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	o.GuestKey = slices.Clone(o.GuestKey)
 	return &Listener{o: o, logf: logf, ctx: ctx, cancel: cancel}, nil
 }
 

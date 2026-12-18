@@ -22,6 +22,7 @@ import (
 	"github.com/rafaellucena31/controller/internal/relay"
 	"github.com/rafaellucena31/controller/internal/secure"
 	"github.com/rafaellucena31/controller/internal/tunnel"
+	"github.com/rafaellucena31/controller/internal/tunnelwire"
 )
 
 func main() {
@@ -235,11 +236,7 @@ func main() {
 	}
 	if ro.Enabled() {
 		// Os links de coworking passam pelo mesmo relay, cada um na sua sala.
-		cfg.ShareListen = func(id string) (net.Listener, error) {
-			o := ro
-			o.Room = relay.ShareRoom(id)
-			return relay.Listen(o, logger.Printf)
-		}
+		cfg.ShareListen = shareListener(ro, logger.Printf)
 		cfg.ShareURL = strings.Replace(ro.URL, "ws", "http", 1) // wss:// -> https://
 		if strings.HasPrefix(ro.URL, "http") {
 			cfg.ShareURL = ro.URL
@@ -312,6 +309,15 @@ func main() {
 		logger.Printf("parou: %v", err)
 	}
 	h.StopRemote()
+}
+
+func shareListener(ro relay.Options, logf func(string, ...any)) func(id, secret string) (net.Listener, error) {
+	return func(id, secret string) (net.Listener, error) {
+		o := ro
+		o.Room = relay.ShareRoom(id)
+		o.GuestKey = tunnelwire.GuestKey(secret)
+		return relay.Listen(o, logf)
+	}
 }
 
 func defaultStateDir() string {

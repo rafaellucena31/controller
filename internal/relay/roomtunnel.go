@@ -233,34 +233,33 @@ func (e roomAuthErr) Unwrap() error { return ErrTunnelAuth }
 // relay recusar o token, não volta a tentar antes de passar a espera
 // (partilhada com a memória: ver authGate).
 func connect(ctx context.Context, o Options, role string) (net.Conn, error) {
+	if err := o.validateRoom(role); err != nil {
+		return nil, err
+	}
 	return connectRoom(ctx, o, role, nil)
 }
 
-func connectRoom(ctx context.Context, o Options, role string, guestKey []byte) (net.Conn, error) {
-	if err := o.Validate(); err != nil {
-		return nil, err
+// ErrGuestAuth indica que o relay fechou antes de responder à chave do link.
+var ErrGuestAuth = errors.New("relay: link inválido ou revogado")
+
+// DialGuest entra na sala que o relay identifica pela chave do link. Não
+// precisa de sala nem de token. Uma recusa conta no limite do IP no relay:
+// não repetir automaticamente nem afetar a espera das ligações com token.
+func DialGuest(ctx context.Context, o Options, secret string) (net.Conn, error) {
+	if o.GuestKey != nil {
+		return nil, errGuestKey
 	}
-	u, _ := o.tunnelURL()
+	return connectRoom(ctx, o, roleDial, tunnelwire.GuestKey(secret))
+}
+
+// Só as ligações com token passam pelo authGate.
+func openTokenRoom(ctx context.Context, u string, o Options) (*secure.Conn, net.Conn, error) {
 	psk := tunnelKey(o.Token)
-	open := roomOpenTimeout
-	if o.openTimeout > 0 {
-		open = o.openTimeout
-	}
-	octx, ocancel := context.WithTimeout(ctx, open)
-	defer ocancel()
-	done, err := beginGate(octx, u, o.Pin, psk)
+	done, err := beginGate(ctx, u, o.Pin, psk)
 	if err != nil {
-		var gw *gateWaitError
-		if errors.As(err, &gw) {
-			return nil, roomAuthErr(fmt.Sprintf("relay: o relay recusou o token; nova tentativa daqui a %s", gw.d.Round(time.Second)))
-		}
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		return nil, fmt.Errorf("relay: %w", tunnelErr(err))
+		return nil, nil, err
 	}
-	sc, raw, err := openTunnel(octx, u, o.httpClient(), psk, 0, 0)
-	ocancel()
+	sc, raw, err := openTunnel(ctx, u, o.httpClient(), psk, 0, 0)
 	switch {
 	case err == nil:
 		done(gateOK)
@@ -269,12 +268,40 @@ func connectRoom(ctx context.Context, o Options, role string, guestKey []byte) (
 	default:
 		done(gateOther)
 	}
+	return sc, raw, err
+}
+
+func connectRoom(ctx context.Context, o Options, role string, guestPSK []byte) (net.Conn, error) {
+	u, err := o.tunnelURL()
+	if err != nil {
+		return nil, err
+	}
+	open := roomOpenTimeout
+	if o.openTimeout > 0 {
+		open = o.openTimeout
+	}
+	octx, ocancel := context.WithTimeout(ctx, open)
+	defer ocancel()
+	var sc *secure.Conn
+	var raw net.Conn
+	if guestPSK != nil {
+		sc, raw, err = openTunnel(octx, u, o.httpClient(), guestPSK, 0, 0)
+	} else {
+		sc, raw, err = openTokenRoom(octx, u, o)
+	}
+	ocancel()
 	if err != nil {
 		var se *tunnelStatusError
+		var gw *gateWaitError
 		switch {
 		case ctx.Err() != nil:
 			return nil, ctx.Err()
+		case errors.As(err, &gw):
+			return nil, roomAuthErr(fmt.Sprintf("relay: o relay recusou o token; nova tentativa daqui a %s", gw.d.Round(time.Second)))
 		case errors.Is(err, ErrTunnelAuth):
+			if guestPSK != nil {
+				return nil, ErrGuestAuth
+			}
 			return nil, roomAuthErr("relay: token recusado")
 		case errors.As(err, &se) && se.status == http.StatusTooManyRequests:
 			return nil, errors.New("relay: demasiadas tentativas ou ligações; tente mais tarde")
@@ -286,12 +313,15 @@ func connectRoom(ctx context.Context, o Options, role string, guestKey []byte) (
 	// Daqui em diante (o pedido e a espera), o ctx de quem chamou; desistir
 	// corta a ligação já (ainda não é de ninguém).
 	stop := context.AfterFunc(ctx, func() { abortConn(raw) })
-	req, err := encodePacket(tunnelHead{ID: 1, Method: tunnelRoomMethod,
-		Path: "/v1/room/" + url.PathEscape(o.Room) + "?role=" + role}, guestKey)
-	if err == nil {
-		raw.SetWriteDeadline(time.Now().Add(tunnelHandshake))
-		err = sc.WriteMessage(req)
-		raw.SetWriteDeadline(time.Time{})
+	if guestPSK == nil {
+		var req []byte
+		req, err = encodePacket(tunnelHead{ID: 1, Method: tunnelRoomMethod,
+			Path: "/v1/room/" + url.PathEscape(o.Room) + "?role=" + role}, o.GuestKey)
+		if err == nil {
+			raw.SetWriteDeadline(time.Now().Add(tunnelHandshake))
+			err = sc.WriteMessage(req)
+			raw.SetWriteDeadline(time.Time{})
+		}
 	}
 	var status int
 	if err == nil {

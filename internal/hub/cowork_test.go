@@ -29,8 +29,9 @@ type coworkRig struct {
 	h  *Hub
 	st *Store
 
-	mu    sync.Mutex
-	doors map[string]string // id do link -> endereço
+	mu      sync.Mutex
+	doors   map[string]string // id do link -> endereço
+	secrets map[string]string
 }
 
 func newCoworkRig(t *testing.T, be Backend) *coworkRig {
@@ -39,13 +40,13 @@ func newCoworkRig(t *testing.T, be Backend) *coworkRig {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := &coworkRig{t: t, st: st, doors: map[string]string{}}
+	r := &coworkRig{t: t, st: st, doors: map[string]string{}, secrets: map[string]string{}}
 	r.h = r.newHub(be)
 	return r
 }
 
 func (r *coworkRig) newHub(be Backend) *Hub {
-	h := New(Config{PSK: testPSK, Store: r.st, Backend: be, ShareURL: "https://relay.exemplo/", ShareListen: func(id string) (net.Listener, error) {
+	h := New(Config{PSK: testPSK, Store: r.st, Backend: be, ShareURL: "https://relay.exemplo/", ShareListen: func(id, secret string) (net.Listener, error) {
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			return nil, err
@@ -53,6 +54,7 @@ func (r *coworkRig) newHub(be Backend) *Hub {
 		r.t.Cleanup(func() { ln.Close() })
 		r.mu.Lock()
 		r.doors[id] = ln.Addr().String()
+		r.secrets[id] = secret
 		r.mu.Unlock()
 		return ln, nil
 	}})
@@ -126,7 +128,7 @@ func (r *coworkRig) dial(inf ShareInfo, password string) (*link.Conn, error) {
 		return nil, err
 	}
 	r.mu.Lock()
-	addr := r.doors[strings.TrimPrefix(u.Path, "/s/")]
+	addr := r.doors[inf.ID]
 	r.mu.Unlock()
 	c, err := net.DialTimeout("tcp", addr, time.Second)
 	if err != nil {
@@ -179,7 +181,7 @@ func TestCoworkSharedTurns(t *testing.T) {
 	own := r.owner(t.TempDir())
 	s := r.session(own)
 	inf := r.create(own, s.ID, ShareFull)
-	if !strings.HasPrefix(inf.URL, "https://relay.exemplo/s/"+inf.ID+"#") || !inf.Online || inf.Project != s.Project {
+	if !strings.HasPrefix(inf.URL, "https://relay.exemplo/#") || !inf.Online || inf.Project != s.Project {
 		t.Fatalf("link = %+v", inf)
 	}
 
@@ -419,11 +421,24 @@ func TestCoworkSurvivesRestart(t *testing.T) {
 		t.Fatalf("a password não pode ficar guardada (%v)", err)
 	}
 
+	var saved []Share
+	if err := json.Unmarshal(raw, &saved); err != nil || len(saved) != 1 || len(saved[0].Secret) != 43 {
+		t.Fatalf("link guardado: %v", err)
+	}
+	want := "https://relay.exemplo/#" + saved[0].Secret
+	if inf.URL != want || r.secrets[inf.ID] != saved[0].Secret {
+		t.Fatal("o URL ou a escuta não usa o segredo guardado")
+	}
+	clear(r.secrets)
 	r.h = r.newHub(&fakeBackend{})
 	r.h.StartCowork()
 	_, seen := r.enter(inf, "iPhone")
 	seen.wait(t, `"online":false`)
 	own2 := r.owner(t.TempDir())
+	var list coworkList
+	if err := call(t, own2, "cowork.list", nil, &list, nil); err != nil || len(list.Shares) != 1 || list.Shares[0].URL != want || r.secrets[inf.ID] != saved[0].Secret {
+		t.Fatalf("URL ou segredo da escuta depois de reabrir o link: %v", err)
+	}
 	if err := call(t, own2, "cowork.attach", map[string]string{"id": inf.ID, "scope": "escrita"}, nil, nil); err != nil {
 		t.Fatal(err)
 	}

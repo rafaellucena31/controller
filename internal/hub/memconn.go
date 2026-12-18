@@ -30,10 +30,9 @@ type MemRelay struct {
 
 var errNoMemRelay = errors.New("este hub não está ligado a um relay: a partilha da memória precisa de um")
 
-// compilotLinkRE apanha um link de coworking (/s/<id>#…) ou de memória
-// (/m/<id>#…, também com ?# ou o caminho codificado): o que vem depois do # é
-// um segredo. Basta um id de 32 hex seguido de # (é largo de propósito).
-var compilotLinkRE = regexp.MustCompile(`(?i)[0-9a-f]{32}\??#`)
+// compilotLinkRE apanha o segredo de coworking na raiz e também os links
+// com id (memória e coworking antigo). Aceita ?# nas duas formas.
+var compilotLinkRE = regexp.MustCompile(`[0-9a-fA-F]{32}\??#|/\??#[A-Za-z0-9_-]{43}`)
 
 var pctRE = regexp.MustCompile(`%[0-9a-fA-F]{2}`)
 

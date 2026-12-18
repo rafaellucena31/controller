@@ -92,8 +92,9 @@ func TestGuestTunnelPair(t *testing.T) {
 		err error
 	}
 	ch := make(chan result, 1)
+	o.GuestKey = key
 	go func() {
-		c, err := connectRoom(ctx, o, roleListen, key)
+		c, err := connect(ctx, o, roleListen)
 		ch <- result{c, err}
 	}()
 	waitGuestRoom(t, tr.hub, o.Room, 1)

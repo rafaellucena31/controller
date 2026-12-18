@@ -79,7 +79,7 @@ func Follow(ctx context.Context, path, defaultRoom string, every time.Duration, 
 		if !want.Enabled() {
 			say("relay desligado: sem endereço em %s", path)
 		}
-		if want == cur {
+		if want.URL == cur.URL && want.Room == cur.Room && want.Token == cur.Token && want.Pin == cur.Pin {
 			return
 		}
 		if ln != nil {

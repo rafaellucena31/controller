@@ -55,10 +55,10 @@ type Config struct {
 	// Codex deixa o Claude lançar agentes do Codex (OpenAI), que correm nesta
 	// máquina com a conta do dono do hub. nil = desligado.
 	Codex *CodexCLI
-	// ShareListen espera por quem abre um link de coworking (recebe o id do
-	// link), e ShareURL é o endereço do relay que serve a página (ver
+	// ShareListen espera por quem abre um link de coworking (recebe o id e
+	// o segredo do link), e ShareURL é o endereço do relay que serve a página (ver
 	// cowork.go). nil = não se podem criar links.
-	ShareListen func(id string) (net.Listener, error)
+	ShareListen func(id, secret string) (net.Listener, error)
 	ShareURL    string
 	// Memory é a memória entre conversas (notas da empresa e dos projetos).
 	// nil = desligada (o hub sem --memory).

@@ -8,7 +8,10 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -129,6 +132,34 @@ func TestFollow(t *testing.T) {
 	reaches(t, in("outra"))
 }
 
+func TestFollowCredentials(t *testing.T) {
+	for field, value := range map[string]string{"pin": strings.Repeat("cd", 32), "token": "outro-token"} {
+		t.Run(field, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "relay.json")
+			cfg := map[string]string{"url": "wss://localhost", "pin": strings.Repeat("ab", 32), "token": testToken}
+			writeConfig(t, path, cfg)
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				listeners := make(chan *Listener, 2)
+				go Follow(ctx, path, "sala", time.Second, nil, func(l net.Listener) {
+					listeners <- l.(*Listener)
+				})
+				old := receive(t, listeners)
+				cfg[field] = value
+				writeConfig(t, path, cfg)
+				next := receive(t, listeners)
+				if old.ctx.Err() == nil || next.ctx.Err() != nil {
+					t.Fatal("a escuta anterior devia estar fechada e a nova ativa")
+				}
+				if next.o.Pin != cfg["pin"] || next.o.Token != cfg["token"] {
+					t.Fatalf("a nova escuta não aplicou a mudança de %s", field)
+				}
+			})
+		})
+	}
+}
+
 func TestFollowKeepsOpenSessions(t *testing.T) {
 	o := startHub(t, nil)
 	path := filepath.Join(t.TempDir(), "relay.json")
@@ -183,7 +214,7 @@ func TestFollowKeepsOpenSessions(t *testing.T) {
 func TestParseFile(t *testing.T) {
 	ok := `{"url":"wss://relay.exemplo","room":"sala","token":"segredo"}`
 	o, err := parseFile([]byte("\xef\xbb\xbf"+ok), "omissao")
-	if err != nil || o != (Options{URL: "wss://relay.exemplo", Room: "sala", Token: "segredo"}) {
+	if err != nil || !reflect.DeepEqual(o, Options{URL: "wss://relay.exemplo", Room: "sala", Token: "segredo"}) {
 		t.Fatalf("com BOM: %+v, %v", o, err)
 	}
 	if o, err := parseFile([]byte(`{"url":" wss://relay.exemplo ","token":"segredo"}`), "omissao"); err != nil || o.Room != "omissao" || o.URL != "wss://relay.exemplo" {

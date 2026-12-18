@@ -88,6 +88,21 @@ func openLink(t *testing.T, link, password string) {
 	}
 }
 
+func TestCompilotLinkRE(t *testing.T) {
+	secret := strings.Repeat("aZ_-0", 8) + "ab9"
+	id := strings.Repeat("aB", 16)
+	for _, path := range []string{"/#" + secret, "/?#" + secret, "/s/" + id + "#x", "/m/" + id + "?#x"} {
+		if !compilotLinkRE.MatchString("ver https://relay" + path + ".") {
+			t.Errorf("link não detetado: %s", path)
+		}
+	}
+	for _, path := range []string{"/#" + secret[:42], "/#" + secret[:42] + "+", "/pagina#" + secret} {
+		if compilotLinkRE.MatchString("https://relay" + path) {
+			t.Errorf("falso positivo: %s", path)
+		}
+	}
+}
+
 func TestMemConnPreview(t *testing.T) {
 	f := newMemFixture(t)
 	lc := dialHub(t, f.h, memInstA)

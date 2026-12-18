@@ -3,6 +3,7 @@ package agent
 import (
 	"encoding/json"
 	"net/url"
+	"regexp"
 	"strings"
 )
 
@@ -28,7 +29,7 @@ func (t Target) shareBase() string {
 }
 
 // localShareURLs troca, numa resposta cowork.* do hub, o endereço de cada link
-// por base, mantendo o caminho e a chave (/s/<id>#<segredo>). Serve para um
+// por base, mantendo o caminho e o segredo do fragmento. Serve para um
 // link (cowork.create, cowork.attach) e para a lista (cowork.list,
 // cowork.watch). O que não for um link fica como veio.
 func localShareURLs(base string, out []byte) []byte {
@@ -65,6 +66,16 @@ func localShareURLs(base string, out []byte) []byte {
 	return b
 }
 
+var shareSecretRE = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
+
+// ShareRoot reconhece o link de coworking sem id. O segredo tem de vir
+// literalmente no fragmento, sem escapes nem parâmetros.
+func ShareRoot(u *url.URL) bool {
+	return u.Hostname() != "" && u.User == nil && (u.Path == "" || u.Path == "/") &&
+		u.RawPath == "" && !u.ForceQuery && u.RawQuery == "" &&
+		u.RawFragment == "" && shareSecretRE.MatchString(u.Fragment)
+}
+
 // localShareURL troca o endereço do campo "url" de um link. Diz se mudou.
 func localShareURL(base string, s map[string]json.RawMessage) bool {
 	var link string
@@ -72,10 +83,13 @@ func localShareURL(base string, s map[string]json.RawMessage) bool {
 		return false
 	}
 	u, err := url.Parse(link)
-	if err != nil || u.Host == "" || !strings.HasPrefix(u.Path, "/s/") {
+	if err != nil || u.Host == "" || u.User != nil || (u.Scheme != "https" && u.Scheme != "http") {
 		return false
 	}
-	local := base + link[strings.Index(link, u.Host)+len(u.Host):]
+	if !ShareRoot(u) && !strings.HasPrefix(u.Path, "/s/") {
+		return false
+	}
+	local := base + u.RequestURI() + "#" + u.Fragment
 	if local == link {
 		return false
 	}

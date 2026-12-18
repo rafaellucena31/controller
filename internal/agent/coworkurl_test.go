@@ -13,6 +13,7 @@ import (
 
 	"github.com/rafaellucena31/controller/internal/hub"
 	"github.com/rafaellucena31/controller/internal/relay"
+	"github.com/rafaellucena31/controller/internal/tunnelwire"
 )
 
 func TestShareBase(t *testing.T) {
@@ -72,9 +73,20 @@ func TestLocalShareURLs(t *testing.T) {
 		t.Errorf("lista 1: %q", got)
 	}
 
+	secret := strings.Repeat("a", 41) + "-_"
+	link := `{"url":"https://velho:8443/#` + secret + `"}`
+	if got := url(localShareURLs(base, []byte(link)), "url"); got != base+"/#"+secret {
+		t.Errorf("novo link: %q", got)
+	}
+	list = localShareURLs(base, []byte(`{"shares":[`+link+`]}`))
+	if got := url(list, "shares", "0", "url"); got != base+"/#"+secret {
+		t.Errorf("novo link na lista: %q", got)
+	}
+
 	// Fica como veio: sem relay, sem links, o que não é um link, o que não é JSON.
 	for _, same := range []string{
 		`{"enabled":false,"shares":[]}`,
+		`{"url":"https://outro.sitio/#capitulo"}`,
 		`{"id":"abc","url":"https://outro.sitio/pagina"}`,
 		`{"id":"abc","url":"nao-e-um-endereco"}`,
 		`{"ok":true}`, `null`, `[1,2]`, `nao e json`,
@@ -86,6 +98,22 @@ func TestLocalShareURLs(t *testing.T) {
 	in := `{"id":"abc","url":"https://velho/s/abc#x"}`
 	if got := localShareURLs("", []byte(in)); string(got) != in {
 		t.Errorf("sem base mudou: %s", got)
+	}
+}
+
+func TestLocalShareURLsRejectsInvalidRoots(t *testing.T) {
+	secret := strings.Repeat("a", 43)
+	for _, link := range []string{
+		"https://relay/?x=1#" + secret,
+		"https://relay/?#" + secret,
+		"https://eu@relay/#" + secret,
+		"https://relay/#%61" + secret[1:],
+		"https://relay/outra#" + secret,
+	} {
+		in := `{"url":"` + link + `"}`
+		if got := localShareURLs("https://local", []byte(in)); string(got) != in {
+			t.Errorf("%s mudou para %s", in, got)
+		}
 	}
 }
 
@@ -107,9 +135,10 @@ func TestCoworkLinkUsesOwnRelay(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := hub.New(hub.Config{PSK: testPSK, Store: st, Backend: echoBackend{}, ShareURL: ts.URL,
-		ShareListen: func(id string) (net.Listener, error) {
+		ShareListen: func(id, secret string) (net.Listener, error) {
 			o := hubSide
 			o.Room = relay.ShareRoom(id)
+			o.GuestKey = tunnelwire.GuestKey(secret)
 			return relay.Listen(o, nil)
 		}})
 	ln, err := relay.Listen(hubSide, nil)
@@ -156,7 +185,7 @@ func TestCoworkLinkUsesOwnRelay(t *testing.T) {
 	}
 	var one hub.ShareInfo
 	json.Unmarshal(f.Result, &one)
-	if !strings.HasPrefix(one.URL, wantBase+"/s/"+one.ID+"#") || one.ID == "" {
+	if !strings.HasPrefix(one.URL, wantBase+"/#") || one.ID == "" {
 		t.Fatalf("link criado: %q, queria o endereço %s", one.URL, wantBase)
 	}
 

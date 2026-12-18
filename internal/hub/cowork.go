@@ -234,7 +234,7 @@ func (h *Hub) StartCowork() {
 
 // openShare põe um link à escuta, já com a máquina do dono se ele estiver ligado.
 func (h *Hub) openShare(x Share, owner *link.Conn, give ShareOwner) (*share, error) {
-	ln, err := h.cfg.ShareListen(x.ID)
+	ln, err := h.cfg.ShareListen(x.ID, x.Secret)
 	if err != nil {
 		return nil, err
 	}
@@ -257,7 +257,7 @@ func (h *Hub) openShare(x Share, owner *link.Conn, give ShareOwner) (*share, err
 // shareInfo descreve um link ao dono.
 func (h *Hub) shareInfo(s *share) ShareInfo {
 	inf := ShareInfo{
-		ID: s.ID, URL: strings.TrimRight(h.cfg.ShareURL, "/") + "/s/" + s.ID + "#" + s.Secret,
+		ID: s.ID, URL: strings.TrimRight(h.cfg.ShareURL, "/") + "/#" + s.Secret,
 		Session: s.Session, Level: s.Level, Created: s.Created, Guests: []string{},
 	}
 	if x, ok := h.cfg.Store.Session(s.Session); ok {

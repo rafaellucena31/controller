@@ -84,7 +84,7 @@ func (r *extRig) sync(id string) error {
 	if err != nil {
 		return err
 	}
-	return r.f.h.extSync(ctx, memInstB, id, e.Epoch, false)
+	return r.f.h.extSync(ctx, e, extCycle)
 }
 
 // noKeys falha se raw (uma resposta à app) levar as chaves de e.
@@ -419,7 +419,7 @@ func TestExtNoMemory(t *testing.T) {
 		t.Fatal(err)
 	}
 	lc := dialHub(t, New(Config{PSK: testPSK, Store: st, Backend: &fakeBackend{}}), memInstA)
-	for _, m := range []string{"memory.ext.probe", "memory.ext.add", "memory.ext.list", "memory.ext.remove", "memory.ext.setLinks"} {
+	for _, m := range []string{"memory.ext.probe", "memory.ext.add", "memory.ext.list", "memory.ext.remove", "memory.ext.setLinks", "memory.ext.sync"} {
 		if err := call(t, lc, m, map[string]string{"id": strings.Repeat("a", 32), "link": "https://x/m/" + strings.Repeat("a", 32) + "#x"}, nil, nil); err == nil {
 			t.Errorf("%s sem memória: aceite", m)
 		}

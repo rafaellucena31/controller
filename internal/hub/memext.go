@@ -25,9 +25,64 @@ import (
 	"app/internal/relay"
 )
 
-// extTimeout é o prazo de um pedido da app que fala com o relay (ver,
-// adicionar, mudar o de-para): a descarga inteira cabe aqui.
+// extTimeout é o prazo de uma visita ou pedido da app: a descarga inteira
+// (incluindo uma eventual repetição) cabe aqui.
 const extTimeout = 90 * time.Second
+
+// StartExternals visita os espelhos logo no arranque e depois de cinco em
+// cinco minutos. Devolve a função que cancela e espera pela última volta.
+func (h *Hub) StartExternals(ctx context.Context) func() {
+	if h.cfg.Memory == nil {
+		return func() {}
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		t := time.NewTicker(5 * time.Minute)
+		defer t.Stop()
+		for ctx.Err() == nil {
+			h.extTick(ctx)
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+			}
+		}
+	}()
+	return func() { cancel(); <-done }
+}
+
+// extTick não espera pela vez de uma memória ocupada. Cada visita tem o
+// seu prazo e corre em paralelo com as das outras instâncias e memórias.
+func (h *Hub) extTick(ctx context.Context) {
+	all, err := h.cfg.Memory.AllExternals()
+	if err != nil {
+		h.cfg.Log.Printf("memórias externas: %v", err)
+	}
+	var visits sync.WaitGroup
+	for _, e := range all {
+		if ctx.Err() != nil {
+			break
+		}
+		if e.Frozen != "" {
+			continue
+		}
+		release, ok := h.exts.tryLock(e.Instance, e.ID)
+		if !ok {
+			continue
+		}
+		visits.Go(func() {
+			defer release()
+			visit, cancel := context.WithTimeout(ctx, extTimeout)
+			defer cancel()
+			if err := h.extSync(visit, e, extCycle); err != nil && !errors.Is(err, memory.ErrExtChanged) && ctx.Err() == nil {
+				h.cfg.Log.Printf("memória externa %s (%s…): %s", e.Alias, e.ID[:8], extErrText(err))
+			}
+		})
+	}
+	visits.Wait()
+}
 
 // extSyncer serializa as sincronizações de cada memória externa.
 type extSyncer struct {
@@ -331,11 +386,42 @@ var errExtLocal = errors.New("falha local")
 // for a adição e a revisão que a sincronização leu (uma sincronização antiga
 // não escreve na adição nova). Devolve err, ou ErrExtChanged se já não é.
 func (h *Hub) extFail(e memory.External, msg string, err error) error {
+	if errors.Is(err, context.Canceled) {
+		return err // o hub está a encerrar, não é uma falha da rede
+	}
+	now := h.exts.now()
+	reason := "network"
+	// Só o MemClient reconhece erros do protocolo, com cabeçalho, código
+	// e estado HTTP concordantes. Um 401 de um proxy nunca congela.
+	var pe *memshare.Error
+	switch {
+	case errors.As(err, &pe):
+		reason, e.Checked = string(pe.Code), now
+	case errors.Is(err, errExtLocal):
+		reason = "local"
+	case errors.Is(err, relay.ErrForeign):
+		reason = "foreign"
+	case errors.Is(err, relay.ErrBadBlob):
+		reason, e.Checked = "invalid", now
+	case errors.Is(err, memshare.ErrManifest), errors.Is(err, memshare.ErrFormat), errors.Is(err, memshare.ErrSum),
+		errors.Is(err, memshare.ErrDecrypt), errors.Is(err, memshare.ErrTooLarge):
+		reason = "invalid"
+	}
 	_, uerr := h.cfg.Memory.UpdateExternal(e.Instance, e.ID, func(x *memory.External) error {
-		if x.Epoch != e.Epoch || x.Rev != e.Rev {
+		if x.Epoch != e.Epoch || x.Rev != e.Rev || x.Frozen != e.Frozen {
 			return memory.ErrExtChanged
 		}
-		x.Error = msg
+		x.Error, x.Checked = msg, e.Checked
+		switch {
+		case reason == memory.ExtFrozenRevoked || reason == memory.ExtFrozenBadToken && x.Frozen == "":
+			x.State, x.Reason, x.StaleAt = memory.ExtFrozen, reason, time.Time{}
+			x.Frozen, x.FrozenAt, x.FrozenGen = reason, now, x.Gen
+		case x.Frozen == "":
+			x.State, x.Reason = memory.ExtStale, reason
+			if x.StaleAt.IsZero() {
+				x.StaleAt = now
+			}
+		} // Uma verificação manual falhada conserva o congelamento anterior.
 		return nil
 	})
 	switch {
@@ -347,23 +433,36 @@ func (h *Hub) extFail(e memory.External, msg string, err error) error {
 	return err
 }
 
-// extSync atualiza o espelho de uma memória externa (com a vez dela já
-// tomada), se ainda for a adição epoch: pede o manifesto (com o ETag; com
-// useStored usa o guardado, se houver), guarda-o logo que é autenticado,
-// descarrega os projetos ligados que mudaram, valida-os e promove a geração
-// nova. Uma geração mais baixa do que a já vista é recusada. Uma cópia
-// congelada não muda. ErrExtChanged: a memória externa mudou entretanto
-// (removida, adicionada de novo, outro de-para) e nada foi escrito.
-func (h *Hub) extSync(ctx context.Context, inst, id, epoch string, useStored bool) error {
-	e, err := h.cfg.Memory.External(inst, id)
-	if errors.Is(err, memory.ErrNoExternal) || err == nil && e.Epoch != epoch {
+type extSyncMode int
+
+const (
+	extStored extSyncMode = iota // adicionar ou mudar o de-para
+	extCycle
+	extManual // só memory.ext.sync
+)
+
+// extSync relê a memória com a vez tomada. Só um pedido explícito feito
+// já sobre esta revisão congelada por bad_token pode voltar a tentar.
+func (h *Hub) extSync(ctx context.Context, first memory.External, mode extSyncMode) error {
+	e, err := h.cfg.Memory.External(first.Instance, first.ID)
+	if errors.Is(err, memory.ErrNoExternal) || err == nil && e.Epoch != first.Epoch {
 		return memory.ErrExtChanged
 	}
 	if err != nil {
 		return err
 	}
-	if e.Frozen != "" {
+	if e.Frozen != "" && (mode != extManual || e.Frozen != memory.ExtFrozenBadToken || e.Rev != first.Rev) {
 		return nil
+	}
+	return h.extAttempt(ctx, e, mode == extStored, true)
+}
+
+// extAttempt tem a vez da memória. Só o pedido manual entra aqui com
+// bad_token. Um gone_blob permite recomeçar uma vez, com novo manifesto.
+func (h *Hub) extAttempt(ctx context.Context, e memory.External, useStored, retry bool) error {
+	inst, id := e.Instance, e.ID
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	keys, err := extKeys(e)
 	if err != nil {
@@ -393,7 +492,7 @@ func (h *Hub) extSync(ctx context.Context, inst, id, epoch string, useStored boo
 		if err != nil {
 			return h.extFail(e, extErrText(err), err)
 		}
-		contacted = true
+		contacted, e.Checked = true, h.exts.now()
 		if notModified {
 			m = *stored
 		} else {
@@ -402,30 +501,32 @@ func (h *Hub) extSync(ctx context.Context, inst, id, epoch string, useStored boo
 			}
 			switch {
 			case m.Seq < e.Seq:
-				return h.extFail(e, "o relay deu uma geração anterior à já vista", errors.New("geração anterior"))
+				return h.extFail(e, "o relay deu uma geração anterior à já vista", memshare.ErrManifest)
 			case m.Seq == e.Seq && stored != nil && !sameManifest(m, *stored):
-				return h.extFail(e, "o relay deu duas versões da mesma geração", errors.New("geração repetida"))
+				return h.extFail(e, "o relay deu duas versões da mesma geração", memshare.ErrManifest)
 			}
 			// Autenticado: fica guardado já, antes da descarga.
 			raw, err := json.Marshal(m)
 			if err != nil {
 				return err
 			}
-			if e, err = h.cfg.Memory.UpdateExternal(inst, id, func(x *memory.External) error {
-				if x.Epoch != e.Epoch || x.Rev != e.Rev {
+			updated, err := h.cfg.Memory.UpdateExternal(inst, id, func(x *memory.External) error {
+				if x.Epoch != e.Epoch || x.Rev != e.Rev || x.Frozen != e.Frozen {
 					return memory.ErrExtChanged
 				}
 				if m.Seq < x.Seq {
 					return errors.New("geração anterior")
 				}
-				x.Manifest, x.Seq, x.ETag, x.Name = raw, m.Seq, newTag, m.Name
+				x.Manifest, x.Seq, x.ETag, x.Name, x.Checked = raw, m.Seq, newTag, m.Name, e.Checked
 				return nil
-			}); err != nil {
+			})
+			if err != nil {
 				if errors.Is(err, memory.ErrExtChanged) || errors.Is(err, memory.ErrNoExternal) {
 					return memory.ErrExtChanged
 				}
 				return h.extFail(e, "não consegui gravar o manifesto neste computador", fmt.Errorf("%w: %w", errExtLocal, err))
 			}
+			e = updated
 		}
 	}
 
@@ -441,20 +542,20 @@ func (h *Hub) extSync(ctx context.Context, inst, id, epoch string, useStored boo
 		o, ok := e.MirrorProject(p.ID)
 		return !ok || o.Sum != p.Sum || o.Name != p.Name
 	})
-	now := h.exts.now()
-	if same {
+	// Ao descongelar, mesmo com 304, volta a conferir a geração inteira.
+	if same && e.Frozen == "" {
 		if !contacted {
 			return nil // nada a fazer, e nada a dizer sobre o relay
 		}
 		_, err := h.cfg.Memory.PromoteExternal(inst, id, e.Epoch, e.Rev, nil, func(x *memory.External) error {
-			x.Checked, x.Error = now, ""
+			extCurrent(x, e.Checked)
 			return nil
 		})
 		return extChanged(err)
 	}
 	g, err := h.cfg.Memory.NewExtStaging()
 	if err != nil {
-		return h.extFail(e, extErrText(fmt.Errorf("%w: %w", errExtLocal, err)), err)
+		return h.extFail(e, extErrText(errExtLocal), fmt.Errorf("%w: %w", errExtLocal, err))
 	}
 	budget, total := int64(memshare.MaxConnectorPlain), 0
 	mirror := make([]memory.ExtProject, 0, len(need))
@@ -470,11 +571,22 @@ func (h *Hub) extSync(ctx context.Context, inst, id, epoch string, useStored boo
 		} else {
 			var blob []byte
 			if blob, err = client.Blob(ctx, id, keys.Read[:], p.Blob); err == nil {
-				contacted = true
+				contacted, e.Checked = true, h.exts.now()
 				var bad []memshare.Rejected
 				notes, bad, size, err = memshare.OpenPackageN(keys, id, p.ID, blob, p.Sum, budget, p.Notes)
 				for _, r := range bad {
 					rejected = append(rejected, memory.ExtRejected{Name: r.Name, Reason: r.Reason})
+				}
+			} else if retry {
+				var pe *memshare.Error
+				if errors.As(err, &pe) && pe.Code == memshare.CodeGoneBlob {
+					g.Discard()
+					cur, err := h.cfg.Memory.External(inst, id)
+					if err != nil || cur.Epoch != e.Epoch || cur.Rev != e.Rev {
+						return memory.ErrExtChanged
+					}
+					e.Checked = h.exts.now()
+					return h.extAttempt(ctx, e, false, false)
 				}
 			}
 		}
@@ -497,10 +609,14 @@ func (h *Hub) extSync(ctx context.Context, inst, id, epoch string, useStored boo
 		}
 		mirror = append(mirror, memory.ExtProject{ID: p.ID, Name: p.Name, Sum: p.Sum, Notes: len(notes), Rejected: len(rejected), Size: size})
 	}
-	_, err = h.cfg.Memory.PromoteExternal(inst, id, e.Epoch, e.Rev, g, func(x *memory.External) error {
-		x.Mirror, x.MirrorSeq, x.Synced = mirror, m.Seq, now
+	promote := h.cfg.Memory.PromoteExternal
+	if e.Frozen == memory.ExtFrozenBadToken {
+		promote = h.cfg.Memory.ThawExternal
+	}
+	_, err = promote(inst, id, e.Epoch, e.Rev, g, func(x *memory.External) error {
+		x.Mirror, x.MirrorSeq, x.Synced = mirror, m.Seq, h.exts.now()
 		if contacted {
-			x.Checked, x.Error = now, ""
+			extCurrent(x, e.Checked)
 		}
 		return nil
 	})
@@ -511,7 +627,12 @@ func (h *Hub) extSync(ctx context.Context, inst, id, epoch string, useStored boo
 	if errors.Is(err, memory.ErrExtChanged) || errors.Is(err, memory.ErrNoExternal) {
 		return memory.ErrExtChanged
 	}
-	return h.extFail(e, extErrText(fmt.Errorf("%w: %w", errExtLocal, err)), err)
+	return h.extFail(e, extErrText(errExtLocal), fmt.Errorf("%w: %w", errExtLocal, err))
+}
+
+func extCurrent(x *memory.External, checked time.Time) {
+	x.State, x.Reason, x.StaleAt = memory.ExtCurrent, "", time.Time{}
+	x.Checked, x.Error = checked, ""
 }
 
 func extChanged(err error) error {
@@ -524,16 +645,18 @@ func extChanged(err error) error {
 // extSyncReply corre a sincronização de um pedido da app e devolve a vista.
 // Um erro gravado vai na vista (error); um que não se conseguiu gravar vem
 // como erro do pedido. Uma sincronização invalidada entretanto não é erro.
-func (h *Hub) extSyncReply(ctx context.Context, inst string, e memory.External, useStored bool) ([]byte, error) {
-	err := h.extSync(ctx, inst, e.ID, e.Epoch, useStored)
-	v, verr := h.extViewFor(inst, e.ID)
+func (h *Hub) extSyncReply(ctx context.Context, e memory.External, mode extSyncMode) ([]byte, error) {
+	err := h.extSync(ctx, e, mode)
+	cur, verr := h.cfg.Memory.External(e.Instance, e.ID)
 	switch {
 	case verr != nil:
 		return nil, verr
-	case err != nil && !errors.Is(err, memory.ErrExtChanged) && v.Error == "":
+	case e.Epoch != cur.Epoch:
+		return nil, memory.ErrExtChanged
+	case err != nil && !errors.Is(err, memory.ErrExtChanged) && cur.Error == "":
 		return nil, errors.New("a sincronização falhou: " + extErrText(err))
 	}
-	return reply(v)
+	return reply(extViewOf(cur))
 }
 
 // extProjView é um projeto externo, como a app o vê.
@@ -560,6 +683,9 @@ type extView struct {
 	Synced   time.Time           `json:"synced,omitzero"`
 	Checked  time.Time           `json:"checked,omitzero"`
 	Error    string              `json:"error,omitempty"`
+	State    string              `json:"state"`
+	Reason   string              `json:"reason,omitempty"`
+	StaleAt  time.Time           `json:"stale_at,omitzero"`
 	Frozen   string              `json:"frozen,omitempty"`
 	FrozenAt time.Time           `json:"frozen_at,omitzero"`
 	Links    map[string][]string `json:"links"`
@@ -568,6 +694,7 @@ type extView struct {
 
 func extViewOf(e memory.External) extView {
 	v := extView{ID: e.ID, Alias: e.Alias, Name: e.Name, Relay: e.Relay, Seq: e.Seq, Synced: e.Synced, Checked: e.Checked,
+		State: e.State, Reason: e.Reason, StaleAt: e.StaleAt,
 		Error: e.Error, Frozen: e.Frozen, FrozenAt: e.FrozenAt, Links: e.Links, Projects: []extProjView{}}
 	if v.Links == nil {
 		v.Links = map[string][]string{}
@@ -706,6 +833,11 @@ func (h *Hub) memExtAdd(inst string, data []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Reservar antes de tornar a adição visível ao ciclo.
+	release, ok := h.exts.tryLock(inst, p.link.ID)
+	if ok {
+		defer release()
+	}
 	e, err := h.cfg.Memory.AddExternal(inst, memory.External{
 		ID: p.link.ID, Alias: req.Alias, Name: p.m.Name, Relay: p.client.Base(), Pin: p.link.Pin,
 		EncKey: hex.EncodeToString(p.keys.Enc[:]), ReadToken: hex.EncodeToString(p.keys.Read[:]),
@@ -718,12 +850,37 @@ func (h *Hub) memExtAdd(inst string, data []byte) ([]byte, error) {
 	// A primeira descarga, com o manifesto guardado. Se uma descarga de antes
 	// (removida e adicionada de novo) ainda tiver a vez, não se espera por
 	// ela: falha ao promover, e a seguinte descarrega.
-	release, ok := h.exts.tryLock(inst, e.ID)
 	if !ok {
 		return h.extReply(inst, e.ID)
 	}
+	return h.extSyncReply(ctx, e, extStored)
+}
+
+// memExtSync é «Atualizar agora» ou «Verificar de novo». Um pedido em
+// espera não autoriza descongelar uma cópia que ainda não estava congelada.
+func (h *Hub) memExtSync(inst string, data []byte) ([]byte, error) {
+	if _, err := h.memScope(inst, ""); err != nil {
+		return nil, err
+	}
+	var req connReq
+	if err := decode(data, &req); err != nil {
+		return nil, err
+	}
+	first, err := h.cfg.Memory.External(inst, req.ID)
+	if err != nil {
+		return nil, err
+	}
+	if first.Frozen == memory.ExtFrozenRevoked {
+		return reply(extViewOf(first))
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), extTimeout)
+	defer cancel()
+	release, err := h.exts.lock(ctx, inst, first.ID)
+	if err != nil {
+		return nil, errors.New("a memória externa está ocupada: tenta de novo")
+	}
 	defer release()
-	return h.extSyncReply(ctx, inst, e, true)
+	return h.extSyncReply(ctx, first, extManual)
 }
 
 func (h *Hub) extReply(inst, id string) ([]byte, error) {
@@ -819,5 +976,5 @@ func (h *Hub) memExtSetLinks(inst string, data []byte) ([]byte, error) {
 	}); err != nil {
 		return nil, err
 	}
-	return h.extSyncReply(ctx, inst, e, true)
+	return h.extSyncReply(ctx, e, extStored)
 }

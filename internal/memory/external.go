@@ -36,8 +36,12 @@ const ExtAll = "*"
 // ExtCompany é o id (e o nome local) do pacote da empresa de quem partilha.
 const ExtCompany = "empresa"
 
-// Motivos de uma cópia congelada (o relay recusou com o cabeçalho dele).
+// Estados do espelho e motivos de congelamento.
 const (
+	ExtCurrent = "current"
+	ExtStale   = "stale"
+	ExtFrozen  = "frozen"
+
 	ExtFrozenBadToken = "bad_token"
 	ExtFrozenRevoked  = "revoked"
 )
@@ -80,7 +84,7 @@ type External struct {
 	// confirmado por mim; não muda se o projeto mudar de nome do outro lado).
 	Links map[string][]string `json:"links,omitempty"`
 	Names map[string]string   `json:"names,omitempty"`
-	Rev   uint64              `json:"rev"` // sobe a cada mudança do de-para
+	Rev   uint64              `json:"rev"` // sobe ao mudar o de-para, congelar ou descongelar
 
 	Created time.Time `json:"created"`
 
@@ -100,9 +104,14 @@ type External struct {
 	Checked   time.Time    `json:"checked,omitzero"` // a última resposta válida do relay
 	Error     string       `json:"error,omitempty"`  // o último erro, para a app
 
-	// Frozen: o relay recusou (bad_token, revoked); a cópia fica como está.
-	Frozen   string    `json:"frozen,omitempty"`
-	FrozenAt time.Time `json:"frozen_at,omitzero"`
+	State   string    `json:"state"`
+	Reason  string    `json:"reason,omitempty"`
+	StaleAt time.Time `json:"stale_at,omitzero"`
+	// A geração congelada continua em uso (Gen), mesmo que já se tenha
+	// autenticado um manifesto mais recente numa tentativa manual.
+	Frozen    string    `json:"frozen,omitempty"`
+	FrozenAt  time.Time `json:"frozen_at,omitzero"`
+	FrozenGen string    `json:"frozen_gen,omitempty"`
 }
 
 // ExtProject é um projeto externo na geração em uso do espelho.
@@ -192,6 +201,18 @@ func (e External) check() error {
 		return bad("geração")
 	case e.Frozen != "" && e.Frozen != ExtFrozenBadToken && e.Frozen != ExtFrozenRevoked:
 		return bad("estado")
+	case e.State == ExtFrozen:
+		if e.Frozen == "" || e.Frozen != e.Reason || e.FrozenGen != e.Gen || e.FrozenAt.IsZero() || !e.StaleAt.IsZero() {
+			return bad("congelamento")
+		}
+	case e.Frozen != "" || e.FrozenGen != "" || !e.FrozenAt.IsZero():
+		return bad("congelamento")
+	case e.State == ExtStale:
+		if e.StaleAt.IsZero() || e.Reason == "" {
+			return bad("desatualização")
+		}
+	case e.State != ExtCurrent || !e.StaleAt.IsZero() || e.Reason != "":
+		return bad("estado")
 	}
 	locals := map[string]bool{}
 	for id, local := range e.Names {
@@ -257,7 +278,13 @@ func (s *Store) extLoadLocked(key, id string) (External, error) {
 		return External{}, fmt.Errorf("%w: %w: %v", ErrNoExternal, errExtUnreadable, err)
 	}
 	var e External
-	if err := json.Unmarshal(raw, &e); err != nil || e.ID != id || !mineExt(key, e) {
+	if err := json.Unmarshal(raw, &e); err != nil {
+		return External{}, fmt.Errorf("%w: %w", ErrNoExternal, errExtUnreadable)
+	}
+	if e.State == "" { // conn.json anterior ao ciclo
+		e.State = ExtCurrent
+	}
+	if e.ID != id || !mineExt(key, e) {
 		return External{}, fmt.Errorf("%w: %w", ErrNoExternal, errExtUnreadable)
 	}
 	return e, nil
@@ -366,6 +393,7 @@ func (s *Store) AddExternal(inst string, e External) (External, error) {
 	e.Epoch = newID()
 	e.Created = s.now().UTC()
 	e.Gen, e.Mirror, e.MirrorSeq = "", nil, 0
+	e.State = ExtCurrent
 	if e.Rev == 0 {
 		e.Rev = 1
 	}
@@ -418,11 +446,18 @@ func (s *Store) UpdateExternal(inst, id string, fn func(*External) error) (Exter
 	defer unlock()
 	return s.extUpdateLocked(key, id, func(e *External) error {
 		gen, mseq, mirror := e.Gen, e.MirrorSeq, slices.Clone(e.Mirror)
+		frozen := e.Frozen
 		if err := fn(e); err != nil {
 			return err
 		}
 		if e.Gen != gen || e.MirrorSeq != mseq || !slices.Equal(e.Mirror, mirror) {
 			return fmt.Errorf("%w: o espelho só muda numa promoção", ErrInvalid)
+		}
+		if frozen != e.Frozen {
+			if frozen == ExtFrozenRevoked || e.Frozen == "" {
+				return ErrExtChanged // só uma promoção explícita pode descongelar
+			}
+			e.Rev++
 		}
 		return nil
 	})
@@ -540,6 +575,19 @@ func (g *ExtStaging) Discard() {
 // sincronização (manifesto, sequência, Mirror…); a geração antiga é apagada
 // depois. Os ficheiros de g têm de ser exatamente os de e.Mirror.
 func (s *Store) PromoteExternal(inst, id, epoch string, rev uint64, g *ExtStaging, fn func(*External) error) (External, error) {
+	return s.promoteExternal(inst, id, epoch, rev, g, fn, "")
+}
+
+// ThawExternal conclui uma verificação manual de uma cópia sem acesso.
+// Só uma geração inteira pode substituí-la. Uma revogação é definitiva.
+func (s *Store) ThawExternal(inst, id, epoch string, rev uint64, g *ExtStaging, fn func(*External) error) (External, error) {
+	if g == nil {
+		return External{}, ErrExtChanged
+	}
+	return s.promoteExternal(inst, id, epoch, rev, g, fn, ExtFrozenBadToken)
+}
+
+func (s *Store) promoteExternal(inst, id, epoch string, rev uint64, g *ExtStaging, fn func(*External) error, frozen string) (External, error) {
 	key, unlock, err := s.lock(inst)
 	if err != nil {
 		g.Discard()
@@ -547,7 +595,7 @@ func (s *Store) PromoteExternal(inst, id, epoch string, rev uint64, g *ExtStagin
 	}
 	defer unlock()
 	cur, err := s.extLoadLocked(key, id)
-	if err == nil && (cur.Epoch != epoch || cur.Rev != rev) {
+	if err == nil && (cur.Epoch != epoch || cur.Rev != rev || cur.Frozen != frozen) {
 		err = ErrExtChanged
 	}
 	if err != nil {
@@ -580,6 +628,10 @@ func (s *Store) PromoteExternal(inst, id, epoch string, rev uint64, g *ExtStagin
 		}
 		if e.Rev != rev {
 			return fmt.Errorf("%w: a promoção não muda o de-para", ErrInvalid)
+		}
+		if frozen != "" {
+			e.Frozen, e.FrozenGen, e.FrozenAt = "", "", time.Time{}
+			e.Rev++
 		}
 		if newGen == "" {
 			if e.Gen != oldGen || !slices.Equal(e.Mirror, cur.Mirror) {

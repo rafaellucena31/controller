@@ -320,6 +320,7 @@ func main() {
 	h.ResumeRemote()
 	h.StartExtractor(context.Background())
 	h.StartConnectors(context.Background())
+	stopExternals := h.StartExternals(context.Background())
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
@@ -329,6 +330,7 @@ func main() {
 	case err := <-errc:
 		logger.Printf("parou: %v", err)
 	}
+	stopExternals()
 	h.StopRemote()
 }
 

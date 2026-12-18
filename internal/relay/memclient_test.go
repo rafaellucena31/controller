@@ -8,7 +8,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -171,26 +170,14 @@ func TestMemClientErrors(t *testing.T) {
 		t.Fatalf("redirecionamento: %v", err)
 	}
 
-	// Resposta grande demais, com e sem Content-Length.
-	for _, length := range []bool{true, false} {
-		c = fakeRelay(t, func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set(memshare.HeaderMem, "1")
-			big := bytes.Repeat([]byte{1}, memshare.MaxManifest+100)
-			if length {
-				w.Header().Set("Content-Length", strconv.Itoa(len(big)))
-				w.WriteHeader(200)
-				w.(http.Flusher).Flush() // só os cabeçalhos: o cliente tem de recusar sem esperar pelo corpo
-				time.Sleep(50 * time.Millisecond)
-			} else {
-				w.Write(big[:10])
-				w.(http.Flusher).Flush() // em blocos, sem Content-Length
-				big = big[10:]
-			}
-			w.Write(big)
-		})
-		if _, _, _, err := c.Manifest(ctx, id, tok, ""); !errors.Is(err, ErrTooLarge) {
-			t.Fatalf("manifesto grande (Content-Length %v): %v", length, err)
-		}
+	// Resposta grande demais: o relay deita-a fora (Max do pedido) e marca-a
+	// Big; os limites em si estão em TestTunnelMaxAndBig.
+	c = fakeRelay(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(memshare.HeaderMem, "1")
+		w.Write(bytes.Repeat([]byte{1}, memshare.MaxManifest+100))
+	})
+	if _, _, _, err := c.Manifest(ctx, id, tok, ""); !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("manifesto grande: %v", err)
 	}
 
 	// Blob trocado pelo relay.

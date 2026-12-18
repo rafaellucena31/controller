@@ -98,6 +98,14 @@ func (o Options) tunnelURL() (string, error) {
 	case "wss", "https":
 		return "wss://" + u.Host + TunnelPath, nil
 	case "ws", "http":
+		// Sem TLS, só para a própria máquina (testes, ou um relay atrás de
+		// um proxy local); e nunca com pin, que é do certificado.
+		switch h := u.Hostname(); {
+		case o.Pin != "":
+			return "", errors.New("endereço do relay: o pin só faz sentido com wss://")
+		case h != "localhost" && h != "127.0.0.1" && h != "::1":
+			return "", errors.New("endereço do relay tem de começar por wss:// (ws:// só para localhost)")
+		}
 		return "ws://" + u.Host + TunnelPath, nil
 	}
 	return "", errors.New("endereço do relay tem de começar por wss://")

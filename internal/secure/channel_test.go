@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"crypto/rand"
 	"errors"
+	"io"
 	"net"
+	"slices"
 	"testing"
 )
 
@@ -100,11 +102,21 @@ func TestWriteMessageVAndCharge(t *testing.T) {
 	full := make([]byte, 3*maxChunk+77)
 	rand.Read(full)
 	cuts := [][]byte{full[:3], full[3:3], full[3 : maxChunk+5], full[maxChunk+5:]}
-	go func() { c.WriteMessageV(cuts...) }()
+	before := slices.Clone(cuts)
+	wrote := make(chan error, 1)
+	go func() { wrote <- c.WriteMessageV(cuts...) }()
 	var charged int
 	got, err := s.ReadMessageCharged(func(n int) error { charged += n; return nil })
 	if err != nil || !bytes.Equal(got, full) {
 		t.Fatalf("partes: %v, %d bytes", err, len(got))
+	}
+	if err := <-wrote; err != nil {
+		t.Fatal(err)
+	}
+	for i := range cuts { // as partes de quem chama ficam como estavam
+		if len(cuts[i]) != len(before[i]) || (len(cuts[i]) > 0 && &cuts[i][0] != &before[i][0]) {
+			t.Fatalf("a parte %d mudou: %d bytes (eram %d)", i, len(cuts[i]), len(before[i]))
+		}
 	}
 	if charged != cap(got) {
 		t.Fatalf("descontado %d, capacidade %d", charged, cap(got))
@@ -115,5 +127,41 @@ func TestWriteMessageVAndCharge(t *testing.T) {
 	go func() { c.WriteMessageV() }()
 	if got, err := s.ReadMessage(); err != nil || len(got) != 0 {
 		t.Fatalf("vazia: %v %d", err, len(got))
+	}
+}
+
+// firstWrite deixa passar a primeira escrita (um registo) e fecha a seguir.
+type firstWrite struct {
+	net.Conn
+	n int
+}
+
+func (c *firstWrite) Write(p []byte) (int, error) {
+	if c.n++; c.n > 1 {
+		c.Conn.Close()
+		return 0, net.ErrClosed
+	}
+	return c.Conn.Write(p)
+}
+
+// TestEOFMidMessage: a ligação que acaba entre os registos de uma mensagem
+// dá io.ErrUnexpectedEOF (não um fim limpo); entre mensagens, io.EOF.
+func TestEOFMidMessage(t *testing.T) {
+	c, s, cerr, serr := pair(t, "uma-password-longa", "uma-password-longa")
+	if cerr != nil || serr != nil {
+		t.Fatal(cerr, serr)
+	}
+	c.raw = &firstWrite{Conn: c.raw}
+	go c.WriteMessage(make([]byte, 2*maxChunk)) // dois registos: só o primeiro sai
+	if _, err := s.ReadMessage(); err != io.ErrUnexpectedEOF {
+		t.Fatalf("fim a meio: %v", err)
+	}
+	c2, s2, _, _ := pair(t, "uma-password-longa", "uma-password-longa")
+	go func() { c2.WriteMessage([]byte("x")); c2.raw.Close() }()
+	if m, err := s2.ReadMessage(); err != nil || string(m) != "x" {
+		t.Fatal(m, err)
+	}
+	if _, err := s2.ReadMessage(); err != io.EOF {
+		t.Fatalf("fim entre mensagens: %v", err)
 	}
 }

@@ -144,7 +144,7 @@ func rawTunnel(ctx context.Context, url string, psk []byte, hdr http.Header) (*s
 		return nil, nil, err
 	}
 	life, cancel := context.WithCancel(context.Background())
-	raw := &tunRaw{Conn: websocket.NetConn(life, ws, websocket.MessageBinary), ws: ws, cancel: cancel}
+	raw := &tunRaw{Conn: websocket.NetConn(life, ws, websocket.MessageBinary), end: wsEnd{ws: ws}, cancel: cancel}
 	ws.SetReadLimit(maxFrame)
 	raw.SetDeadline(time.Now().Add(5 * time.Second))
 	sc, err := secure.Client(raw, psk)
@@ -296,8 +296,12 @@ func TestTunnelBudget(t *testing.T) {
 	if _, err := c2.Caps(ctx); err != nil || tr2.upgrades.Load() != 1 {
 		t.Fatalf("o túnel fechou: %v, %d upgrades", err, tr2.upgrades.Load())
 	}
-	if n := tr2.hub.tunBudget.inUse(); n != 0 {
-		t.Fatalf("o orçamento ficou com %d bytes", n)
+	deadline = time.Now().Add(5 * time.Second) // a resposta devolve o orçamento depois de escrita
+	for tr2.hub.tunBudget.inUse() != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("o orçamento ficou com %d bytes", tr2.hub.tunBudget.inUse())
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
@@ -329,7 +333,7 @@ func pipeTunQ(t *testing.T, queue chan memTunWrite, writer bool) (*memTun, *secu
 		t.Fatal("handshake")
 	}
 	tun := &memTun{sc: sc, raw: a, idleAfter: time.Hour, wto: time.Minute, pending: map[uint64]chan memTunResp{},
-		queue: queue, done: make(chan struct{}), last: time.Now()}
+		queue: queue, slots: make(chan struct{}, memTunQueue), done: make(chan struct{}), last: time.Now()}
 	go tun.read()
 	if writer {
 		go tun.write()

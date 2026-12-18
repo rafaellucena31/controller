@@ -800,6 +800,9 @@ func TestConnSyncRelayToken(t *testing.T) {
 	if r.registers.Load() != 0 {
 		t.Fatal("a criação mandou o token recusado")
 	}
+	if n := upgradesOf(r.f.h.cfg.MemRelay.URL) - before; n != 1 { // nem voltou a tentar o handshake
+		t.Fatalf("%d upgrades depois da criação; quero 1", n)
+	}
 	// Reiniciado com o token certo: os dois registam-se e publicam.
 	r.f.h.cfg.MemRelay.Token = memRelayToken
 	r.restart()

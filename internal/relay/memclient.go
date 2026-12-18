@@ -80,6 +80,7 @@ type MemClient struct {
 	mu      sync.Mutex
 	tun     *memTun
 	dialing *memDialWait // a abertura em curso
+	retired bool         // saiu da lista (ver retire)
 }
 
 var (
@@ -122,15 +123,16 @@ func MemClientFor(relay, pin, token string) (*MemClient, error) {
 	ws += TunnelPath
 	key := sha256.Sum256([]byte(base + "\x00" + pin + "\x00" + string(psk)))
 	memClientsMu.Lock()
-	defer memClientsMu.Unlock()
 	if c := memClients[key]; c != nil {
+		memClientsMu.Unlock()
 		return c, nil
 	}
 	relayID := base + "#" + pin
-	for k, old := range memClients {
-		if old.relay == relayID {
+	var old []*MemClient
+	for k, o := range memClients {
+		if o.relay == relayID {
 			delete(memClients, k) // outro token do mesmo relay: já não serve
-			old.drop()
+			old = append(old, o)
 		}
 	}
 	tr := pinnedTransport(pin)
@@ -138,13 +140,21 @@ func MemClientFor(relay, pin, token string) (*MemClient, error) {
 	c := &MemClient{base: base, ws: ws, psk: psk, hc: &http.Client{Transport: tr}, idle: memTunIdle,
 		wto: memTunWriteTimeout, gate: gateFor(ws, pin, psk), relay: relayID}
 	memClients[key] = c
+	memClientsMu.Unlock()
+	for _, o := range old {
+		o.retire() // fora do mutex da lista: fechar pode demorar
+	}
 	return c, nil
 }
 
-// drop fecha o túnel de um cliente que saiu da lista (quem ainda o tem
-// continua a poder usá-lo: abre outro).
-func (c *MemClient) drop() {
+// errClientRetired: o cliente saiu da lista (o token do relay mudou).
+var errClientRetired = errors.New("a configuração do relay mudou; tente outra vez")
+
+// retire tira o cliente de serviço: fecha o túnel, e uma abertura em curso
+// não o instala (fecha-o). Os pedidos seguintes dão errClientRetired.
+func (c *MemClient) retire() {
 	c.mu.Lock()
+	c.retired = true
 	t := c.tun
 	c.tun = nil
 	c.mu.Unlock()
@@ -301,15 +311,22 @@ type memDialWait struct {
 func (c *MemClient) tunnel(ctx context.Context) (*memTun, error) {
 	for {
 		c.mu.Lock()
-		if t := c.tun; t != nil && t.acquire() {
+		if c.retired {
 			c.mu.Unlock()
-			return t, nil
+			return nil, errClientRetired
+		}
+		if t := c.tun; t != nil {
+			if t.acquire() {
+				c.mu.Unlock()
+				return t, nil
+			}
+			c.tun = nil // fechado: não o guardar (nem o que ficou na fila dele)
 		}
 		d := c.dialing
 		if d == nil {
-			if c.gate.wait() > 0 {
+			if w := c.gate.wait(); w > 0 {
 				c.mu.Unlock()
-				return nil, ErrTunnelAuth
+				return nil, &gateWaitError{w}
 			}
 			d = &memDialWait{done: make(chan struct{})}
 			c.dialing = d
@@ -328,19 +345,34 @@ func (c *MemClient) tunnel(ctx context.Context) (*memTun, error) {
 	}
 }
 
-// dialShared abre o túnel de uma abertura partilhada.
+// dialShared abre o túnel de uma abertura partilhada, na vez da porta do
+// relay (ver authGate).
 func (c *MemClient) dialShared(d *memDialWait) {
 	ctx, cancel := context.WithTimeout(context.Background(), memDialTimeout)
-	t, err := c.dial(ctx)
-	cancel()
+	defer cancel()
+	var t *memTun
+	end, err := c.gate.begin(ctx)
+	if err == nil {
+		t, err = c.dial(ctx)
+		switch {
+		case err == nil:
+			end(gateOK)
+		case errors.Is(err, ErrTunnelAuth):
+			end(gateRefused)
+		default:
+			end(gateOther)
+		}
+	} else if !errors.Is(err, ErrTunnelAuth) {
+		err = c.netErr(err)
+	}
 	c.mu.Lock()
 	c.dialing = nil
-	switch {
-	case err == nil:
+	if err == nil && c.retired {
+		t.closeIdle() // o cliente saiu da lista durante a abertura
+		t, err = nil, errClientRetired
+	}
+	if err == nil {
 		c.tun = t
-		c.gate.ok()
-	case errors.Is(err, ErrTunnelAuth):
-		c.gate.fail()
 	}
 	d.t, d.err = t, err
 	c.mu.Unlock()
@@ -366,7 +398,8 @@ func (c *MemClient) dial(ctx context.Context) (*memTun, error) {
 	}
 	sc.MaxMessage = memTunMax
 	t := &memTun{sc: sc, raw: raw, idleAfter: c.idle, wto: c.wto, pending: map[uint64]chan memTunResp{},
-		queue: make(chan memTunWrite, tunnelParallel*4), done: make(chan struct{}), last: time.Now()}
+		queue: make(chan memTunWrite, memTunQueue), slots: make(chan struct{}, memTunQueue),
+		done: make(chan struct{}), last: time.Now()}
 	go t.read()
 	go t.write()
 	go t.idle()
@@ -381,6 +414,7 @@ type memTun struct {
 	idleAfter time.Duration
 	wto       time.Duration // prazo de uma escrita
 	queue     chan memTunWrite
+	slots     chan struct{} // vagas de pacotes montados (na fila ou a sair)
 
 	mu       sync.Mutex
 	next     uint64
@@ -400,6 +434,10 @@ type memTunWrite struct {
 	ctx context.Context
 	pkt []byte
 }
+
+// memTunQueue é o máximo de pacotes montados por túnel (à espera da vez de
+// sair, ou a sair): quem vem a seguir espera antes de montar o seu.
+const memTunQueue = tunnelParallel * 4
 
 var (
 	errTunnelIdle = errors.New("túnel parado")
@@ -432,7 +470,11 @@ func (t *memTun) fail(err error) {
 	t.err = err
 	close(t.done)
 	t.mu.Unlock()
-	t.sc.Close()
+	if err == errTunnelIdle {
+		t.sc.Close() // fecho limpo
+	} else {
+		abortConn(t.raw) // a ligação já não serve: corta
+	}
 }
 
 // closeIdle fecha o túnel como parado (quem o tem abre outro).
@@ -471,6 +513,7 @@ func (t *memTun) deliver(head tunnelHead, body []byte) {
 // chegar não sai (nada dele foi enviado); uma escrita começada vai até ao
 // fim ou até ao prazo, que fecha o túnel.
 func (t *memTun) write() {
+	defer t.drain()
 	for {
 		var w memTunWrite
 		select {
@@ -478,12 +521,26 @@ func (t *memTun) write() {
 			return
 		case w = <-t.queue:
 		}
-		if w.ctx.Err() != nil {
-			continue
+		var err error
+		if w.ctx.Err() == nil {
+			t.raw.SetWriteDeadline(time.Now().Add(t.wto))
+			err = t.sc.WriteMessage(w.pkt)
 		}
-		t.raw.SetWriteDeadline(time.Now().Add(t.wto))
-		if err := t.sc.WriteMessage(w.pkt); err != nil {
+		<-t.slots
+		if err != nil {
 			t.fail(err)
+			return
+		}
+	}
+}
+
+// drain larga os pacotes que ficaram na fila de um túnel fechado.
+func (t *memTun) drain() {
+	for {
+		select {
+		case <-t.queue:
+			<-t.slots
+		default:
 			return
 		}
 	}
@@ -532,15 +589,31 @@ func (t *memTun) roundTrip(ctx context.Context, head tunnelHead, body []byte) (t
 		t.mu.Unlock()
 	}()
 	head.ID = id
-	pkt, err := encodePacket(head, body)
-	if err != nil {
-		return tunnelHead{}, nil, err
-	}
+	// A vaga antes de montar o pacote: os pedidos à espera não guardam cópias.
 	select {
-	case t.queue <- memTunWrite{ctx, pkt}:
+	case t.slots <- struct{}{}:
 	case <-t.done:
 		return tunnelHead{}, nil, t.closedErr()
 	case <-ctx.Done():
+		return tunnelHead{}, nil, ctx.Err()
+	}
+	pkt, err := encodePacket(head, body)
+	if err != nil {
+		<-t.slots
+		return tunnelHead{}, nil, err
+	}
+	select {
+	case t.queue <- memTunWrite{ctx, pkt}: // a vaga sai com o pacote (no escritor)
+		select {
+		case <-t.done:
+			t.drain() // o escritor já pode ter escoado a fila: não deixar o pacote lá
+		default:
+		}
+	case <-t.done:
+		<-t.slots
+		return tunnelHead{}, nil, t.closedErr()
+	case <-ctx.Done():
+		<-t.slots
 		return tunnelHead{}, nil, ctx.Err()
 	}
 	select {

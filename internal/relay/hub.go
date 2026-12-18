@@ -201,16 +201,13 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // attend põe uma ligação já autorizada na sala, espera pela outra ponta e
 // copia bytes até uma delas sair. label é o nome da sala no log.
 func (h *Hub) attend(w http.ResponseWriter, r *http.Request, name, label, role, ip string, dialWait time.Duration) {
-	ws, err := websocket.Accept(w, r, nil)
+	end, err := acceptWS(w, r)
 	if err != nil {
 		return
 	}
-	defer ws.CloseNow()
-	ws.SetReadLimit(maxFrame)
-
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	h.meet(ctx, cancel, wsLink{ws: ws, guest: strings.HasPrefix(name, shareRoomPrefix)}, name, label, role, ip, dialWait)
+	defer func() { cancel(); end.closeNow() }()
+	h.meet(ctx, cancel, wsLink{end: end, ws: end.ws, guest: strings.HasPrefix(name, shareRoomPrefix)}, name, label, role, ip, dialWait)
 }
 
 // peerLink é o transporte de uma ponta: o WebSocket do caminho antigo
@@ -227,6 +224,7 @@ type peerLink interface {
 
 // wsLink é uma ponta pelo caminho antigo (/v1/room, /v1/guest).
 type wsLink struct {
+	end   wsEnd
 	ws    *websocket.Conn
 	guest bool // o convidado de um link não lê o código de fecho (ver cmd/cowork-wasm)
 }
@@ -250,30 +248,34 @@ func (l wsLink) write(ctx context.Context, b []byte) error {
 }
 
 func (l wsLink) ready(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
 	return l.ws.Write(ctx, websocket.MessageText, []byte(readyMsg))
 }
 
 func (l wsLink) refuse(ctx context.Context, full bool) {
 	if full {
-		l.ws.Close(websocket.StatusTryAgainLater, "sala cheia")
+		l.end.close(websocket.StatusTryAgainLater)
 		return
 	}
 	if l.guest {
-		l.ws.Write(ctx, websocket.MessageText, []byte(guestNoHost))
+		wctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		l.ws.Write(wctx, websocket.MessageText, []byte(guestNoHost))
+		cancel()
 	}
-	l.ws.Close(statusNoListener, "ninguém à escuta")
+	l.end.close(statusNoListener)
 }
 
 func (l wsLink) ping(ctx context.Context) error { return l.ws.Ping(ctx) }
-func (l wsLink) close()                         { l.ws.Close(websocket.StatusNormalClosure, "") }
-func (l wsLink) closeNow()                      { l.ws.CloseNow() }
+func (l wsLink) close()                         { l.end.close(websocket.StatusNormalClosure) }
+func (l wsLink) closeNow()                      { l.end.closeNow() }
 
 // meet põe uma ponta já autorizada na sala, espera pela outra e copia as
 // mensagens até uma delas sair. ctx é a vida desta ponta (cancel fecha-a).
 func (h *Hub) meet(ctx context.Context, cancel context.CancelFunc, l peerLink, name, label, role, ip string, dialWait time.Duration) {
 	p := &peer{
 		link: l, role: role, room: name, ctx: ctx, cancel: cancel,
-		in: make(chan []byte, 16), matched: make(chan struct{}), ready: make(chan struct{}),
+		in: make(chan []byte, 4), matched: make(chan struct{}), ready: make(chan struct{}),
 		drained: make(chan struct{}),
 	}
 	go p.readLoop()
@@ -352,11 +354,11 @@ func (p *peer) readLoop() {
 }
 
 // pumpTo copia o que esta ponta envia para a outra. Devolve os bytes copiados.
+// Espera que a outra ponta esteja pronta, ou que caia; o fim desta ponta
+// não interrompe: o que ela já mandou (em p.in) segue até ao fim.
 func (p *peer) pumpTo(q *peer) (n int64) {
 	select {
 	case <-q.ready:
-	case <-p.ctx.Done():
-		return 0
 	case <-q.ctx.Done():
 		return 0
 	}

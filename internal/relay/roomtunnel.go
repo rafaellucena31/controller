@@ -50,6 +50,11 @@ var errTunnelNet = errors.New("a ligação ao relay falhou")
 // errTunnelTimeout: um prazo da ligação ao relay passou.
 var errTunnelTimeout = errors.New("a ligação ao relay não respondeu a tempo")
 
+// errTunnelBadHandshake: a resposta ao handshake não confere (sem a recusa
+// do relay, o código 4401): não é o token, é a ligação (alguém no caminho,
+// ou dados estragados).
+var errTunnelBadHandshake = errors.New("a resposta do relay ao handshake não confere (ligação estragada ou alguém no caminho)")
+
 // tunnelStatusError: o upgrade do túnel teve outra resposta que não o 101.
 type tunnelStatusError struct{ status int }
 
@@ -64,7 +69,8 @@ func tunnelErr(err error) error {
 	var ne net.Error
 	switch {
 	case errors.Is(err, context.Canceled), errors.Is(err, ErrTunnelAuth), errors.Is(err, errTunnelDropped),
-		errors.Is(err, errTunnelIdle), errors.Is(err, errTunnelNet), errors.Is(err, errTunnelTimeout):
+		errors.Is(err, errTunnelIdle), errors.Is(err, errTunnelNet), errors.Is(err, errTunnelTimeout),
+		errors.Is(err, errTunnelBadHandshake), errors.Is(err, errClientRetired):
 		return err
 	case errors.Is(err, errPinMismatch):
 		return errPinMismatch
@@ -78,20 +84,67 @@ func tunnelErr(err error) error {
 
 // tunRaw é a ligação por baixo do canal: o WebSocket como net.Conn, com
 // escritas síncronas (só acabam quando o WebSocket as escreveu). Close faz
-// o fecho limpo (o que já foi escrito chega lá) e só depois corta.
+// o fecho limpo (o que já foi escrito chega lá; no máximo closeGrace) e só
+// depois corta; abort corta já.
 type tunRaw struct {
 	net.Conn
-	ws     *websocket.Conn
+	end    wsEnd
 	cancel context.CancelFunc
 	once   sync.Once
 }
 
 func (r *tunRaw) Close() error {
 	r.once.Do(func() {
-		r.ws.Close(websocket.StatusNormalClosure, "")
+		r.end.close(websocket.StatusNormalClosure)
 		r.cancel()
 	})
 	return nil
+}
+
+func (r *tunRaw) abort() {
+	r.end.closeNow()
+	r.cancel()
+}
+
+// abortConn corta uma ligação já (tunRaw), ou fecha-a (as outras).
+func abortConn(c net.Conn) {
+	if r, ok := c.(*tunRaw); ok {
+		r.abort()
+		return
+	}
+	c.Close()
+}
+
+// recordDial devolve um cliente HTTP como hc que guarda a ligação que abre
+// (a TCP, ou a do proxy), para a poder cortar; got dá-a depois.
+func recordDial(hc *http.Client) (client *http.Client, got func() net.Conn) {
+	client = new(http.Client)
+	*client = *hc
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	tr, ok := hc.Transport.(*http.Transport)
+	if !ok {
+		return client, func() net.Conn { return nil }
+	}
+	tr = tr.Clone()
+	var mu sync.Mutex
+	var last net.Conn
+	d := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c, err := d.DialContext(ctx, network, addr)
+		if err == nil {
+			mu.Lock()
+			last = c
+			mu.Unlock()
+		}
+		return c, err
+	}
+	client.Transport = tr
+	return client, func() net.Conn {
+		tr.CloseIdleConnections()
+		mu.Lock()
+		defer mu.Unlock()
+		return last
+	}
 }
 
 // openTunnel abre um túnel: o upgrade para u (com hc: o pin; nunca segue
@@ -99,17 +152,19 @@ func (r *tunRaw) Close() error {
 // e o handshake dura no máximo tunnelHandshake. raw é a ligação por baixo
 // (fechá-la fecha tudo); a vida dela não depende do ctx.
 func openTunnel(ctx context.Context, u string, hc *http.Client, psk []byte) (*secure.Conn, net.Conn, error) {
-	client := *hc
-	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	ws, resp, err := websocket.Dial(ctx, u, &websocket.DialOptions{HTTPClient: &client})
+	client, under := recordDial(hc)
+	ws, resp, err := websocket.Dial(ctx, u, &websocket.DialOptions{HTTPClient: client})
 	if err != nil {
+		if c := under(); c != nil {
+			c.Close()
+		}
 		if resp != nil && resp.StatusCode != http.StatusSwitchingProtocols {
 			return nil, nil, &tunnelStatusError{resp.StatusCode}
 		}
 		return nil, nil, err
 	}
 	life, cancel := context.WithCancel(context.Background())
-	raw := &tunRaw{Conn: websocket.NetConn(life, ws, websocket.MessageBinary), ws: ws, cancel: cancel}
+	raw := &tunRaw{Conn: websocket.NetConn(life, ws, websocket.MessageBinary), end: wsEnd{ws: ws, conn: under()}, cancel: cancel}
 	ws.SetReadLimit(maxFrame) // depois do NetConn, que o tira
 	go pinger(life, ws, cancel)
 	dl := time.Now().Add(tunnelHandshake)
@@ -117,21 +172,22 @@ func openTunnel(ctx context.Context, u string, hc *http.Client, psk []byte) (*se
 		dl = d
 	}
 	raw.SetDeadline(dl)
-	stop := context.AfterFunc(ctx, func() { ws.CloseNow() })
+	stop := context.AfterFunc(ctx, raw.abort)
 	sc, err := secure.Client(raw, psk)
 	if !stop() && err == nil {
 		err = ctx.Err()
 	}
 	if err != nil {
-		ws.CloseNow()
-		cancel()
+		raw.abort()
 		switch {
 		case ctx.Err() != nil:
 			return nil, nil, ctx.Err()
-		case errors.Is(err, secure.ErrAuth), websocket.CloseStatus(err) == statusTunnelAuth:
+		case websocket.CloseStatus(err) == statusTunnelAuth:
 			// Só o código de fecho do relay diz que foi a chave; sem ele, a
 			// ligação caiu a meio (rede, proxy, relay a reiniciar).
 			return nil, nil, ErrTunnelAuth
+		case errors.Is(err, secure.ErrAuth):
+			return nil, nil, errTunnelBadHandshake
 		case errors.Is(err, secure.ErrRejected):
 			return nil, nil, errTunnelDropped
 		}
@@ -141,6 +197,13 @@ func openTunnel(ctx context.Context, u string, hc *http.Client, psk []byte) (*se
 	return sc, raw, nil
 }
 
+// roomAuthErr: o relay recusou o token, com o texto das salas (é um
+// ErrTunnelAuth).
+type roomAuthErr string
+
+func (e roomAuthErr) Error() string { return string(e) }
+func (e roomAuthErr) Unwrap() error { return ErrTunnelAuth }
+
 // connect liga-se à sala pelo túnel e espera pelo emparelhamento. A
 // abertura tem prazo (roomOpenTimeout, ou o das Options); a espera não. O ctx de quem chamou
 // interrompe a abertura e a espera, mas só essas: quem chama costuma
@@ -148,30 +211,46 @@ func openTunnel(ctx context.Context, u string, hc *http.Client, psk []byte) (*se
 // relay recusar o token, não volta a tentar antes de passar a espera
 // (partilhada com a memória: ver authGate).
 func connect(ctx context.Context, o Options, role string) (net.Conn, error) {
-	u, err := o.tunnelURL()
-	if err != nil {
+	if err := o.Validate(); err != nil {
 		return nil, err
 	}
+	u, _ := o.tunnelURL()
 	psk := tunnelKey(o.Token)
 	gate := gateFor(u, o.Pin, psk)
-	if wait := gate.wait(); wait > 0 {
-		return nil, fmt.Errorf("relay: o relay recusou o token; nova tentativa daqui a %s", wait.Round(time.Second))
-	}
 	open := roomOpenTimeout
 	if o.openTimeout > 0 {
 		open = o.openTimeout
 	}
 	octx, ocancel := context.WithTimeout(ctx, open)
+	defer ocancel()
+	done, err := gate.begin(octx)
+	if err != nil {
+		var gw *gateWaitError
+		if errors.As(err, &gw) {
+			return nil, roomAuthErr(fmt.Sprintf("relay: o relay recusou o token; nova tentativa daqui a %s", gw.d.Round(time.Second)))
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("relay: %w", tunnelErr(err))
+	}
 	sc, raw, err := openTunnel(octx, u, o.httpClient(), psk)
 	ocancel()
+	switch {
+	case err == nil:
+		done(gateOK)
+	case errors.Is(err, ErrTunnelAuth):
+		done(gateRefused)
+	default:
+		done(gateOther)
+	}
 	if err != nil {
 		var se *tunnelStatusError
 		switch {
 		case ctx.Err() != nil:
 			return nil, ctx.Err()
 		case errors.Is(err, ErrTunnelAuth):
-			gate.fail()
-			return nil, errors.New("relay: token recusado")
+			return nil, roomAuthErr("relay: token recusado")
 		case errors.As(err, &se) && se.status == http.StatusTooManyRequests:
 			return nil, errors.New("relay: demasiadas tentativas ou ligações; tente mais tarde")
 		case errors.As(err, &se) && se.status == http.StatusNotFound:
@@ -179,9 +258,9 @@ func connect(ctx context.Context, o Options, role string) (net.Conn, error) {
 		}
 		return nil, fmt.Errorf("relay: %w", tunnelErr(err))
 	}
-	gate.ok()
-	// Daqui em diante (o pedido e a espera), o ctx de quem chamou.
-	stop := context.AfterFunc(ctx, func() { raw.Close() })
+	// Daqui em diante (o pedido e a espera), o ctx de quem chamou; desistir
+	// corta a ligação já (ainda não é de ninguém).
+	stop := context.AfterFunc(ctx, func() { abortConn(raw) })
 	req, err := encodePacket(tunnelHead{ID: 1, Method: tunnelRoomMethod,
 		Path: "/v1/room/" + url.PathEscape(o.Room) + "?role=" + role}, nil)
 	if err == nil {
@@ -200,7 +279,7 @@ func connect(ctx context.Context, o Options, role string) (net.Conn, error) {
 		err = ctx.Err()
 	}
 	if err != nil {
-		raw.Close()
+		abortConn(raw)
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
@@ -210,7 +289,7 @@ func connect(ctx context.Context, o Options, role string) (net.Conn, error) {
 	case head.ID != 1 || head.Method != "":
 		err = errors.New("relay: resposta inesperada do relay")
 	case head.Status == http.StatusOK:
-		sc.MaxMessage = maxFrame
+		sc.MaxMessage = roomChunk
 		return tunnelwire.NewConn(sc, raw, addr(o.Room)), nil
 	case head.Status == http.StatusNotFound:
 		err = ErrNoListener
@@ -226,24 +305,26 @@ func connect(ctx context.Context, o Options, role string) (net.Conn, error) {
 }
 
 // tunnelRoom trata o pedido de uma sala que chegou pelo túnel: valida-o e
-// põe a ponta na sala. ctx e cancel são a vida do túnel.
-func (h *Hub) tunnelRoom(ctx context.Context, cancel context.CancelFunc, ws *websocket.Conn, raw net.Conn, sc *secure.Conn, head tunnelHead, ip string) {
-	l := &tunLink{ws: ws, raw: raw, sc: sc, id: head.ID, wto: h.cfg.tunnelWrite}
+// põe a ponta na sala. ctx e cancel são a vida do túnel. O pedido tem de
+// ser exatamente {m: ROOM, p: /v1/room/<sala>?role=listen|dial}, sem corpo.
+func (h *Hub) tunnelRoom(ctx context.Context, cancel context.CancelFunc, end wsEnd, raw net.Conn, sc *secure.Conn, head tunnelHead, bodyLen int, ip string) {
+	l := &tunLink{end: end, raw: raw, sc: sc, id: head.ID, wto: h.cfg.tunnelWrite}
 	u, err := url.Parse(head.Path)
 	var name, role string
-	ok := err == nil && u.RawPath == "" && u.Fragment == ""
+	ok := err == nil && bodyLen == 0 && head.Status == 0 && len(head.Header) == 0 && head.Max == 0 && !head.Big &&
+		u.Scheme == "" && u.Opaque == "" && u.User == nil && u.Host == "" && u.RawPath == "" && u.Fragment == "" && !u.ForceQuery
 	if ok {
 		name, ok = strings.CutPrefix(u.Path, "/v1/room/")
-		q := u.Query()
+		q, qerr := url.ParseQuery(u.RawQuery)
 		role = q.Get("role")
-		ok = ok && len(q) == 1 && len(q["role"]) == 1
+		ok = ok && qerr == nil && len(q) == 1 && len(q["role"]) == 1
 	}
 	if !ok || !validRoom(name) || (role != roleListen && role != roleDial) {
 		l.answer(http.StatusBadRequest)
 		l.close()
 		return
 	}
-	sc.MaxMessage = maxFrame
+	sc.MaxMessage = roomChunk
 	h.meet(ctx, cancel, l, name, h.roomLabel(name), role, ip, h.cfg.DialWait)
 }
 
@@ -260,7 +341,7 @@ func (h *Hub) roomLabel(name string) string {
 // cancelá-lo corta o WebSocket, e com ele as leituras e as escritas. As
 // escritas são síncronas e com prazo (wto).
 type tunLink struct {
-	ws  *websocket.Conn
+	end wsEnd
 	raw net.Conn
 	sc  *secure.Conn
 	id  uint64 // o id do pedido da sala, para a resposta
@@ -269,11 +350,20 @@ type tunLink struct {
 
 func (l *tunLink) read(context.Context) ([]byte, error) { return l.sc.ReadMessage() }
 
+// write manda b em mensagens de até roomChunk (uma ponta antiga pode mandar
+// mensagens maiores; as novas só aceitam essas).
 func (l *tunLink) write(_ context.Context, b []byte) error {
 	l.raw.SetWriteDeadline(time.Now().Add(l.wto))
-	err := l.sc.WriteMessage(b)
-	l.raw.SetWriteDeadline(time.Time{})
-	return err
+	defer l.raw.SetWriteDeadline(time.Time{})
+	for {
+		k := min(len(b), roomChunk)
+		if err := l.sc.WriteMessage(b[:k]); err != nil {
+			return err
+		}
+		if b = b[k:]; len(b) == 0 {
+			return nil
+		}
+	}
 }
 
 func (l *tunLink) answer(status int) error {
@@ -295,6 +385,6 @@ func (l *tunLink) refuse(_ context.Context, full bool) {
 	l.close()
 }
 
-func (l *tunLink) ping(ctx context.Context) error { return l.ws.Ping(ctx) }
-func (l *tunLink) close()                         { l.ws.Close(websocket.StatusNormalClosure, "") }
-func (l *tunLink) closeNow()                      { l.ws.CloseNow() }
+func (l *tunLink) ping(ctx context.Context) error { return l.end.ws.Ping(ctx) }
+func (l *tunLink) close()                         { l.end.close(websocket.StatusNormalClosure) }
+func (l *tunLink) closeNow()                      { l.end.closeNow() }

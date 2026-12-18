@@ -185,15 +185,15 @@ func (h *Hub) serveTunnel(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "limite de ligações atingido", http.StatusTooManyRequests)
 		return
 	}
-	ws, err := websocket.Accept(w, r, nil)
+	end, err := acceptWS(w, r)
 	if err != nil {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	raw := websocket.NetConn(ctx, ws, websocket.MessageBinary)
-	ws.SetReadLimit(maxFrame) // depois do NetConn, que o tira
+	raw := websocket.NetConn(ctx, end.ws, websocket.MessageBinary)
+	end.ws.SetReadLimit(maxFrame) // depois do NetConn, que o tira
 	// No fim, tudo o que tinha de sair já saiu (e com o fecho limpo).
-	defer func() { cancel(); ws.CloseNow() }()
+	defer func() { cancel(); end.closeNow() }()
 
 	raw.SetDeadline(time.Now().Add(h.cfg.handshake))
 	sc, err := secure.Server(raw, tunnelKey(h.cfg.Token))
@@ -204,7 +204,7 @@ func (h *Hub) serveTunnel(w http.ResponseWriter, r *http.Request) {
 			} else {
 				h.cfg.Log.Printf("túnel: chave errada de %s", ip)
 			}
-			ws.Close(statusTunnelAuth, "")
+			end.close(statusTunnelAuth)
 		}
 		return
 	}
@@ -213,7 +213,7 @@ func (h *Hub) serveTunnel(w http.ResponseWriter, r *http.Request) {
 	raw.SetDeadline(time.Time{})
 	raw.SetReadDeadline(time.Now().Add(tunnelIdle))
 	sc.MaxMessage = h.tunnelMaxMessage()
-	t := &tunServer{h: h, ctx: ctx, cancel: cancel, ws: ws, sc: sc, raw: raw, up: r}
+	t := &tunServer{h: h, ctx: ctx, cancel: cancel, end: end, sc: sc, raw: raw, up: r}
 	first, charged, err := t.read(true)
 	if err != nil {
 		return
@@ -228,7 +228,7 @@ func (h *Hub) serveTunnel(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case head.Method == tunnelRoomMethod:
 		h.tunBudget.give(charged)
-		h.tunnelRoom(ctx, cancel, ws, raw, sc, head, ip)
+		h.tunnelRoom(ctx, cancel, end, raw, sc, head, len(body), ip)
 	case memMethod(head.Method) && head.Status == 0:
 		t.loop(head, body, charged)
 	default:
@@ -262,7 +262,7 @@ type tunServer struct {
 	h      *Hub
 	ctx    context.Context
 	cancel context.CancelFunc
-	ws     *websocket.Conn
+	end    wsEnd
 	sc     *secure.Conn
 	raw    net.Conn
 	up     *http.Request // o upgrade: o IP e o X-Forwarded-For de cada pedido
@@ -321,7 +321,7 @@ func (t *tunServer) write(head []byte, body ...[]byte) error {
 // a ligação já caiu, é imediato) e só depois corta.
 func (t *tunServer) close() {
 	t.once.Do(func() {
-		t.ws.Close(websocket.StatusNormalClosure, "")
+		t.end.close(websocket.StatusNormalClosure)
 		t.cancel()
 	})
 }
@@ -398,7 +398,15 @@ func (h *Hub) tunnelServe(ctx context.Context, up *http.Request, head tunnelHead
 	if head.Max > 0 && head.Max < limit {
 		limit = head.Max
 	}
-	w := &tunnelWriter{header: http.Header{}, limit: limit, budget: h.tunBudget}
+	// Só as respostas dos pedidos de leitura (GET, HEAD) contam no orçamento
+	// e podem virar «ocupado»: as dos outros são pequenas, e o pedido já
+	// pode ter mudado o estado (um registo, um commit) quando a resposta é
+	// escrita; trocá-la por «ocupado» diria ao hub que nada aconteceu.
+	var budget *tunBudget
+	if head.Method == http.MethodGet || head.Method == http.MethodHead {
+		budget = h.tunBudget
+	}
+	w := &tunnelWriter{header: http.Header{}, limit: limit, budget: budget}
 	if !strings.HasPrefix(head.Path, "/") {
 		w.WriteHeader(http.StatusNotFound)
 	} else if req, err := http.NewRequestWithContext(ctx, head.Method, head.Path, bytes.NewReader(body)); err != nil || req.URL.Path != head.Path {

@@ -22,32 +22,90 @@ import (
 	"github.com/rafaellucena31/controller/internal/secure"
 )
 
-// legacyEnd é uma ponta pelo caminho antigo (um cliente por atualizar):
-// /v1/room com o token no cabeçalho, "ready" em texto, dados em binário.
-func legacyEnd(t *testing.T, o Options, role string) net.Conn {
-	t.Helper()
+// legacyWS é o WebSocket de uma ponta pelo caminho antigo (um cliente por
+// atualizar): /v1/room com o token no cabeçalho, "ready" em texto, dados
+// em binário. Não chama t.Fatal: corre também noutras goroutines.
+func legacyWS(o Options, role string) (*websocket.Conn, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	ws, _, err := websocket.Dial(ctx, o.URL+"/v1/room/"+o.Room+"?role="+role, &websocket.DialOptions{
 		HTTPHeader: http.Header{"Authorization": {"Bearer " + o.Token}}})
 	if err != nil {
-		t.Fatal(err)
+		return nil, err
 	}
 	ws.SetReadLimit(maxFrame)
 	if typ, b, err := ws.Read(ctx); err != nil || typ != websocket.MessageText || string(b) != readyMsg {
-		t.Fatalf("ready: %q %v", b, err)
+		ws.CloseNow()
+		return nil, fmt.Errorf("ready: %q %v", b, err)
 	}
-	return &legacyConn{Conn: websocket.NetConn(context.Background(), ws, websocket.MessageBinary), ws: ws}
+	return ws, nil
 }
 
-// legacyConn fecha com o fecho limpo direto (o NetConn cancela a leitura
-// antes, o que corta a ligação).
+// legacyEnd é uma ponta antiga com o adaptador que os clientes instalados
+// usam (a cópia do newConn do 0e804a3): um pipe, uma goroutine em cada
+// sentido, mensagens de até 32 KiB, e o corte 2 s depois do fecho.
+func legacyEnd(o Options, role string) (net.Conn, error) {
+	ws, err := legacyWS(o, role)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	local, inner := net.Pipe()
+	c := &legacyConn{Conn: local, ws: ws, cancel: cancel}
+	go func() { // WebSocket -> pipe
+		defer inner.Close()
+		defer cancel()
+		for {
+			typ, data, err := ws.Read(ctx)
+			if err != nil {
+				return
+			}
+			if typ != websocket.MessageBinary {
+				continue
+			}
+			if _, err := inner.Write(data); err != nil {
+				return
+			}
+		}
+	}()
+	go func() { // pipe -> WebSocket
+		defer cancel()
+		buf := make([]byte, 32<<10)
+		for {
+			n, err := inner.Read(buf)
+			if n > 0 {
+				if werr := ws.Write(ctx, websocket.MessageBinary, buf[:n]); werr != nil {
+					inner.Close()
+					return
+				}
+			}
+			if err != nil {
+				ws.Close(websocket.StatusNormalClosure, "")
+				return
+			}
+		}
+	}()
+	return c, nil
+}
+
 type legacyConn struct {
 	net.Conn
-	ws *websocket.Conn
+	ws     *websocket.Conn
+	cancel context.CancelFunc
+	once   sync.Once
 }
 
-func (c *legacyConn) Close() error { return c.ws.Close(websocket.StatusNormalClosure, "") }
+func (c *legacyConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(func() {
+		go func() {
+			time.Sleep(2 * time.Second)
+			c.cancel()
+			c.ws.CloseNow()
+		}()
+	})
+	return err
+}
 
 // TestRoomCloseFlush: quem escreve e fecha logo a seguir não perde o fim:
 // a outra ponta recebe tudo e depois o fim. Nos dois sentidos, com as
@@ -67,7 +125,11 @@ func TestRoomCloseFlush(t *testing.T) {
 				lc := make(chan net.Conn, 1)
 				go func() {
 					if listenOld {
-						lc <- legacyEnd(t, o, roleListen)
+						c, err := legacyEnd(o, roleListen)
+						if err != nil {
+							t.Logf("%s: escuta antiga: %v", name, err)
+						}
+						lc <- c
 						return
 					}
 					l, err := Listen(o, nil)
@@ -85,7 +147,10 @@ func TestRoomCloseFlush(t *testing.T) {
 				time.Sleep(150 * time.Millisecond)
 				var dc net.Conn
 				if dialOld {
-					dc = legacyEnd(t, o, roleDial)
+					var err error
+					if dc, err = legacyEnd(o, roleDial); err != nil {
+						t.Fatalf("%s: dial antigo: %v", name, err)
+					}
 				} else {
 					dc = dialT(t, o)
 				}
@@ -97,15 +162,25 @@ func TestRoomCloseFlush(t *testing.T) {
 				if dialSends {
 					from, to = dc, lconn
 				}
+				wrote := make(chan error, 1)
 				go func() {
-					from.Write(data)
+					_, err := from.Write(data)
 					from.Close()
+					wrote <- err
 				}()
 				to.SetReadDeadline(time.Now().Add(15 * time.Second))
 				got, err := io.ReadAll(to)
 				if !bytes.Equal(got, data) || err != nil {
 					// err nil: o fim chegou como fecho limpo, não como corte.
 					t.Fatalf("%s: recebidos %d de %d bytes (%v)", name, len(got), len(data), err)
+				}
+				select {
+				case err := <-wrote:
+					if err != nil {
+						t.Fatalf("%s: escrita: %v", name, err)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatalf("%s: a escrita não acabou", name)
 				}
 				to.Close()
 			}
@@ -491,14 +566,24 @@ func TestRoomCloseWithUnread(t *testing.T) {
 			}
 		}()
 		time.Sleep(200 * time.Millisecond)
+		wrote := make(chan error, 1)
 		go func() {
-			dc.Write(data)
+			_, err := dc.Write(data)
 			dc.Close()
+			wrote <- err
 		}()
 		lconn.SetReadDeadline(time.Now().Add(15 * time.Second))
 		got, err := io.ReadAll(lconn)
-		if !bytes.Equal(got, data) {
+		if !bytes.Equal(got, data) || err != nil { // err nil: um fecho limpo, não um corte
 			t.Fatalf("recebidos %d de %d bytes (%v)", len(got), len(data), err)
+		}
+		select {
+		case err := <-wrote:
+			if err != nil {
+				t.Fatalf("escrita: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("a escrita não acabou")
 		}
 		lconn.Close()
 	}

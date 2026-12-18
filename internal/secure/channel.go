@@ -169,17 +169,18 @@ func (c *Conn) WriteMessageV(parts ...[]byte) error {
 	}
 	plain := make([]byte, 0, maxChunk+1)
 	out := make([]byte, 0, maxRecord)
+	i, off := 0, 0
 	for {
 		n, more := left, byte(0)
 		if n > maxChunk {
 			n, more = maxChunk, 1
 		}
 		plain = append(plain[:0], more)
-		for len(plain)-1 < n {
-			k := min(n-(len(plain)-1), len(parts[0]))
-			plain = append(plain, parts[0][:k]...)
-			if parts[0] = parts[0][k:]; len(parts[0]) == 0 {
-				parts = parts[1:]
+		for len(plain)-1 < n { // as partes do chamador ficam como estão: só i e off avançam
+			k := min(n-(len(plain)-1), len(parts[i])-off)
+			plain = append(plain, parts[i][off:off+k]...)
+			if off += k; off == len(parts[i]) {
+				i, off = i+1, 0
 			}
 		}
 		left -= n
@@ -214,11 +215,16 @@ func (c *Conn) ReadMessageCharged(charge func(n int) error) ([]byte, error) {
 		return msg, nil
 	}
 	var msg []byte
+	started := false
 	for {
 		rec, err := readRecord(c.raw)
 		if err != nil {
+			if started && err == io.EOF {
+				err = io.ErrUnexpectedEOF // o fim a meio de uma mensagem não é um fim
+			}
 			return nil, err
 		}
+		started = true
 		pt, err := c.dec.Decrypt(nil, nil, rec)
 		if err != nil {
 			return nil, fmt.Errorf("registo inválido ou adulterado: %w", err)

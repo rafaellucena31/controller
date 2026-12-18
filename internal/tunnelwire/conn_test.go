@@ -2,7 +2,9 @@ package tunnelwire
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -14,8 +16,8 @@ import (
 	"github.com/rafaellucena31/controller/internal/secure"
 )
 
-// slowConn atrasa a escrita número slowAt (para um prazo passar a meio de
-// uma mensagem do canal).
+// slowConn parte a escrita número slowAt (um registo do canal) a meio do
+// cabeçalho, e atrasa o resto: o prazo passa com o registo por acabar.
 type slowConn struct {
 	net.Conn
 	n      atomic.Int32
@@ -23,10 +25,16 @@ type slowConn struct {
 }
 
 func (c *slowConn) Write(p []byte) (int, error) {
-	if c.n.Add(1) == c.slowAt {
-		time.Sleep(300 * time.Millisecond)
+	if c.n.Add(1) != c.slowAt || len(p) < 2 {
+		return c.Conn.Write(p)
 	}
-	return c.Conn.Write(p)
+	n, err := c.Conn.Write(p[:1]) // um byte do cabeçalho do registo
+	if err != nil {
+		return n, err
+	}
+	time.Sleep(300 * time.Millisecond)
+	m, err := c.Conn.Write(p[1:])
+	return n + m, err
 }
 
 // pair liga duas Conn por um pipe; a escrita de a passa por slow.
@@ -146,6 +154,59 @@ func TestConnEOF(t *testing.T) {
 	got, err := io.ReadAll(a)
 	if string(got) != "últimos" || (err != nil && !errors.Is(err, io.ErrClosedPipe)) {
 		t.Fatalf("%q %v", got, err)
+	}
+}
+
+// TestConnWriteAfterClose: depois de Close, uma escrita falha logo (não
+// chega a sair), e um erro de escrita guardado ganha ao fecho.
+func TestConnWriteAfterClose(t *testing.T) {
+	a, b, _ := pair(t, 0)
+	a.Close()
+	if n, err := a.Write([]byte("tarde")); n != 0 || !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("escrita depois do fecho: %d %v", n, err)
+	}
+	b.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if got, _ := io.ReadAll(b); len(got) != 0 {
+		t.Fatalf("chegou %q depois do fecho", got)
+	}
+
+	c, _, _ := pair(t, 0)
+	c.SetWriteDeadline(time.Now().Add(50 * time.Millisecond))
+	_, first := c.Write(make([]byte, 3*Chunk)) // ninguém lê: o prazo passa
+	if !errors.Is(first, os.ErrDeadlineExceeded) {
+		t.Fatalf("primeira escrita: %v", first)
+	}
+	c.Close()
+	if _, err := c.Write([]byte("x")); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("o erro guardado perdeu-se: %v", err)
+	}
+}
+
+// TestConnErrorsClean: um erro da ligação por baixo chega só pela
+// categoria, sem o texto de quem está no caminho.
+func TestConnErrorsClean(t *testing.T) {
+	a, _, braw := pair(t, 0)
+	go braw.Write(bytes.Repeat([]byte{1}, 600)) // um registo de lixo (257 bytes) e mais
+	a.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, err := a.Read(make([]byte, 10))
+	if !errors.Is(err, ErrDropped) || err.Error() != ErrDropped.Error() {
+		t.Fatalf("lixo no canal: %v", err)
+	}
+	for _, c := range []struct {
+		in   error
+		want error
+	}{
+		{io.EOF, io.EOF},
+		{fmt.Errorf("failed to read frame header: %w", io.EOF), ErrDropped}, // caiu sem o fecho
+		{io.ErrUnexpectedEOF, ErrDropped},
+		{fmt.Errorf("x: %w", net.ErrClosed), net.ErrClosed},
+		{fmt.Errorf("x: %w", os.ErrDeadlineExceeded), os.ErrDeadlineExceeded},
+		{fmt.Errorf("x: %w", context.DeadlineExceeded), os.ErrDeadlineExceeded},
+		{errors.New("status = StatusGoingAway and reason = \"proxy: texto de fora\""), ErrDropped},
+	} {
+		if got := clean(c.in); got != c.want {
+			t.Fatalf("clean(%v) = %v; quero %v", c.in, got, c.want)
+		}
 	}
 }
 

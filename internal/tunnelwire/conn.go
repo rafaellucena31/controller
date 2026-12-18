@@ -1,6 +1,9 @@
 package tunnelwire
 
 import (
+	"context"
+	"errors"
+	"io"
 	"net"
 	"os"
 	"sync"
@@ -15,8 +18,10 @@ import (
 // Prazos: o de leitura pode passar e ser prolongado sem estragar nada (uma
 // goroutine lê as mensagens inteiras; o prazo só deixa de esperar por elas).
 // O de escrita vai para a ligação por baixo; uma escrita que falha, pelo
-// prazo ou pela rede, deixa o canal a meio de uma mensagem: a Conn fecha e
-// todas as escritas seguintes dão o mesmo erro (como no TLS).
+// prazo ou pela rede, deixa o canal a meio de uma mensagem: a ligação por
+// baixo é fechada e todas as escritas seguintes dão o mesmo erro (como no
+// TLS). As leituras dão o que já chegou e depois o fim como foi (EOF, se a
+// outra ponta fechou primeiro).
 type Conn struct {
 	sc   *secure.Conn
 	raw  net.Conn
@@ -50,7 +55,7 @@ func (c *Conn) reader() {
 	for {
 		m, err := c.sc.ReadMessage()
 		if err != nil {
-			c.rerr = err
+			c.rerr = clean(err)
 			return
 		}
 		if len(m) == 0 {
@@ -96,13 +101,18 @@ func (c *Conn) Write(p []byte) (int, error) {
 	if c.werr != nil {
 		return 0, c.werr
 	}
+	select {
+	case <-c.quit:
+		return 0, net.ErrClosed
+	default:
+	}
 	n := 0
 	for len(p) > 0 {
 		k := min(len(p), Chunk)
 		if err := c.sc.WriteMessage(p[:k]); err != nil {
-			c.werr = err
-			c.Close()
-			return n, err
+			c.werr = clean(err)
+			go c.raw.Close() // a leitura acaba com o que já chegou
+			return n, c.werr
 		}
 		n += k
 		p = p[k:]
@@ -128,6 +138,28 @@ func (c *Conn) SetDeadline(t time.Time) error {
 }
 func (c *Conn) SetReadDeadline(t time.Time) error  { c.rdl.set(t); return nil }
 func (c *Conn) SetWriteDeadline(t time.Time) error { return c.raw.SetWriteDeadline(t) }
+
+// ErrDropped: a ligação à sala caiu (o texto de quem está no caminho, como
+// a razão de um fecho, não passa para os erros).
+var ErrDropped = errors.New("a ligação à sala caiu")
+
+// clean reduz um erro da ligação a categorias: o fim (io.EOF), o fecho
+// (net.ErrClosed), o prazo (os.ErrDeadlineExceeded) e ErrDropped. O fim
+// é só o io.EOF exato (o fecho limpo do WebSocket, entre mensagens); um
+// EOF embrulhado é a ligação que caiu sem o fecho (um corte, ou um proxy
+// que a fechou), e é ErrDropped.
+func clean(err error) error {
+	var ne net.Error
+	switch {
+	case err == io.EOF:
+		return io.EOF
+	case errors.Is(err, net.ErrClosed), errors.Is(err, io.ErrClosedPipe), errors.Is(err, context.Canceled):
+		return net.ErrClosed
+	case errors.Is(err, os.ErrDeadlineExceeded), errors.Is(err, context.DeadlineExceeded), errors.As(err, &ne) && ne.Timeout():
+		return os.ErrDeadlineExceeded
+	}
+	return ErrDropped
+}
 
 // deadline é um prazo que se pode mudar a qualquer momento (como o do
 // net.Pipe): wait dá um canal que fecha quando o prazo passa.

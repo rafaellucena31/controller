@@ -167,6 +167,7 @@ export interface MemProposal {
 
 /** Quem mudou: a conversa e o autor (user, claude, codex, import, extract, external). */
 export interface MemOrigin {
+  auto_accepted?: 'connector' | 'extract';
   session?: string;
   author: string;
   /** Na memória automática: o porquê e a citação. */
@@ -179,6 +180,8 @@ export interface MemOrigin {
 
 /** Definições da memória automática de uma instância (no hub). */
 export interface ExtractConfig {
+  auto_accept_connector?: boolean;
+  auto_accept_extract?: boolean;
   enabled: boolean;
   /** Quem lê as conversas: claude, split (cada motor as suas), codex, auto (Claude, e o Codex acima de threshold %). */
   engine: 'claude' | 'split' | 'codex' | 'auto';

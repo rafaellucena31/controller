@@ -99,6 +99,39 @@ func (s *Store) Propose(inst string, p Proposal) (Proposal, error) {
 	return p, s.saveProposal(key, p)
 }
 
+// ProposeWithApproval guarda a proposta e, se a opção estiver ligada, decide-a
+// antes de libertar a instância. Uma falha de aplicação deixa-a para revisão.
+func (s *Store) ProposeWithApproval(inst string, p Proposal) (Proposal, error) {
+	key, unlock, err := s.lock(inst)
+	if err != nil {
+		return Proposal{}, err
+	}
+	defer unlock()
+	p, err = s.Propose(inst, p)
+	if err != nil || slices.Contains(p.Flags, FlagSecret) || slices.Contains(p.Flags, FlagGuest) {
+		return p, err
+	}
+	cfg, err := s.extractConfigLocked(key)
+	if err != nil {
+		return p, err
+	}
+	// A leitura automática tem a sua própria opção, mesmo quando a
+	// conversa lida tem fontes externas.
+	option := FlagConnector
+	enabled := cfg.AutoAcceptConnector && slices.Contains(p.Flags, FlagConnector)
+	if p.Origin.Author == "extract" {
+		option, enabled = "extract", cfg.AutoAcceptExtract
+	}
+	if !enabled {
+		return p, nil
+	}
+	done, err := s.acceptLocked(key, p.ID, option)
+	if errors.Is(err, ErrConflict) || errors.Is(err, ErrExists) || errors.Is(err, ErrNotFound) {
+		return p, nil
+	}
+	return done, err
+}
+
 func (s *Store) saveProposal(key string, p Proposal) error {
 	b, err := json.MarshalIndent(p, "", "  ")
 	if err != nil {
@@ -214,14 +247,15 @@ func (s *Store) Accept(inst, id string) (Proposal, error) {
 		return Proposal{}, err
 	}
 	defer unlock()
-	return s.acceptLocked(key, id)
+	return s.acceptLocked(key, id, "")
 }
 
-func (s *Store) acceptLocked(key, id string) (Proposal, error) {
+func (s *Store) acceptLocked(key, id, auto string) (Proposal, error) {
 	p, err := s.pendingLocked(key, id)
 	if err != nil {
 		return p, err
 	}
+	p.Origin.AutoAccepted = auto
 	var out Note
 	switch p.Action {
 	case ActCreate:
@@ -258,7 +292,7 @@ func (s *Store) AcceptAll(inst string) (accepted []Proposal, failed map[string]e
 		if p.Status != Pending || slices.Contains(p.Flags, FlagGuest) || slices.Contains(p.Flags, FlagConnector) {
 			continue // convidados e conectores exigem aceitação individual
 		}
-		if done, err := s.acceptLocked(key, p.ID); err != nil {
+		if done, err := s.acceptLocked(key, p.ID, ""); err != nil {
 			failed[p.ID] = err
 		} else {
 			accepted = append(accepted, done)

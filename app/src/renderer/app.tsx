@@ -644,6 +644,7 @@ function SettingsPage(props: {
   copilot: CopilotInfo;
   /** O hub, para as definições da memória automática (que vivem lá). */
   client: AgentClient | null;
+  external: boolean;
   connected: boolean;
   codex: CodexInfo | null;
   onSave: (p: SettingsPatch) => Promise<void>;
@@ -657,14 +658,19 @@ function SettingsPage(props: {
   const [memInfo, setMemInfo] = useState<ExtractInfo | null>(null);
   const [memCfg, setMemCfg] = useState<ExtractConfig | null>(null);
   useEffect(() => {
+    setMemInfo(null);
+    setMemCfg(null);
     if (!props.client || !props.connected) return;
+    let active = true;
     props.client
       .call<ExtractInfo>('memory.config.get')
       .then((i) => {
+        if (!active) return;
         setMemInfo(i);
         setMemCfg(i.config);
       })
       .catch(() => {}); // hub sem memória, ou anterior à memória automática
+    return () => { active = false; };
   }, [props.client, props.connected]);
   const [hubMode, setHubMode] = useState(s.hubMode);
   const [hubAddr, setHubAddr] = useState(s.hubAddr);
@@ -807,7 +813,9 @@ function SettingsPage(props: {
     try {
       if (memInfo && memCfg && props.client && JSON.stringify(memCfg) !== JSON.stringify(memInfo.config)) {
         try {
-          await props.client.call('memory.config.set', memCfg);
+          const updated = await props.client.call<ExtractInfo>('memory.config.set', memCfg);
+          setMemInfo(updated);
+          setMemCfg(updated.config);
         } catch (err) {
           throw new Error('Memória automática: ' + cleanErr(err));
         }
@@ -997,7 +1005,7 @@ function SettingsPage(props: {
 
         {show('memauto') &&
           (memInfo && memCfg ? (
-            <MemoryAutoSettings info={memInfo} value={memCfg} codex={props.codex} onChange={(c) => (setSaved(false), setMemCfg(c))} />
+            <MemoryAutoSettings info={memInfo} value={memCfg} external={props.external} codex={props.codex} onChange={(c) => (setSaved(false), setMemCfg(c))} />
           ) : (
             <p className="hint">{props.connected ? 'O hub não tem a memória automática: tem de correr com --memory e --memory-extract.' : 'Liga-te ao hub para ver a memória automática.'}</p>
           ))}
@@ -2930,6 +2938,7 @@ function App() {
               section={settingsAt}
               onSection={setSettingsAt}
               hidden={memEnabled ? [] : ['memoria', 'memrelay', 'assessment']}
+              external={connected && !!externalClient && externalClient === client}
               pending={memPending}
               adminControl={adminControl}
               settings={settings}

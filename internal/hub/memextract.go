@@ -2,6 +2,7 @@ package hub
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"sort"
 	"time"
@@ -151,14 +152,31 @@ func (h *Hub) memConfigGet(inst string, _ []byte) ([]byte, error) {
 }
 
 func (h *Hub) memConfigSet(inst string, data []byte) ([]byte, error) {
+	if _, err := h.memScope(inst, ""); err != nil {
+		return nil, err
+	}
+	prev, err := h.cfg.Memory.ExtractConfig(inst)
+	if err != nil {
+		return nil, err
+	}
+	// O pedido substitui a configuração toda (um campo em falta fica vazio:
+	// é assim que a app limpa um modelo). Só as opções de aprovação
+	// automática se mantêm quando faltam: uma app antiga não as conhece.
 	var c memory.ExtractConfig
 	if err := decode(data, &c); err != nil {
 		return nil, err
 	}
-	if _, err := h.memScope(inst, ""); err != nil {
+	var sent map[string]json.RawMessage
+	if err := decode(data, &sent); err != nil {
 		return nil, err
 	}
-	if c.Enabled && !h.cfg.MemoryExtract {
+	if _, ok := sent["auto_accept_connector"]; !ok {
+		c.AutoAcceptConnector = prev.AutoAcceptConnector
+	}
+	if _, ok := sent["auto_accept_extract"]; !ok {
+		c.AutoAcceptExtract = prev.AutoAcceptExtract
+	}
+	if !h.cfg.MemoryExtract && (c.Enabled && !prev.Enabled || c.AutoAcceptExtract && !prev.AutoAcceptExtract) {
 		return nil, errNoExtract
 	}
 	if err := h.checkExtractEngines(c); err != nil {

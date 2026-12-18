@@ -18,9 +18,9 @@ registerHooks({
     if (specifier === 'react' && context.parentURL.endsWith('/memconnectors.tsx')) {
       return { shortCircuit: true, url: import.meta.url + '?react' };
     }
-    // O hub falso não tem memória automática. O leitor externo usa texto simples.
-    if (specifier === './md' || specifier === './memauto') {
-      return { shortCircuit: true, url: 'data:text/javascript,export const Markdown=null,AccountsBar=null,BackfillPanel=null,engineName=null' };
+    if (specifier === './memauto') return next('./memauto.tsx', context);
+    if (specifier === './md' || specifier === './chat') {
+      return { shortCircuit: true, url: 'data:text/javascript,export const Markdown=null,EFFORTS=[],MODELS=[]' };
     }
     return next(specifier, context);
   },
@@ -46,6 +46,7 @@ registerHooks({
   },
 });
 const { MemoryView } = await import('./src/renderer/memory.tsx');
+const { MemoryAutoSettings } = await import('./src/renderer/memauto.tsx');
 const { ProjectExternalPicker, createProjectWithMemory } = await import('./src/renderer/memconnectors.tsx');
 
 // DOM mínimo para o React montar os componentes e ligar/desligar os refs
@@ -604,6 +605,81 @@ test('Por rever distingue as propostas com fontes e só conta as elegíveis para
   await click(dom, 'Aceitar todas (2)');
   assert.ok(calls.includes('memory.review.acceptAll'));
 });
+
+test('Aprovação automática respeita as capacidades e muda cada opção em separado', async t => {
+  const connector = 'Aceitar sozinho o que vem de conversas que leram memória externa';
+  const extract = 'Aceitar sozinho o que a memória automática propõe';
+  let value = { enabled: false, engine: 'claude', daily: 10 };
+  const info = { allowed: true, accounts: [] };
+  let external = true;
+  const { dom, render } = await mount(t, {}, () => createElement(MemoryAutoSettings, {
+    info, value, external, codex: null, onChange: c => { value = c; },
+  }));
+  assert.doesNotMatch(dom.textContent, /Aprovação automática/); // hub antigo
+  value = { ...value, auto_accept_extract: false, auto_accept_connector: false };
+  info.allowed = false;
+  await render();
+  assert.match(dom.textContent, /Aprovação automática.*sem tu veres.*histórico.*Hoje/);
+  assert.ok(!dom.textContent.includes(extract));
+  assert.equal(dom.field(connector).checked, false);
+  dom.field(connector).checked = true;
+  change(dom, connector);
+  assert.equal(value.auto_accept_connector, true);
+  assert.equal(value.auto_accept_extract, false);
+  info.allowed = true;
+  external = false;
+  await render();
+  assert.ok(!dom.textContent.includes(connector));
+  dom.field(extract).checked = true;
+  change(dom, extract);
+  external = true;
+  await render();
+  assert.ok(dom.field(extract).checked && dom.field(connector).checked);
+  dom.field(connector).checked = false;
+  change(dom, connector);
+  assert.equal(value.auto_accept_connector, false);
+  assert.equal(value.auto_accept_extract, true);
+  assert.equal(value.daily, 10);
+});
+
+test('Por rever avisa quando há aprovações automáticas e indica onde desligar', async t => {
+  const { dom } = await mount(t, {
+    'memory.config.get': { config: { auto_accept_connector: true }, allowed: false, accounts: [] },
+    'memory.review.list': [{ id: '1', action: 'create', scope: {}, origin: { author: 'claude' }, created: ext.checked, note }],
+  });
+  await click(dom, 'Ver «Por rever»');
+  assert.match(dom.textContent, /aceites sozinhas.*Definições → Memória automática → Aprovação automática/);
+});
+
+for (const action of ['create', 'update', 'delete']) {
+  test('Hoje e histórico identificam e desfazem a aprovação automática de ' + action, async t => {
+    const prev = { ...note, version: 'anterior' };
+    const entry = { ts: ext.checked, scope: {}, name: note.name, action, id: 'a', prev, version: action === 'delete' ? undefined : 'nova' };
+    const method = { create: 'memory.delete', update: 'memory.write', delete: 'memory.restore' }[action];
+    const requests = [];
+    const { dom } = await mount(t, {
+      'memory.list': [note],
+      'memory.journal': [
+        { ...entry, origin: action === 'update' ? { author: 'extract', auto_accepted: 'extract' } : { author: 'claude', auto_accepted: 'connector', sources } },
+        { ...entry, id: 'b', origin: { author: 'claude', sources } },
+      ],
+      [method]: params => requests.push(params),
+    });
+    window.confirm = () => true;
+    function check() {
+      assert.equal(dom.textContent.match(/aceite sozinha/g)?.length, 1);
+      assert.equal(dom.find('BUTTON').filter(b => b.textContent === 'Desfazer').length, 1);
+    }
+    check();
+    await click(dom, 'Desfazer');
+    assert.deepEqual(requests, [action === 'delete' ? { id: 'a' } : {
+      project: '', version: 'nova', ...(action === 'update' ? { note: prev } : { name: note.name }),
+    }]);
+    await click(dom, 'Empresa');
+    await click(dom, 'histórico');
+    check();
+  });
+}
 
 test('Hoje e histórico mostram as fontes da alteração, sem atribuir as da versão anterior', async t => {
   const entry = { ts: ext.checked, scope: {}, name: note.name };

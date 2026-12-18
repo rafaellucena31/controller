@@ -17,7 +17,7 @@ import (
 // errado numa nota; o hub corre um turno curto do Claude, que só pode ler a
 // memória (para conferir noutras notas e conversas), e devolve a nota
 // corrigida. A app mostra as diferenças e o utilizador aplica, edita ou
-// descarta. Numa conversa marcada a decisão passa para «Por rever».
+// descarta. Numa conversa marcada a correção segue a opção de aprovação.
 
 // Correction é a resposta de memory.correct.
 type Correction struct {
@@ -27,6 +27,7 @@ type Correction struct {
 	Base     string      `json:"base"`               // a versão corrigida: é a que memory.write tem de levar
 	Engine   string      `json:"engine"`             // quem corrigiu: claude ou codex
 	Proposal string      `json:"proposal,omitempty"` // id em «Por rever», sem ação direta
+	Applied  bool        `json:"applied,omitempty"`  // a correção já foi aplicada
 }
 
 const correctTimeout = 4 * time.Minute
@@ -110,13 +111,18 @@ func (h *Hub) memCorrect(inst string, data []byte) ([]byte, error) {
 				Origin: memory.Origin{Author: c.Engine, Session: session.ID, Why: c.Reason, Sources: mark.SourceText()},
 			}
 			p.Note.Name = n.Name // delete também precisa do nome
-			flagConversation(&p, h.hadGuest(inst, session))
-			saved, err := h.cfg.Memory.Propose(inst, p)
+			saved, err := h.proposeConversation(inst, p, h.hadGuest(inst, session))
 			if err != nil {
 				return err
 			}
 			// Uma app antiga conhece "none" e não oferece aplicar em duplicado.
-			c.Action, c.Note, c.Proposal = "none", memory.Note{}, saved.ID
+			c.Action, c.Note = "none", memory.Note{}
+			if saved.Status == memory.Accepted {
+				c.Applied = true
+				c.Reason = "A correção foi aceite automaticamente. Podes desfazer em «Hoje»."
+				return nil
+			}
+			c.Proposal = saved.ID
 			c.Reason = "A conversa leu memória externa. A correção ficou em «Por rever»."
 			return nil
 		})

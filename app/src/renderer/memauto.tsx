@@ -129,18 +129,20 @@ function ModelPick(props: { engine: 'claude' | 'codex'; model?: string; effort?:
  * Secção «Memória automática» da janela de Definições. Controlada: a janela
  * guarda-a no hub (memory.config.set) ao carregar em Guardar.
  */
-export function MemoryAutoSettings(props: { info: ExtractInfo; value: ExtractConfig; codex: CodexInfo | null; onChange: (c: ExtractConfig) => void }) {
+export function MemoryAutoSettings(props: { info: ExtractInfo; value: ExtractConfig; external: boolean; codex: CodexInfo | null; onChange: (c: ExtractConfig) => void }) {
   const c = props.value;
   const set = (patch: Partial<ExtractConfig>) => props.onChange({ ...c, ...patch });
   const hasCodex = props.info.codex && !!props.codex;
   const usesCodex = c.engine !== 'claude';
   const off = !props.info.allowed;
+  const connector = props.external && c.auto_accept_connector !== undefined;
+  const extract = !off && c.auto_accept_extract !== undefined;
   const isSuggested = (Object.keys(SUGGESTED) as (keyof typeof SUGGESTED)[]).every((k) => (c[k] ?? '') === SUGGESTED[k]);
   return (
     <>
       <h3>Memória automática</h3>
       <p className="hint">
-        Quando uma conversa fica parada 20 minutos, um modelo lê o que é novo e guarda o que ficou por guardar. Grava sozinho só notas novas do projeto, com confiança alta e a citação confirmada na conversa; o resto vai para «Por rever». Vale para
+        Quando uma conversa fica parada 20 minutos, um modelo lê o que é novo e guarda o que ficou por guardar. Por omissão, só grava sozinho notas novas do projeto com confiança alta e citação confirmada na conversa. O resto vai para «Por rever». Vale para
         esta instância e é guardado no hub.
       </p>
       {off && <p className="warn">O hub não permite a memória automática: arranca o controller-hub com «--memory-extract».</p>}
@@ -238,7 +240,7 @@ export function MemoryAutoSettings(props: { info: ExtractInfo; value: ExtractCon
         </tbody>
       </table>
       <p className="hint">
-        Sugestão: Sonnet · medium e gpt-6.2-sol · medium todos os dias; low nas conversas anteriores, que são muito texto e vão todas para «Por rever». Testado em conversas reais: as mesmas notas e citações, sem gastar mais conta. «Pedir correção»
+        Sugestão: Sonnet · medium e gpt-6.2-sol · medium todos os dias; low nas conversas anteriores, que são muito texto. Testado em conversas reais: as mesmas notas e citações, sem gastar mais conta. «Pedir correção»
         usa o modelo de todos os dias.{' '}
         {!isSuggested && (
           <button type="button" className="link" disabled={off} onClick={() => set(SUGGESTED)}>
@@ -247,12 +249,31 @@ export function MemoryAutoSettings(props: { info: ExtractInfo; value: ExtractCon
         )}
       </p>
       <AccountsBar accounts={props.info.accounts} codex={hasCodex} />
+      {(connector || extract) && (
+        <>
+          <h3>Aprovação automática</h3>
+          <p className="warn">Texto de terceiros ou conclusões do modelo podem entrar na memória sem tu veres. As alterações ficam no histórico e podes desfazê-las em «Hoje».</p>
+          {connector && (
+            <label className="check">
+              <input type="checkbox" checked={c.auto_accept_connector} onChange={(e) => set({ auto_accept_connector: e.target.checked })} />
+              Aceitar sozinho o que vem de conversas que leram memória externa
+            </label>
+          )}
+          {extract && (
+            <label className="check">
+              <input type="checkbox" checked={c.auto_accept_extract} onChange={(e) => set({ auto_accept_extract: e.target.checked })} />
+              Aceitar sozinho o que a memória automática propõe
+            </label>
+          )}
+          <p className="hint">Possíveis segredos, propostas de convidados sem permissão para corrigir a memória e conflitos continuam em «Por rever».</p>
+        </>
+      )}
     </>
   );
 }
 
 /** «Processar conversas anteriores»: estimativa, confirmar, progresso e parar. */
-export function BackfillPanel(props: { client: AgentClient; onChange?: () => void }) {
+export function BackfillPanel(props: { client: AgentClient; autoAccept?: boolean; onChange?: () => void }) {
   const [status, setStatus] = useState<BackfillStatus | null>(null);
   const [est, setEst] = useState<BackfillEstimate | null>(null);
   const [busy, setBusy] = useState(false);
@@ -328,7 +349,7 @@ export function BackfillPanel(props: { client: AgentClient; onChange?: () => voi
                 ? `As conversas anteriores pararam com um erro: ${s.error}`
                 : s.stopped
                   ? `Parado a meio (${s.chunks_done} de ${s.chunks} bocados). Começar de novo continua onde ficou.`
-                  : `Conversas anteriores lidas: ${s.chunks_done} bocado${s.chunks_done === 1 ? '' : 's'} em ${s.conversations} conversa${s.conversations === 1 ? '' : 's'}. O que saiu está em «Por rever».`
+                  : `Conversas anteriores lidas: ${s.chunks_done} bocado${s.chunks_done === 1 ? '' : 's'} em ${s.conversations} conversa${s.conversations === 1 ? '' : 's'}. Consulta o histórico e «Por rever».`
               : 'As conversas que já existiam quando a memória automática foi ligada só são lidas com este botão.'}
           </span>
           <span className="spacer" />
@@ -343,7 +364,7 @@ export function BackfillPanel(props: { client: AgentClient; onChange?: () => voi
           ) : (
             <span>
               {est.conversations} conversa{est.conversations === 1 ? '' : 's'}, {est.kb >= 1024 ? `${(est.kb / 1024).toLocaleString('pt-PT', { maximumFractionDigits: 1 })} MB` : `${est.kb} KB`} de texto, {est.chunks} leitura
-              {est.chunks === 1 ? '' : 's'}, com {est.models.join(' e ')}. Usa a conta {est.engines.map((e) => `do ${engineName(e)}`).join(' e a ')}; tudo vai para «Por rever» e não conta para o limite diário.
+              {est.chunks === 1 ? '' : 's'}, com {est.models.join(' e ')}. Usa a conta {est.engines.map((e) => `do ${engineName(e)}`).join(' e a ')} e não conta para o limite diário. {props.autoAccept ? 'A aprovação automática está ligada.' : 'Tudo vai para «Por rever».'}
             </span>
           )}
           <span className="spacer" />

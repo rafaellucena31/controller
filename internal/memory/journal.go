@@ -38,6 +38,8 @@ type Origin struct {
 	// By é o convidado de coworking em nome de quem o modelo mexeu na memória.
 	By      string `json:"by,omitempty"`
 	Sources string `json:"sources,omitempty"` // ConnectorMark.SourceText, mesmo após remover o conector
+
+	AutoAccepted string `json:"auto_accepted,omitempty"` // opção que aceitou a proposta: connector ou extract
 }
 
 // Entry é uma linha do diário. Guarda a nota como estava antes (Prev), por

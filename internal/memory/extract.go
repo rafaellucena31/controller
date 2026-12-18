@@ -190,6 +190,9 @@ type ExtractConfig struct {
 	PastCodexModel   string `json:"past_codex_model,omitempty"`
 	PastCodexEffort  string `json:"past_codex_effort,omitempty"`
 	Daily            int    `json:"daily"`
+
+	AutoAcceptConnector bool `json:"auto_accept_connector"`
+	AutoAcceptExtract   bool `json:"auto_accept_extract"`
 	// EnabledAt é quando foi ligada pela última vez (o hub marca aí a linha
 	// de base das conversas que já existiam).
 	EnabledAt time.Time `json:"enabled_at,omitzero"`
@@ -201,7 +204,7 @@ type ExtractConfig struct {
 // na conta. Testado numa conversa real: Sonnet/medium em 13 s, gpt-6.2-sol/
 // medium em 27 s, as duas com todas as citações certas.
 //
-// Nas conversas anteriores o texto é muito e tudo vai para «Por rever»:
+// Nas conversas anteriores o texto é muito e por omissão tudo vai para «Por rever»:
 // esforço baixo. Testado em conversas reais, deu as mesmas notas e citações
 // que o médio.
 func DefaultExtractConfig() ExtractConfig {
@@ -236,6 +239,10 @@ func (s *Store) ExtractConfig(inst string) (ExtractConfig, error) {
 		return ExtractConfig{}, err
 	}
 	defer unlock()
+	return s.extractConfigLocked(key)
+}
+
+func (s *Store) extractConfigLocked(key string) (ExtractConfig, error) {
 	c := DefaultExtractConfig()
 	b, err := readFile(filepath.Join(s.root, "instances", key, "extract.json"))
 	if errors.Is(err, os.ErrNotExist) {
@@ -256,15 +263,15 @@ func (s *Store) SetExtractConfig(inst string, c ExtractConfig) (ExtractConfig, b
 	if err := c.Validate(); err != nil {
 		return ExtractConfig{}, false, err
 	}
-	prev, err := s.ExtractConfig(inst)
-	if err != nil {
-		return ExtractConfig{}, false, err
-	}
 	key, unlock, err := s.lock(inst)
 	if err != nil {
 		return ExtractConfig{}, false, err
 	}
 	defer unlock()
+	prev, err := s.extractConfigLocked(key)
+	if err != nil {
+		return ExtractConfig{}, false, err
+	}
 	turnedOn := c.Enabled && !prev.Enabled
 	c.EnabledAt = prev.EnabledAt
 	if turnedOn {

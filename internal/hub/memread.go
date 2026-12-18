@@ -252,8 +252,8 @@ func clipBytes(s string, n int) string {
 // Quem decide é o hub, não o modelo:
 // só uma nota nova do projeto, com confiança alta e citação confirmada na
 // conversa, é gravada logo (no máximo extractMaxAuto por bocado); tudo o
-// resto vai para «Por rever». Uma candidata igual a uma nota que já existe, ou
-// a uma proposta pendente, é ignorada: ler de novo o mesmo bocado (depois de
+// resto é proposto, com aprovação automática opcional. Uma candidata igual a
+// uma nota ou proposta pendente é ignorada: ler de novo o mesmo bocado (depois de
 // uma falha) não duplica nada.
 func (h *Hub) applyExtraction(job extractJob, ex extraction) error {
 	pending, err := h.cfg.Memory.Proposals(job.Inst, memory.Pending)
@@ -287,7 +287,10 @@ func (h *Hub) applyExtraction(job extractJob, ex extraction) error {
 		if !quoted {
 			p.Flags = append(p.Flags, memory.FlagNoQuote)
 		}
-		if auto < extractMaxAuto && quoted && autoSave(job, c, p) {
+		// Se o nome estava ocupado ou a nota desapareceu, proposalFor
+		// adaptou a ação para revisão. Só o dono pode confirmar essa troca.
+		changedAction := c.Action != "" && p.Action != c.Action
+		if !changedAction && auto < extractMaxAuto && quoted && autoSave(job, c, p) {
 			n, err := h.cfg.Memory.Create(job.Inst, p.Scope, p.Note, p.Origin)
 			if err != nil {
 				return fmt.Errorf("gravar %s: %w", p.Note.Name, err)
@@ -296,11 +299,18 @@ func (h *Hub) applyExtraction(job extractJob, ex extraction) error {
 			h.cfg.Log.Printf("memória automática: nota %s gravada no projeto %s (conversa %s)", n.Name, job.Project.Name, job.Session.ID)
 			continue
 		}
-		q, err := h.cfg.Memory.Propose(job.Inst, p)
+		var q memory.Proposal
+		if h.cfg.MemoryExtract && !changedAction {
+			q, err = h.cfg.Memory.ProposeWithApproval(job.Inst, p)
+		} else {
+			q, err = h.cfg.Memory.Propose(job.Inst, p)
+		}
 		if err != nil {
 			return fmt.Errorf("propor %s: %w", c.Name, err)
 		}
-		pending = append(pending, q)
+		if q.Status == memory.Pending {
+			pending = append(pending, q)
+		}
 	}
 	return nil
 }

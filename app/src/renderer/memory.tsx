@@ -336,6 +336,7 @@ export function MemoryView(props: {
           {view.k === 'review' && (
             <Review
               client={client}
+              autoAccept={!!((info?.external && extract?.config.auto_accept_connector) || (extract?.allowed && extract.config.auto_accept_extract))}
               pending={pending}
               projects={projects}
               busy={busy}
@@ -364,6 +365,7 @@ export function MemoryView(props: {
               open={view.open}
               tab={view.tab}
               auto={auto}
+              reload={reload}
               busy={busy}
               act={act}
               who={who}
@@ -386,8 +388,7 @@ function EntryList(props: {
   scopeLabel: (s: MemScope) => string;
   who: Who;
   showScope?: boolean;
-  /** Desfazer o que a memória automática gravou (no «Hoje»). */
-  onUndo?: (e: MemEntry) => void;
+  act?: Act;
   onOpen?: (e: MemEntry) => void;
   busy?: boolean;
 }) {
@@ -406,6 +407,17 @@ function EntryList(props: {
     }
     return out;
   }, [props.entries]);
+
+  function undo(e: MemEntry) {
+    const project = e.scope.project ?? '';
+    if (e.action === 'delete') {
+      if (window.confirm(`Recuperar a nota «${e.name}»?`)) void props.act?.(() => props.client.call('memory.restore', { id: e.id }));
+    } else if (e.action === 'update' && e.prev && e.version) {
+      if (window.confirm(`Repor a versão anterior de «${e.name}»?`)) void props.act?.(() => props.client.call('memory.write', { project, note: e.prev, version: e.version }));
+    } else if (e.action === 'create' && e.version) {
+      if (window.confirm(`Desfazer a criação de «${e.name}»? A nota fica no lixo.`)) void props.act?.(() => props.client.call('memory.delete', { project, name: e.name, version: e.version }));
+    }
+  }
 
   function toggle(e: MemEntry) {
     if (open === e.id) return setOpen(null);
@@ -429,6 +441,7 @@ function EntryList(props: {
             <div className="task-head">
               <span className={'state' + (e.action === 'delete' ? ' falhada' : e.action === 'create' ? ' concluida' : '')}>{ACTIONS[e.action] ?? e.action}</span>
               <span className="task-id">{e.name}</span>
+              {e.origin.auto_accepted && <span className="state concluida" title={e.origin.auto_accepted === 'connector' ? 'Conversa que leu memória externa' : 'Memória automática'}>aceite sozinha</span>}
               {props.showScope !== false && <span className="muted">{props.scopeLabel(e.scope)}</span>}
               <span className="spacer" />
               <span className="muted">
@@ -442,8 +455,8 @@ function EntryList(props: {
                   abrir
                 </button>
               )}
-              {props.onUndo && e.origin.author === 'extract' && e.action === 'create' && e.version && (
-                <button className="secondary" disabled={props.busy} onClick={() => props.onUndo!(e)}>
+              {props.act && (e.origin.auto_accepted || (e.origin.author === 'extract' && e.action === 'create' && e.version)) && (
+                <button className="secondary" disabled={props.busy} onClick={() => undo(e)}>
                   Desfazer
                 </button>
               )}
@@ -502,7 +515,7 @@ function Today(props: {
           <AccountsBar accounts={x.accounts} codex={x.codex} />
         </div>
       )}
-      {auto && <BackfillPanel client={props.client} onChange={props.reload} />}
+      {auto && <BackfillPanel client={props.client} autoAccept={x.config.auto_accept_extract} onChange={props.reload} />}
       {props.pendingCount > 0 && (
         <div className="plan-bar">
           <span>
@@ -523,10 +536,7 @@ function Today(props: {
           who={props.who}
           busy={props.busy}
           onOpen={(e) => props.openNote(e.scope.project ?? '', e.name)}
-          onUndo={(e) => {
-            if (!window.confirm(`Desfazer a nota «${e.name}», gravada pela memória automática? Fica no lixo.`)) return;
-            void props.act(() => props.client.call('memory.delete', { project: e.scope.project ?? '', name: e.name, version: e.version }));
-          }}
+          act={props.act}
         />
       )}
     </>
@@ -535,6 +545,7 @@ function Today(props: {
 
 function Review(props: {
   client: AgentClient;
+  autoAccept: boolean;
   pending: MemProposal[];
   projects: Project[];
   busy: boolean;
@@ -565,7 +576,8 @@ function Review(props: {
       <div className="plan-head">
         <div>
           <h2>Por rever</h2>
-          <p className="muted">Revê as propostas para a empresa, as importações, o que a memória automática deixou por gravar e as propostas de conversas que leram memória externa. Nada disto entra sem a tua aprovação.</p>
+          {props.autoAccept && <p className="warn">Algumas propostas são aceites sozinhas. Podes desligar esta opção em Definições → Memória automática → Aprovação automática.</p>}
+          <p className="muted">As propostas que ficaram nesta lista só entram na memória com a tua aprovação.</p>
           {batch.length < props.pending.length && <p className="hint">«Aceitar todas» deixa de fora as propostas de convidados e de conversas que leram memória externa. Aceita-as uma a uma.</p>}
         </div>
         {batch.length > 1 && (
@@ -815,6 +827,7 @@ function Trash(props: {
 }
 
 interface Correction {
+  applied?: boolean;
   action: 'update' | 'delete' | 'none';
   note: MemNote;
   reason: string;
@@ -825,9 +838,9 @@ interface Correction {
 
 /**
  * «Pedir correção»: o utilizador diz o que está errado; o Claude (no hub, só a
- * ler a memória) propõe a nota corrigida; nada é gravado sem «Aplicar».
+ * ler a memória) propõe a nota corrigida.
  */
-function CorrectPanel(props: { client: AgentClient; project: string; note: MemNote; busy: boolean; act: Act; onClose: () => void }) {
+function CorrectPanel(props: { client: AgentClient; project: string; note: MemNote; busy: boolean; act: Act; onClose: () => void; reload: () => void }) {
   const [text, setText] = useState('');
   const [asking, setAsking] = useState(false);
   const [error, setError] = useState('');
@@ -860,7 +873,7 @@ function CorrectPanel(props: { client: AgentClient; project: string; note: MemNo
             <textarea rows={3} autoFocus value={text} disabled={asking} placeholder="ex.: a pasta passou para D:\docs; a parte do VPN já não vale" onChange={(e) => setText(e.target.value)} />
           </label>
           <div className="actions">
-            <span className="hint">{asking ? 'O modelo está a corrigir a nota (pode levar um minuto)…' : 'O modelo das Definições (Claude ou Codex) propõe a correção e pode consultar as outras notas e as conversas. Nada é gravado sem «Aplicar».'}</span>
+            <span className="hint">{asking ? 'O modelo está a corrigir a nota (pode levar um minuto)…' : 'O modelo pode consultar outras notas e conversas. Se a conversa leu memória externa e ligaste a aprovação automática para estas conversas, a correção pode ser aplicada logo.'}</span>
             <button className="secondary" onClick={props.onClose} disabled={asking}>
               Cancelar
             </button>
@@ -880,10 +893,10 @@ function CorrectPanel(props: { client: AgentClient; project: string; note: MemNo
           {c.action !== 'none' && <NoteDiff before={props.note} after={c.action === 'delete' ? null : c.note} />}
           <div className="actions">
             <span className="hint">{c.action === 'delete' ? 'Proposta: apagar a nota (fica no lixo).' : c.action === 'none' ? '' : 'Proposta de correção.'}</span>
-            <button className="secondary" onClick={() => setC(null)} disabled={props.busy}>
+            {!c.applied && <button className="secondary" onClick={() => setC(null)} disabled={props.busy}>
               Pedir de novo
-            </button>
-            <button className="secondary" onClick={props.onClose} disabled={props.busy}>
+            </button>}
+            <button className="secondary" onClick={c.applied ? props.reload : props.onClose} disabled={props.busy}>
               {c.action === 'none' ? 'Fechar' : 'Descartar'}
             </button>
             {c.action === 'update' && (
@@ -924,6 +937,7 @@ function ScopeView(props: {
   tab?: 'notes' | 'sessions';
   /** A memória automática está ligada (mostra «Ler agora»). */
   auto: boolean;
+  reload: () => void;
   busy: boolean;
   act: Act;
   who: Who;
@@ -1013,7 +1027,7 @@ function ScopeView(props: {
           <p className="muted">
             {props.project
               ? 'Notas deste projeto: as conversas dele leem-nas e escrevem-nas.'
-              : 'Notas da empresa: todos os projetos desta instância as leem. O que os modelos propõem aqui passa por «Por rever».'}
+              : 'Notas da empresa: todos os projetos desta instância as leem. As propostas sem aprovação automática ficam em «Por rever».'}
           </p>
         </div>
         {tab === 'notes' && (
@@ -1091,7 +1105,7 @@ function ScopeView(props: {
                     </div>
                     <div className="task-desc">{m.description}</div>
                     {n && editing !== m.name && correcting === m.name && (
-                      <CorrectPanel client={props.client} project={pid} note={n} busy={props.busy} act={props.act} onClose={() => setCorrecting(null)} />
+                      <CorrectPanel client={props.client} project={pid} note={n} busy={props.busy} act={props.act} reload={props.reload} onClose={() => setCorrecting(null)} />
                     )}
                     {n && editing !== m.name && correcting !== m.name && (
                       <>
@@ -1134,7 +1148,7 @@ function ScopeView(props: {
                     )}
                     {history?.name === m.name && (
                       <div className="mem-history">
-                        <EntryList client={props.client} entries={history.entries} scopeLabel={() => ''} who={props.who} showScope={false} />
+                        <EntryList client={props.client} entries={history.entries} scopeLabel={() => ''} who={props.who} showScope={false} act={props.act} busy={props.busy} />
                       </div>
                     )}
                   </div>

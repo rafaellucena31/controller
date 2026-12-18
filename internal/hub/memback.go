@@ -14,8 +14,8 @@ import (
 // «Processar conversas anteriores»: lê o passado de cada conversa (o que já lá
 // estava quando a memória automática foi ligada, até à linha de base). Corre
 // em segundo plano, uma conversa de cada vez, só com o hub sem pedidos a
-// correr; tudo o que sai vai para «Por rever» e não conta no limite diário
-// (o utilizador confirmou a estimativa). O progresso fica nos cursores
+// correr. As propostas seguem a opção de aprovação automática e a leitura
+// não conta no limite diário (o utilizador confirmou a estimativa). O progresso fica nos cursores
 // (SessionState.Past): parar e voltar a começar continua onde ficou.
 
 // backfillPoll é de quanto em quanto tempo espera pela vez (hub ocupado ou

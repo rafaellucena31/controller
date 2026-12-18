@@ -577,7 +577,7 @@ func TestRelayUI(t *testing.T) {
 	if check.Run() != nil {
 		t.Skip("sem dependências da app")
 	}
-	for _, file := range []string{"relay.test.mjs", "memconnectors.test.mjs"} {
+	for _, file := range []string{"relay.test.mjs", "memconnectors.test.mjs", "projects.test.mjs"} {
 		t.Run(file, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()

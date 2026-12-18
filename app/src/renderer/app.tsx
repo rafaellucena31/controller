@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { hubAddressError, LOCK_BACKGROUNDS, LOCK_REVEAL_CLICKS, NOTIFY_SOUNDS, type AgentState, type AppearanceInfo, type CompilotApi, type CopilotInfo, type Executor, type PublicSettings, type SettingsPatch } from '../shared';
 import { AgentClient, type AdminStatus, type AttachResult, type CodexInfo, type ExtractConfig, type ExtractInfo, type HistoryMessage, type LinkStatus, type Plan, type Project, type Session, type TurnResult } from './agent';
@@ -14,6 +14,7 @@ import { createProjectWithMemory, ProjectExternalPicker, type ExternalPicks } fr
 import { MemoryRelaySettings } from './memrelay';
 import { MemoryLinks, MemoryView } from './memory';
 import { PlansView } from './plans';
+import { moveInLists, patchSession, restoreExpanded, shortPath, unlistedChats, withExpanded, type ProjectSessions } from './projects';
 import { playNotifySound } from './sound';
 import './styles.css';
 
@@ -1324,6 +1325,19 @@ const IconPhone = () => (
     <path d="M11 18h2" />
   </Svg>
 );
+const IconFork = () => (
+  <Svg>
+    <circle cx="6" cy="5" r="2" />
+    <circle cx="18" cy="5" r="2" />
+    <circle cx="12" cy="19" r="2" />
+    <path d="M6 7v2a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3V7M12 12v5" />
+  </Svg>
+);
+const IconChevron = () => (
+  <Svg>
+    <path d="m6 9 6 6 6-6" />
+  </Svg>
+);
 const IconExternal = () => (
   <Svg>
     <path d="M14 4h6v6" />
@@ -1380,6 +1394,34 @@ function coworkLabel(shares: Share[]): string {
   return n > 0 ? `Coworking · ${n}` : 'Coworking';
 }
 
+function FolderSelect({ folder, choices, onChange }: { folder: string; choices: string[]; onChange: (dir: string) => void }) {
+  const label = useRef<HTMLSpanElement>(null);
+  const [path, setPath] = useState(folder);
+  useLayoutEffect(() => {
+    const el = label.current!;
+    const ctx = document.createElement('canvas').getContext('2d')!;
+    const style = getComputedStyle(el);
+    ctx.font = `${style.fontSize} ${style.fontFamily}`;
+    const fit = () => {
+      const width = el.getBoundingClientRect().width;
+      setPath(shortPath(folder, text => ctx.measureText(text).width <= width));
+    };
+    fit();
+    const observer = new ResizeObserver(fit);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [folder]);
+  return (
+    <span className="folder-select">
+      <span ref={label} aria-hidden="true">{path}</span>
+      <IconChevron />
+      <select aria-label="Pasta do projeto" title={folder} value={folder} onChange={(e) => onChange(e.target.value)}>
+        {choices.map(r => <option key={r} value={r}>{r}</option>)}
+      </select>
+    </span>
+  );
+}
+
 function App() {
   const [settings, setSettings] = useState<PublicSettings | null>(null);
   // Lido no fim dos pedidos, que podem ter começado antes de as Definições mudarem.
@@ -1406,7 +1448,21 @@ function App() {
   const [adminBusy, setAdminBusy] = useState(false);
   const [projects, setProjects] = useState<Project[]>([]);
   const [projectId, setProjectId] = useState<string | null>(null);
-  const [sessions, setSessions] = useState<Session[]>([]);
+  const [lists, setLists] = useState<ProjectSessions>(() => new Map());
+  const sessions = (projectId && lists.get(projectId)) || [];
+  const [expanded, setExpanded] = useState(() => new Set<string>());
+  const expandedRef = useRef(expanded);
+  expandedRef.current = expanded;
+  const expandedInstance = useRef('');
+  const instanceId = settings?.instanceId;
+  useEffect(() => {
+    if (!expandedInstance.current) return;
+    try {
+      localStorage.setItem('compilot.expanded.' + expandedInstance.current, JSON.stringify([...expanded]));
+    } catch {
+      /* sem armazenamento: vale só nesta sessão */
+    }
+  }, [expanded]);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [draftKey, setDraftKey] = useState(newKey); // conversa nova (ou fork) ainda sem id no hub
   const [loadingHistory, setLoadingHistory] = useState(false);
@@ -1422,10 +1478,11 @@ function App() {
   const [toast, setToastState] = useState<{ text: string; kind: 'error' | 'info' } | null>(null);
   const setToast = useCallback((text: string | null, kind: 'error' | 'info' = 'error') => setToastState(text ? { text, kind } : null), []);
   const note = useCallback((text: string) => setToast(text, 'info'), [setToast]);
-  const [renaming, setRenaming] = useState<{ id: string; title: string } | null>(null); // a conversa cujo nome se está a editar
+  const [renaming, setRenaming] = useState<{ id: string; title: string; side: boolean } | null>(null); // a conversa cujo nome se está a editar
   const [renamingProject, setRenamingProject] = useState<string | null>(null); // id do projeto a renomear
-  const [moveAt, setMoveAt] = useState<{ left: number; top: number } | null>(null); // menu «Mover para…» (posição no ecrã)
+  const [showMove, setShowMove] = useState(false);
   const [dropOn, setDropOn] = useState<string | null>(null); // projeto por baixo de uma conversa arrastada
+  const dragged = useRef<Session | null>(null);
   // Painel dos projetos e conversas: recolhe-se (Ctrl+B) e fica assim entre arranques.
   const [sideOpen, setSideOpen] = useState(() => localStorage.getItem('compilot.side') !== 'closed');
   const setSide = useCallback((open: boolean) => {
@@ -1648,28 +1705,86 @@ function App() {
     if (connected) drain();
   }, [connected]);
 
+  // Cada projeto pode ter consultas em simultâneo. Só a mais recente atualiza a lista.
+  const listRequests = useRef(new Map<string, symbol>());
+  const syncRemoteRef = useRef<(pid: string, ss: Session[]) => void>(() => {});
+  const syncRunningRef = useRef<(pid: string, ss: Session[]) => void>(() => {});
+  const loadSessions = useCallback((pid: string, remoteOnly = false) => {
+    const c = clientRef.current;
+    if (!c || !connectedRef.current) return;
+    if (remoteOnly && listRequests.current.has(pid)) return;
+    const request = Symbol();
+    listRequests.current.set(pid, request);
+    c.call<Session[]>('session.list', { project: pid })
+      .then((ss) => {
+        if (listRequests.current.get(pid) !== request || clientRef.current !== c || !connectedRef.current) return;
+        if (!remoteOnly) setLists(prev => new Map(prev).set(pid, ss ?? []));
+        syncRemoteRef.current(pid, ss ?? []);
+        if (!remoteOnly) syncRunningRef.current(pid, ss ?? []);
+      })
+      .catch(e => {
+        if (!remoteOnly && listRequests.current.get(pid) === request) fail(e);
+      })
+      .finally(() => {
+        if (listRequests.current.get(pid) === request) listRequests.current.delete(pid);
+      });
+  }, [fail]);
+
+  function sessionChanged(pid: string, sid: string, changes: Partial<Session>) {
+    setLists(prev => patchSession(prev, pid, sid, changes));
+    // Uma lista pedida antes da alteração ainda pode trazer o nome ou a memória antigos.
+    if (listRequests.current.has(pid)) loadSessions(pid);
+  }
+
+  function expandProject(pid: string) {
+    if (expandedRef.current.has(pid)) return;
+    setExpanded(ids => withExpanded(ids, pid, true));
+    loadSessions(pid);
+  }
+
   // Projetos, quando a ligação ao hub fica de pé.
   useEffect(() => {
-    if (!client || !link.connected) return;
+    if (!client || !link.connected || !instanceId) return;
+    let stale = false;
     client
       .call<Project[]>('project.list')
       .then((ps) => {
+        if (stale) return;
         const list = ps ?? [];
+        const cur = projectRef.current;
+        const selected = cur && list.some(p => p.id === cur) ? cur : list[0]?.id ?? null;
         setProjects(list);
-        setProjectId((cur) => (cur && list.some((p) => p.id === cur) ? cur : (list[0]?.id ?? null)));
-        saveRemotes(Object.fromEntries(Object.entries(loadRemotes()).filter(([pid]) => list.some((p) => p.id === pid))));
-        // O controlo remoto volta em todos os projetos, não só no que está à vista
-        // (esse trata-o loadSessions).
-        for (const p of list) {
-          if (p.id === projectRef.current) continue;
-          client
-            .call<Session[]>('session.list', { project: p.id })
-            .then((ss) => syncRemoteRef.current(p.id, ss ?? []))
-            .catch(() => {}); // fica para quando se abrir o projeto
+        setProjectId(selected);
+        let open = expandedRef.current;
+        if (expandedInstance.current !== instanceId) {
+          let saved = null;
+          try {
+            saved = localStorage.getItem('compilot.expanded.' + instanceId);
+          } catch {
+            /* sem armazenamento */
+          }
+          expandedInstance.current = instanceId;
+          open = restoreExpanded(saved, list, selected);
+          setExpanded(open);
+          setLists(new Map());
         }
+        if (cur && cur !== selected) {
+          view.current++;
+          setSessionId(null);
+          setDraftKey(newKey());
+          setForkOf(null);
+          setLoadingHistory(false);
+        }
+        saveRemotes(Object.fromEntries(Object.entries(loadRemotes()).filter(([pid]) => list.some((p) => p.id === pid))));
+        // Nos projetos recolhidos também é preciso repor o controlo remoto.
+        for (const p of list) loadSessions(p.id, p.id !== selected && !open.has(p.id));
       })
       .catch(fail);
-  }, [client, link.connected, fail]);
+    return () => {
+      stale = true;
+      listRequests.current.clear();
+    };
+  }, [client, link.connected, instanceId, loadSessions, fail]);
 
   // Fora da memória, o pedido de abrir em «Por rever» caduca: entrar depois
   // pelas Definições abre em «Hoje», como sempre.
@@ -1760,31 +1875,6 @@ function App() {
   const model = options.model || settings?.defaultModel || '';
   const effort = options.effort || settings?.defaultEffort || '';
 
-  // syncRemote é definida mais abaixo e muda a cada render; loadSessions chama a última.
-  const syncRemoteRef = useRef<(pid: string, ss: Session[]) => void>(() => {});
-  const syncRunningRef = useRef<(pid: string, ss: Session[]) => void>(() => {});
-  const loadSessions = useCallback(
-    (pid: string) => {
-      if (!client) return;
-      client
-        .call<Session[]>('session.list', { project: pid })
-        .then((ss) => {
-          if (projectRef.current === pid) setSessions(ss ?? []);
-          syncRemoteRef.current(pid, ss ?? []);
-          syncRunningRef.current(pid, ss ?? []);
-        })
-        .catch(fail);
-    },
-    [client, fail],
-  );
-  const loadSessionsRef = useRef(loadSessions);
-  loadSessionsRef.current = loadSessions;
-
-  useEffect(() => {
-    if (!connected || !projectId) return;
-    loadSessions(projectId);
-  }, [connected, projectId, loadSessions]);
-
   // Acompanha o fim da conversa, a não ser que o utilizador tenha subido.
   useEffect(() => {
     const el = scroller.current;
@@ -1836,10 +1926,8 @@ function App() {
     view.current++;
     stick.current = true;
     const v = view.current;
-    if (pid !== projectId) {
-      setSessions([]);
-      setProjectId(pid);
-    }
+    expandProject(pid);
+    setProjectId(pid);
     setSettingsAt(null);
     setForkOf(null);
     setLoadingHistory(false);
@@ -1888,13 +1976,14 @@ function App() {
   }
 
   async function deleteSession(s: Session) {
-    if (!client || !projectId) return;
+    if (!client) return;
     if (!window.confirm(`Remover a conversa «${s.title || 'Conversa'}»?\n\nÉ apagada do hub e não pode ser recuperada.`)) return;
     try {
       await client.call('session.delete', { session: s.id });
-      setSessions((ss) => ss.filter((x) => x.id !== s.id));
+      setLists(prev => moveInLists(prev, s));
       chats.current.delete(s.id);
-      if (s.id === sessionId) openChat(projectId, null);
+      if (s.id === viewKeyRef.current) openChat(s.project, null);
+      loadSessions(s.project);
     } catch (err) {
       fail(err);
     }
@@ -1907,12 +1996,20 @@ function App() {
       await client.call('project.delete', { project: p.id });
       const rest = projects.filter((x) => x.id !== p.id);
       setProjects(rest);
-      if (p.id === projectId) {
+      listRequests.current.delete(p.id);
+      setLists(prev => {
+        const next = new Map(prev);
+        next.delete(p.id);
+        return next;
+      });
+      setExpanded(ids => withExpanded(ids, p.id, false));
+      if (p.id === projectRef.current) {
         if (rest[0]) openChat(rest[0].id, null);
         else {
           view.current++;
           setProjectId(null);
-          setSessions([]);
+          setForkOf(null);
+          setLoadingHistory(false);
           setSessionId(null);
           setDraftKey(newKey());
         }
@@ -2077,7 +2174,7 @@ function App() {
       // Um agente que ainda apareça a correr foi interrompido com o pedido (só os de
       // segundo plano continuam, e só com o processo vivo do controlo remoto).
       patch((c) => ({ ...c, busy: false, hubSession: null, canInject: false, agents: settleAgents(c.agents, !!c.remoteUrl) }));
-      if (projectRef.current === pid) loadSessions(pid);
+      loadSessions(pid);
       drain();
     };
 
@@ -2257,7 +2354,7 @@ function App() {
       }
       void followRunning(c, s, pid);
     }
-    if (pending) setTimeout(() => projectRef.current === pid && loadSessionsRef.current(pid), 2000);
+    if (pending) setTimeout(() => loadSessions(pid), 2000);
   }
   syncRunningRef.current = syncRunning;
 
@@ -2314,7 +2411,7 @@ function App() {
     } finally {
       following.current.delete(sid);
       patch((ch) => ({ ...ch, busy: false, hubSession: null, canInject: false, agents: settleAgents(ch.agents, !!ch.remoteUrl) }));
-      if (projectRef.current === pid) loadSessions(pid);
+      loadSessions(pid);
       drain();
     }
   }
@@ -2332,7 +2429,8 @@ function App() {
   const reattached = useRef(new Set<string>());
   /** Conversas cujo remote.set ainda não respondeu: o hub pode estar a relançar o processo. */
   const reattaching = useRef(new Set<string>());
-  const [remoteBusy, setRemoteBusy] = useState(false);
+  const [remotePending, setRemotePending] = useState<string | null>(null);
+  const remoteBusy = remotePending !== null && remotePending === sessionId;
   /** Por projeto: quantas vezes já se esperou pelas que o hub ainda não reabriu, e a espera em curso. */
   const lateTries = useRef(new Map<string, number>());
   const lateTimers = useRef(new Map<string, number>());
@@ -2393,7 +2491,7 @@ function App() {
       }
       // Mudaram-lhe o nome no telemóvel ou no claude.ai (o hub já o gravou).
       if (ev?.type === 'system' && ev.subtype === 'session_title_changed') {
-        if (typeof ev.title === 'string' && projectRef.current === pid) setSessions((ss) => ss.map((s) => (s.id === sid ? { ...s, title: ev.title } : s)));
+        if (typeof ev.title === 'string') sessionChanged(pid, sid, { title: ev.title });
         return;
       }
       if (ownTurn()) return;
@@ -2413,7 +2511,7 @@ function App() {
           return { ...ch, msgs, busy: false, remoteTurn: false, hubSession: null, canInject: false, agents: settleAgents(ch.agents, true) };
         });
         answered();
-        if (projectRef.current === pid) loadSessions(pid);
+        loadSessions(pid);
         drain();
       } else {
         applyClaudeEvent(ev, update, agents);
@@ -2448,12 +2546,7 @@ function App() {
         const look = () => {
           lateTimers.current.delete(pid);
           if (clientRef.current !== c || !connectedRef.current) return;
-          c.call<Session[]>('session.list', { project: pid })
-            .then((again) => {
-              if (projectRef.current === pid) setSessions(again ?? []);
-              syncRemoteRef.current(pid, again ?? []);
-            })
-            .catch(() => {});
+          loadSessions(pid);
         };
         lateTimers.current.set(pid, window.setTimeout(look, 5000));
       }
@@ -2489,7 +2582,7 @@ function App() {
     const pid = projectId;
     const on = !!chats.current.get(sid)?.remoteUrl;
     if (on && !window.confirm('Desligar o controlo remoto desta conversa?\n\nO processo no hub termina e a conversa deixa de responder no telemóvel e no claude.ai.')) return;
-    setRemoteBusy(true);
+    setRemotePending(sid);
     try {
       const r = await c.call<{ enabled: boolean; url?: string }>('remote.set', { session: sid, enabled: !on, ...remoteParams(pid) });
       if (!chats.current.has(sid)) chats.current.set(sid, newChat(pid));
@@ -2505,7 +2598,7 @@ function App() {
     } catch (e) {
       fail(e);
     } finally {
-      setRemoteBusy(false);
+      setRemotePending(null);
     }
   }
 
@@ -2525,39 +2618,33 @@ function App() {
       if (s.pending) continue;
       // Um pedido feito pelo link aparece aqui como se tivesse sido feito nesta janela.
       if (s.turn && !following.current.has(s.session) && !skipTurns.current.has(s.turn) && !chats.current.get(s.session)?.busy) {
-        client
-          .call<Session[]>('session.list', { project: s.project })
-          .then((ss) => {
-            if (projectRef.current === s.project) setSessions(ss ?? []);
-            syncRunningRef.current(s.project, ss ?? []);
-          })
-          .catch(() => {});
+        loadSessions(s.project);
       }
     }
-  }, [client, connected, cowork, settings, folders, options, model, effort]);
+  }, [client, connected, cowork, settings, folders, options, model, effort, loadSessions]);
   const sharesOf = (sid: string | null): Share[] => (sid && cowork ? cowork.shares.filter((s) => s.session === sid) : []);
 
-  function startRename(s: Session) {
-    setRenaming({ id: s.id, title: s.title });
+  function startRename(s: Session, side = false) {
+    setRenaming({ id: s.id, title: s.title, side });
   }
   // O menu de mover fecha com um clique fora dele ou com Esc.
   useEffect(() => {
-    if (!moveAt) return;
+    if (!showMove) return;
     const down = (e: MouseEvent) => {
-      if (!(e.target instanceof Element && e.target.closest('.move-wrap'))) setMoveAt(null);
+      if (!(e.target instanceof Element && e.target.closest('.move-wrap'))) setShowMove(false);
     };
-    const key = (e: globalThis.KeyboardEvent) => e.key === 'Escape' && setMoveAt(null);
+    const key = (e: globalThis.KeyboardEvent) => e.key === 'Escape' && setShowMove(false);
     window.addEventListener('mousedown', down);
     window.addEventListener('keydown', key);
     return () => {
       window.removeEventListener('mousedown', down);
       window.removeEventListener('keydown', key);
     };
-  }, [moveAt]);
+  }, [showMove]);
 
   // Ao trocar de conversa, a edição do nome e o menu de mover são abandonados.
   useEffect(() => {
-    setMoveAt(null);
+    setShowMove(false);
     setRenaming(null);
     setShowCowork(false);
   }, [sessionId]);
@@ -2578,40 +2665,43 @@ function App() {
   }
 
   /** Passa uma conversa para outro projeto; se for a aberta, a vista vai com ela. */
-  async function moveSession(sid: string, to: string) {
-    setMoveAt(null);
+  async function moveSession(s: Session, to: string) {
+    setShowMove(false);
     const c = clientRef.current;
-    const from = projectId;
+    const { id: sid, project: from } = s;
     if (!c || !from || to === from) return;
     const ch = chats.current.get(sid);
     if (active(ch)) return fail(new Error('Esta conversa tem um pedido a correr: espera que acabe.'));
     try {
       await c.call('session.move', { session: sid, project: to });
-      if (ch) chats.current.set(sid, { ...ch, project: to });
+      patchChat(sid, chat => ({ ...chat, project: to }));
+      setLists(prev => moveInLists(prev, s, to));
       note(`Conversa movida para «${projects.find((p) => p.id === to)?.name ?? 'outro projeto'}».`);
-      if (sid === sessionId) {
+      if (sid === viewKeyRef.current) {
         // A conversa aberta fica como está (sem recarregar o histórico); só muda o projeto à volta.
-        setSessions([]);
+        setExpanded(ids => withExpanded(ids, to, true));
         setProjectId(to);
-      } else loadSessions(from);
+      }
+      loadSessions(from);
+      loadSessions(to);
     } catch (e) {
       fail(e);
     }
   }
 
   /** Muda o nome da conversa no hub (e no claude.ai, se estiver em controlo remoto). */
-  async function renameSession(sid: string, title: string) {
+  async function renameSession(s: Session, title: string) {
     setRenaming(null);
     const c = clientRef.current;
     const t = title.replace(/\s+/g, ' ').trim();
-    const old = sessions.find((s) => s.id === sid)?.title ?? '';
+    const { id: sid, project: pid, title: old } = s;
     if (!c || !t || t === old) return;
-    setSessions((ss) => ss.map((s) => (s.id === sid ? { ...s, title: t } : s)));
+    setLists(prev => patchSession(prev, pid, sid, { title: t }));
     try {
       const r = await c.call<{ title: string }>('session.rename', { session: sid, title: t });
-      setSessions((ss) => ss.map((s) => (s.id === sid ? { ...s, title: r.title } : s)));
+      sessionChanged(pid, sid, { title: r.title });
     } catch (e) {
-      setSessions((ss) => ss.map((s) => (s.id === sid ? { ...s, title: old } : s)));
+      setLists(prev => patchSession(prev, pid, sid, { title: old }));
       fail(e);
     }
   }
@@ -2637,6 +2727,7 @@ function App() {
     }
   }
   const session = sessions.find((s) => s.id === sessionId) ?? null;
+  const chatTitle = forkOf ? `Fork de «${sessions.find((s) => s.id === forkOf)?.title ?? 'conversa'}» — o próximo pedido cria a cópia` : session ? session.title : current?.title || 'Nova conversa';
   // Memórias que esta conversa lê além da da empresa e da do projeto: as dela, se as mudou, senão as do projeto.
   const memOwn = session && !forkOf ? session.memory_from !== undefined : current?.memoryFrom !== undefined;
   const memLinks = (session && !forkOf ? session.memory_from : current?.memoryFrom) ?? project?.memory_from ?? [];
@@ -2647,7 +2738,7 @@ function App() {
       if (!client) return;
       try {
         const r = await client.call<{ memory_from: string[] | null }>('session.setMemory', { session: session.id, memory_from: links });
-        setSessions((ss) => ss.map((x) => (x.id === session.id ? { ...x, memory_from: r.memory_from ?? undefined } : x)));
+        sessionChanged(session.project, session.id, { memory_from: r.memory_from ?? undefined });
       } catch (err) {
         fail(err);
       }
@@ -2669,7 +2760,7 @@ function App() {
   const active = (c?: Chat) => !!c && (c.busy || c.queue.length > 0);
   const projectActive = (pid: string) => [...chats.current.values()].some((c) => c.project === pid && active(c));
   // As conversas novas só aparecem na lista do hub quando o primeiro pedido acaba.
-  const unlisted = [...chats.current.entries()].filter(([k, c]) => c.project === projectId && active(c) && !sessions.some((s) => s.id === k));
+  const unlisted = unlistedChats(chats.current, lists);
 
   let statusClass = 'off';
   let statusText = 'Desligado';
@@ -2819,6 +2910,15 @@ function App() {
             {projects.map((p) => (
               <div key={p.id} className="project">
                 <div className="row">
+                  <button
+                    className="icon-btn expand"
+                    aria-expanded={expanded.has(p.id)}
+                    aria-label={`${expanded.has(p.id) ? 'Recolher' : 'Expandir'} o projeto ${p.name}`}
+                    title={expanded.has(p.id) ? 'Recolher o projeto' : 'Expandir o projeto'}
+                    onClick={() => expanded.has(p.id) ? setExpanded(ids => withExpanded(ids, p.id, false)) : expandProject(p.id)}
+                  >
+                    <IconChevron />
+                  </button>
                   {renamingProject === p.id ? (
                     <RenameInput className="side-rename" initial={p.name} maxLength={80} label="Nome do projeto" onDone={(n) => void renameProject(p.id, n)} onCancel={() => setRenamingProject(null)} />
                   ) : (
@@ -2826,9 +2926,9 @@ function App() {
                       className={'item project-name' + (p.id === projectId ? ' sel' : '') + (dropOn === p.id ? ' drop' : '')}
                       onClick={() => openChat(p.id, null)}
                       onDoubleClick={() => connected && setRenamingProject(p.id)}
-                      title={p.id === projectId ? 'Duplo clique para mudar o nome' : `Abrir ${p.name}. Arrasta uma conversa para aqui para a mover.`}
+                      title={`Abrir ${p.name}. Duplo clique para mudar o nome. Arrasta uma conversa para aqui para a mover.`}
                       onDragOver={(e) => {
-                        if (p.id === projectId || !e.dataTransfer.types.includes(DRAG_SESSION)) return;
+                        if (!dragged.current || p.id === dragged.current.project || !e.dataTransfer.types.includes(DRAG_SESSION)) return;
                         e.preventDefault();
                         e.dataTransfer.dropEffect = 'move';
                         if (dropOn !== p.id) setDropOn(p.id);
@@ -2836,15 +2936,15 @@ function App() {
                       onDragLeave={() => setDropOn((d) => (d === p.id ? null : d))}
                       onDrop={(e) => {
                         setDropOn(null);
-                        const sid = e.dataTransfer.getData(DRAG_SESSION);
-                        if (sid && p.id !== projectId) {
+                        const s = dragged.current;
+                        if (s && s.id === e.dataTransfer.getData(DRAG_SESSION) && p.id !== s.project) {
                           e.preventDefault();
-                          void moveSession(sid, p.id);
+                          void moveSession(s, p.id);
                         }
                       }}
                     >
-                      {p.name}
-                      {p.id !== projectId && projectActive(p.id) && <span className="running" title="Tem conversas a correr" />}
+                      <span className="title">{p.name}</span>
+                      {(p.id !== projectId || !expanded.has(p.id)) && projectActive(p.id) && <span className="running" title="Tem conversas a correr" />}
                     </button>
                   )}
                   {renamingProject !== p.id && (
@@ -2856,12 +2956,12 @@ function App() {
                     ×
                   </button>
                 </div>
-                {p.id === projectId && (
+                {expanded.has(p.id) && (
                   <div className="sessions">
-                    <button className={'item new' + (sessionId === null && !active(current) ? ' sel' : '')} onClick={() => openChat(p.id, null)}>
+                    <button className={'item new' + (p.id === projectId && sessionId === null && !active(current) ? ' sel' : '')} onClick={() => openChat(p.id, null)}>
                       + Nova conversa
                     </button>
-                    {unlisted.map(([k, c]) => (
+                    {unlisted.get(p.id)?.map(([k, c]) => (
                       <div key={k} className="row">
                         <button className={'item session' + (k === viewKey ? ' sel' : '')} onClick={() => openChat(p.id, k)} title={c.title}>
                           <span className="title">{c.title || 'Conversa nova'}</span>
@@ -2869,18 +2969,26 @@ function App() {
                         </button>
                       </div>
                     ))}
-                    {sessions.map((s) => (
+                    {lists.get(p.id)?.map((s) => renaming?.side && renaming.id === s.id ? (
+                      <div key={s.id} className="row">
+                        <RenameInput className="side-rename" initial={renaming.title} onDone={t => void renameSession(s, t)} onCancel={() => setRenaming(null)} />
+                      </div>
+                    ) : (
                       <div key={s.id} className="row">
                         <button
                           className={'item session' + (s.id === sessionId ? ' sel' : '')}
                           onClick={() => openChat(p.id, s.id)}
                           title={projects.length > 1 ? `${s.title}\n(arrasta para outro projeto para a mover)` : s.title}
-                          draggable={connected && projects.length > 1 && !active(chats.current.get(s.id))}
+                          draggable={connected && projects.length > 1 && !active(chats.current.get(s.id)) && !(chats.current.get(s.id)?.remoteUrl ?? s.remote?.url)}
                           onDragStart={(e) => {
+                            dragged.current = s;
                             e.dataTransfer.setData(DRAG_SESSION, s.id);
                             e.dataTransfer.effectAllowed = 'move';
                           }}
-                          onDragEnd={() => setDropOn(null)}
+                          onDragEnd={() => {
+                            dragged.current = null;
+                            setDropOn(null);
+                          }}
                         >
                           <span className="title">{s.title || 'Conversa'}</span>
                           {s.engine === 'codex' && (
@@ -2899,6 +3007,9 @@ function App() {
                             </span>
                           )}
                           {active(chats.current.get(s.id)) ? <span className="running" title="A correr" /> : <span className="when">{fmtWhen(s.updated)}</span>}
+                        </button>
+                        <button className="del edit" disabled={!connected} onClick={() => startRename(s, true)} title="Mudar o nome da conversa" aria-label={`Mudar o nome da conversa ${s.title || ''}`}>
+                          <IconPencil />
                         </button>
                         <button className="del" disabled={!connected || active(chats.current.get(s.id))} onClick={() => deleteSession(s)} title="Remover a conversa" aria-label={`Remover a conversa ${s.title || ''}`}>
                           ×
@@ -3005,14 +3116,14 @@ function App() {
             <>
           <div className="chat-head">
             {project ? (
-              <>
-                <strong>{project.name}</strong>
+              <div className="chat-line">
+                <strong title={project.name}>{project.name}</strong>
                 {/* As chaves têm de ser diferentes da do AgentsBadge, mais abaixo: com duas iguais o React deixava a caixa presa no ecrã. */}
-                {session && !forkOf && renaming?.id === session.id ? (
-                  <RenameInput key={'nome:' + renaming.id} initial={renaming.title} onDone={(t) => void renameSession(renaming.id, t)} onCancel={() => setRenaming(null)} />
+                {session && !forkOf && renaming?.id === session.id && !renaming.side ? (
+                  <RenameInput key={'nome:' + renaming.id} initial={renaming.title} onDone={(t) => void renameSession(session, t)} onCancel={() => setRenaming(null)} />
                 ) : (
-                  <span className="muted title" onDoubleClick={() => session && !forkOf && connected && startRename(session)}>
-                    {forkOf ? `Fork de «${sessions.find((s) => s.id === forkOf)?.title ?? 'conversa'}» — o próximo pedido cria a cópia` : session ? session.title : current?.title || 'Nova conversa'}
+                  <span className="muted title" title={chatTitle} onDoubleClick={() => session && !forkOf && connected && startRename(session)}>
+                    {chatTitle}
                   </span>
                 )}
                 {session && !forkOf && renaming?.id !== session.id && (
@@ -3023,25 +3134,22 @@ function App() {
                 {session && !forkOf && projects.length > 1 && (
                   <span className="move-wrap">
                     <button
-                      className={'icon-btn' + (moveAt ? ' on' : '')}
-                      onClick={(e) => {
-                        const r = e.currentTarget.getBoundingClientRect();
-                        setMoveAt((m) => (m ? null : { left: r.left, top: r.bottom + 4 }));
-                      }}
+                      className={'icon-btn' + (showMove ? ' on' : '')}
+                      onClick={() => setShowMove(open => !open)}
                       disabled={!connected || busy || !!current?.remoteUrl}
                       title={current?.remoteUrl ? 'Desliga o controlo remoto para mover a conversa' : busy ? 'Espera que o pedido acabe para mover a conversa' : 'Mover a conversa para outro projeto'}
                       aria-label="Mover a conversa para outro projeto"
-                      aria-expanded={!!moveAt}
+                      aria-expanded={showMove}
                     >
                       <IconMove />
                     </button>
-                    {moveAt && (
-                      <div className="menu" role="menu" style={moveAt} onMouseLeave={() => setMoveAt(null)}>
+                    {showMove && (
+                      <div className="menu" role="menu" onMouseLeave={() => setShowMove(false)}>
                         <div className="menu-title">Mover para</div>
                         {projects
                           .filter((p) => p.id !== projectId)
                           .map((p) => (
-                            <button key={p.id} role="menuitem" className="menu-item" onClick={() => void moveSession(session.id, p.id)}>
+                            <button key={p.id} role="menuitem" className="menu-item" onClick={() => void moveSession(session, p.id)}>
                               {p.name}
                             </button>
                           ))}
@@ -3049,33 +3157,31 @@ function App() {
                     )}
                   </span>
                 )}
-                {memEnabled && !forkOf && projects.length > 1 && (
-                  <MemoryLinks projects={projects} projectId={projectId} links={memLinks} own={memOwn} disabled={!!session && !connected} onChange={(l) => void setChatMemory(l)} />
-                )}
                 {engine === 'codex' && (
                   <span className="engine-tag" title="Esta conversa é com o Codex CLI do hub. Não tem controlo remoto, bifurcação nem mensagens a meio do pedido.">
                     Codex
                   </span>
                 )}
                 {session && !forkOf && engine !== 'codex' && (
-                  <button className="link fork" onClick={startFork} disabled={busy} title="Continua esta conversa numa cópia nova; a original fica como está">
-                    fork
+                  <button className="icon-btn fork" onClick={startFork} disabled={busy} aria-label="Bifurcar a conversa" title="Bifurcar a conversa (fork) para continuar numa cópia nova">
+                    <IconFork />
                   </button>
                 )}
                 {session && !forkOf && engine !== 'codex' && (
                   <span className={'remote' + (current?.remoteUrl ? ' on' : '') + (remoteBusy ? ' wait' : '')}>
                     <button
-                      className="pill"
+                      className="icon-btn pill"
+                      aria-label={remoteBusy ? 'A ligar…' : current?.remoteUrl ? 'Desligar o controlo remoto' : 'Ligar o controlo remoto'}
+                      aria-pressed={!!current?.remoteUrl}
                       onClick={() => void toggleRemote()}
-                      disabled={!connected || remoteBusy || (busy && !current?.remoteTurn)}
+                      disabled={!connected || remotePending !== null || (busy && !current?.remoteTurn)}
                       title={
                         current?.remoteUrl
                           ? 'Controlo remoto ligado: esta conversa está aberta na app do Claude e no claude.ai. Carrega para desligar.'
-                          : 'Deixa continuar esta conversa no telemóvel (app do Claude, separador Code) ou no claude.ai, enquanto estiver ligado. O hub mantém um processo do Claude vivo para ela.'
+                          : 'Ligar o controlo remoto para continuar no telemóvel (app do Claude, separador Code) ou no claude.ai. O hub mantém um processo do Claude vivo para esta conversa.'
                       }
                     >
-                      {remoteBusy ? <span className="spin" /> : current?.remoteUrl ? <span className="live" /> : <IconPhone />}
-                      {remoteBusy ? 'A ligar…' : current?.remoteUrl ? 'Remoto ligado' : 'Controlo remoto'}
+                      {remoteBusy ? <span className="spin" /> : <IconPhone />}
                     </button>
                     {current?.remoteUrl && (
                       <>
@@ -3100,39 +3206,38 @@ function App() {
                 {session && !forkOf && connected && cowork && (cowork.enabled || cowork.shares.length > 0) && (
                   <span className={'remote' + (sharesOf(session.id).length ? ' on' : '')}>
                     <button
-                      className="pill"
+                      className="icon-btn pill"
+                      aria-label={coworkLabel(sharesOf(session.id))}
                       onClick={() => setShowCowork(true)}
-                      title={sharesOf(session.id).length ? 'Esta conversa tem um link de coworking em vigor. Carrega para o copiar, ver quem está ligado ou revogar.' : 'Cria um link secreto com password para abrir esta conversa noutro computador ou no telemóvel.'}
+                      title={coworkLabel(sharesOf(session.id)) + (sharesOf(session.id).length ? ' · Carrega para copiar o link, ver quem está ligado ou revogar.' : ' · Cria um link secreto com password para abrir esta conversa noutro computador ou no telemóvel.')}
                     >
-                      {sharesOf(session.id).some((s) => s.guests.length) ? <span className="live" /> : <IconPeople />}
-                      {coworkLabel(sharesOf(session.id))}
+                      <IconPeople />
+                      {sharesOf(session.id).some((s) => s.guests.length) && <span className="live" />}
                     </button>
                   </span>
                 )}
                 <AgentsBadge key={'agentes:' + viewKey} agents={current?.agents ?? NO_AGENTS} />
-              </>
+              </div>
             ) : (
               <span className="muted">Sem projeto escolhido</span>
             )}
-            <div className="spacer" />
             {settings && project && (
-              <span className="folder" title="Pasta principal do projeto nesta máquina: é o ponto de partida do COMPILOT (caminhos relativos, comandos, planos). Não é um limite: ele pode ir a outras pastas.">
-                <span className="muted">Pasta</span>
-                {folderChoices.length > 0 ? (
-                  <select value={folder} onChange={(e) => setFolder(e.target.value)}>
-                    {folderChoices.map((r) => (
-                      <option key={r} value={r}>
-                        {r}
-                      </option>
-                    ))}
-                  </select>
-                ) : (
-                  <span className="muted">nenhuma: o COMPILOT não vê ficheiros</span>
+              <div className="chat-line">
+                <span className="folder" title="Pasta principal do projeto nesta máquina: é o ponto de partida do COMPILOT (caminhos relativos, comandos, planos). Não é um limite: ele pode ir a outras pastas.">
+                  <span className="muted">Pasta</span>
+                  {folderChoices.length > 0 ? (
+                    <FolderSelect folder={folder} choices={folderChoices} onChange={setFolder} />
+                  ) : (
+                    <span className="muted">nenhuma: o COMPILOT não vê ficheiros</span>
+                  )}
+                  <button className="link" onClick={() => void pickFolder()}>
+                    escolher…
+                  </button>
+                </span>
+                {memEnabled && !forkOf && projects.length > 1 && (
+                  <MemoryLinks key={viewKey} projects={projects} projectId={projectId} links={memLinks} own={memOwn} disabled={!!session && !connected} onChange={(l) => void setChatMemory(l)} />
                 )}
-                <button className="link" onClick={() => void pickFolder()}>
-                  {folderChoices.length > 0 ? 'outra…' : 'escolher…'}
-                </button>
-              </span>
+              </div>
             )}
           </div>
 

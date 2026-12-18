@@ -256,6 +256,17 @@ textarea:focus {
 .project-name {
   font-weight: 600;
 }
+.project .expand[aria-expanded='false'] .ico {
+  transform: rotate(-90deg);
+}
+.project .item {
+  align-items: center;
+  gap: 5px;
+}
+.project .item .running,
+.project .item .remote-mark {
+  margin-left: 0;
+}
 .sessions {
   margin: 2px 0 8px 10px;
   border-left: 1px solid var(--line);
@@ -264,8 +275,10 @@ textarea:focus {
 .item.new {
   color: var(--accent);
 }
+.item.project-name .title,
 .item.session .title {
   flex: 1;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -461,14 +474,25 @@ button.icon-btn.on {
 }
 .chat-head {
   display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 10px 18px;
+  flex-direction: column;
+  gap: 4px;
+  padding: 7px 18px;
   border-bottom: 1px solid var(--line);
   white-space: nowrap;
-  overflow: hidden;
 }
-.chat-head > span {
+.chat-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.chat-line > strong {
+  max-width: 30%;
+  margin-right: 4px;
+}
+.chat-line > strong,
+.chat-line > .title {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -495,17 +519,33 @@ button.icon-btn:hover:not(:disabled) {
   background: var(--panel-2);
   border-color: var(--line);
 }
-.chat-head .title {
-  min-width: 0;
+.chat-line > .title,
+.chat-head input.rename {
+  flex: 1;
 }
 .chat-head input.rename {
-  flex: 0 1 360px;
-  min-width: 120px;
+  min-width: 0;
   padding: 3px 8px;
 }
+/* Os menus abrem para a esquerda, mesmo quando os botões ficam junto à margem direita. */
+.chat-line .move-wrap,
+.chat-line .mem-wrap {
+  position: relative;
+}
+.chat-line .menu {
+  position: absolute;
+  left: auto !important;
+  right: 0;
+  top: calc(100% + 4px) !important;
+  width: max-content;
+  overflow-wrap: anywhere;
+}
+.chat-line .menu-item {
+  white-space: normal;
+}
 
-/* Controlo remoto: pílula sempre visível; contorno quando desligado, verde quando ligado. */
-.chat-head > span.remote {
+/* Controlo remoto e coworking ficam verdes quando ligados. */
+.chat-line .remote {
   flex-shrink: 0;
   display: inline-flex;
   align-items: center;
@@ -513,20 +553,7 @@ button.icon-btn:hover:not(:disabled) {
   overflow: visible;
 }
 .remote button.pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  padding: 4px 12px 4px 10px;
-  border-radius: 999px;
-  background: transparent;
-  border: 1px solid var(--line);
-  color: var(--muted);
-  font-size: 12.5px;
-  font-weight: 500;
-}
-.remote button.pill:hover:not(:disabled) {
-  color: var(--text);
-  border-color: var(--accent);
+  position: relative;
 }
 .remote.on button.pill {
   color: #8fe0aa;
@@ -537,8 +564,11 @@ button.icon-btn:hover:not(:disabled) {
   border-color: var(--ok);
 }
 .remote .pill .live {
-  width: 8px;
-  height: 8px;
+  position: absolute;
+  right: -2px;
+  top: -2px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   background: var(--ok);
   animation: pulse 2s ease-out infinite;
@@ -1656,19 +1686,43 @@ button.agents-pill .ag-spin {
 
 .chat-head .folder {
   display: flex;
+  flex: 1;
   align-items: center;
   gap: 6px;
   font-size: 12px;
   min-width: 0;
 }
-.chat-head .folder select {
+.folder-select {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 1;
+  min-width: 0;
+  gap: 4px;
   background: var(--panel-2);
   color: var(--text);
   border: 1px solid var(--line);
   border-radius: 6px;
   padding: 2px 6px;
+}
+.folder-select > span {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+}
+.folder-select:focus-within,
+.folder-select:hover {
+  border-color: var(--accent);
+}
+/* O seletor nativo mantém a navegação por teclado e a lista de caminhos completos. */
+.folder-select select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
   font: inherit;
-  max-width: 340px;
 }
 
 /* ---------------------------------------------------------------- motor da conversa */
@@ -1943,7 +1997,7 @@ button.lock-btn {
   padding: 6px 2px 0;
   font-size: 12px;
 }
-.chat-head > span.mem-wrap {
+.chat-line .mem-wrap {
   display: inline-flex;
   flex-shrink: 0;
   overflow: visible;

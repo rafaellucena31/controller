@@ -1,0 +1,154 @@
+// Package mobilecore embrulha o controller-agent para ser usado por uma app
+// móvel (Flutter) através de uma casca cgo (ver cmd/controller-mobile).
+//
+// É o mesmo agent.Server que a app Electron arranca com --serve: abre um
+// WebSocket local em 127.0.0.1/ui e, quando a interface manda "link.connect",
+// liga-se ao hub pelo relay (ou diretamente). A app Flutter liga-se a esse
+// WebSocket tal como o renderer Electron, falando o mesmo protocolo JSON
+// (ver app/src/renderer/agent.ts). Assim o telemóvel reaproveita toda a cifra
+// (internal/secure) e o multiplexador (internal/link) sem os reescrever.
+//
+// O núcleo não oferece ficheiros ao Claude (Tools vazio): o telemóvel é só o
+// lado da interface. Tudo o que toca em ficheiros, testes ou código corre do
+// lado do hub, como já acontece hoje.
+package mobilecore
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log"
+	"os"
+	"sync"
+
+	"app/internal/agent"
+	"app/internal/hub"
+	"app/internal/relay"
+	"app/internal/secure"
+	"app/internal/tools"
+)
+
+// Config são os dados que a app passa para arrancar o núcleo. Pelo menos um de
+// HubAddr ou RelayURL tem de estar preenchido, e a Password é obrigatória.
+type Config struct {
+	HubAddr  string `json:"hub"`   // host:porta, ligação direta (LAN)
+	RelayURL string `json:"relay"` // wss://... , ligação pelo relay
+
+	RelayRoom  string `json:"relay_room"`
+	RelayToken string `json:"relay_token"`
+	RelayPin   string `json:"relay_pin"`
+
+	Password string `json:"password"` // password do link (deriva a PSK)
+	Instance string `json:"instance"` // código da instância (opcional)
+}
+
+// Core é um núcleo a correr: o WebSocket local e a ligação ao hub.
+type Core struct {
+	cancel context.CancelFunc
+	URL    string // ws://127.0.0.1:porta/ui
+	Token  string
+}
+
+// Start arranca o núcleo: abre o WebSocket local e prepara o alvo do hub. Não
+// liga já ao hub — a interface fá-lo com "link.connect", como no Electron. A
+// app deve ligar-se a URL com "?token="+Token.
+func Start(cfg Config) (*Core, error) {
+	if cfg.Password == "" {
+		return nil, errors.New("falta a password do link")
+	}
+	if cfg.HubAddr == "" && cfg.RelayURL == "" {
+		return nil, errors.New("indica o hub (hub) ou o relay (relay)")
+	}
+	if cfg.Instance != "" && !hub.ValidInstance(cfg.Instance) {
+		return nil, errors.New("instância inválida: 8 a 64 letras, dígitos ou hífenes")
+	}
+
+	ts, err := tools.New(nil, nil) // o telemóvel não oferece ficheiros ao Claude
+	if err != nil {
+		return nil, err
+	}
+	t := agent.Target{
+		HubAddr:  cfg.HubAddr,
+		PSK:      secure.DeriveKey(cfg.Password),
+		Instance: cfg.Instance,
+		Tools:    ts,
+	}
+	if cfg.RelayURL != "" {
+		room := cfg.RelayRoom
+		if room == "" {
+			room = "compilot"
+		}
+		t.Relay = relay.Options{URL: cfg.RelayURL, Room: room, Token: cfg.RelayToken, Pin: cfg.RelayPin}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &agent.Server{
+		Target:          t,
+		Log:             log.New(os.Stderr, "mobilecore ", log.LstdFlags),
+		DefaultExecutor: "claude",
+	}
+	addr, token, err := s.Listen(ctx)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	return &Core{cancel: cancel, URL: "ws://" + addr + "/ui", Token: token}, nil
+}
+
+// Stop desliga o WebSocket local e a ligação ao hub.
+func (c *Core) Stop() {
+	if c != nil && c.cancel != nil {
+		c.cancel()
+		c.cancel = nil
+	}
+}
+
+// Abaixo: uma fachada de strings para a casca cgo. A app móvel chama apenas
+// StartJSON/StopJSON; há sempre no máximo um núcleo a correr.
+
+var (
+	mu      sync.Mutex
+	current *Core
+)
+
+type startResult struct {
+	URL   string `json:"url,omitempty"`
+	Token string `json:"token,omitempty"`
+	Error string `json:"error,omitempty"`
+}
+
+// StartJSON arranca o núcleo a partir de uma Config em JSON e devolve um JSON
+// com {"url","token"} ou {"error"}. Se já houver um núcleo, para-o primeiro.
+func StartJSON(configJSON string) string {
+	mu.Lock()
+	defer mu.Unlock()
+	if current != nil {
+		current.Stop()
+		current = nil
+	}
+	var cfg Config
+	if err := json.Unmarshal([]byte(configJSON), &cfg); err != nil {
+		return result(startResult{Error: "configuração ilegível: " + err.Error()})
+	}
+	c, err := Start(cfg)
+	if err != nil {
+		return result(startResult{Error: err.Error()})
+	}
+	current = c
+	return result(startResult{URL: c.URL, Token: c.Token})
+}
+
+// StopJSON para o núcleo a correr, se houver.
+func StopJSON() {
+	mu.Lock()
+	defer mu.Unlock()
+	if current != nil {
+		current.Stop()
+		current = nil
+	}
+}
+
+func result(r startResult) string {
+	b, _ := json.Marshal(r)
+	return string(b)
+}

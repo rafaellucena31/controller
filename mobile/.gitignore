@@ -1,0 +1,20 @@
+# Flutter / Dart
+.dart_tool/
+.packages
+build/
+.flutter-plugins
+.flutter-plugins-dependencies
+pubspec.lock
+
+# Gerado por `flutter create` (plataformas) — manter fora até decidirmos versioná-las
+/android/
+/ios/
+/linux/
+/macos/
+/windows/
+/web/
+
+# Biblioteca nativa compilada do núcleo Go
+**/jniLibs/
+*.so
+*.a

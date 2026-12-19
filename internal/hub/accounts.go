@@ -153,17 +153,28 @@ func codexHome() string {
 	return filepath.Join(home, ".codex")
 }
 
-// seeCodexThread lê o último rate_limits do registo da conversa do Codex.
-func (a *accounts) seeCodexThread(thread string) {
-	if a == nil || !codexThreadRe.MatchString(thread) {
-		return
+func codexLog(thread string) string {
+	if !codexThreadRe.MatchString(thread) {
+		return ""
 	}
 	files, _ := filepath.Glob(filepath.Join(codexHome(), "sessions", "*", "*", "*", "rollout-*-"+thread+".jsonl"))
 	if len(files) == 0 {
-		return
+		return ""
 	}
 	sort.Strings(files)
-	f, err := os.Open(files[len(files)-1])
+	return files[len(files)-1]
+}
+
+// seeCodexThread lê o último rate_limits do registo da conversa do Codex.
+func (a *accounts) seeCodexThread(thread string) {
+	if a == nil {
+		return
+	}
+	path := codexLog(thread)
+	if path == "" {
+		return
+	}
+	f, err := os.Open(path)
 	if err != nil {
 		return
 	}

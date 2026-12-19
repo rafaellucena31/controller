@@ -16,6 +16,7 @@ import { MemoryLinks, MemoryView, useMemoryReview } from './memory';
 import { PlansView } from './plans';
 import { moveInLists, patchSession, restoreExpanded, shortPath, unlistedChats, withExpanded, type ProjectSessions } from './projects';
 import { playNotifySound } from './sound';
+import { trackUsage, UsageLine, useSessionUsage } from './usage';
 import './styles.css';
 import { FilesButton, FilesPanel } from './files';
 
@@ -1686,6 +1687,7 @@ function App() {
   }, [agent.running, agent.url, agent.token, fail]);
 
   const connected = !!client && link.connected;
+  const usage = useSessionUsage(client, sessionId, connected && !settingsAt);
   const connectedRef = useRef(connected);
   connectedRef.current = connected;
   // Quem espera pela ligação ao hub (os pedidos que continuam lá depois de ela
@@ -2149,9 +2151,9 @@ function App() {
     // O Codex não recebe mensagens a meio do pedido: o que se escrever fica na fila.
     patch((c) => ({ ...c, busy: true, hubSession: from, canInject: !q.workflow && q.engine !== 'codex', msgs:[...c.msgs, shown, { role: 'assistant', parts: [], streaming: true }] }));
 
-    // Conversa com o Copilot como executor: o pedido vira um plano (o COMPILOT
-    // planeia nesta mesma conversa) e segue para o ecrã de planos, para aprovar.
+    const usageTurn = trackUsage(usage.refresh);
     const finish = () => {
+      usageTurn.finish();
       // Um agente que ainda apareça a correr foi interrompido com o pedido (só os de
       // segundo plano continuam, e só com o processo vivo do controlo remoto).
       patch((c) => ({ ...c, busy: false, hubSession: null, canInject: false, agents: settleAgents(c.agents, !!c.remoteUrl) }));
@@ -2159,6 +2161,8 @@ function App() {
       drain();
     };
 
+    // Conversa com o Copilot como executor: o pedido vira um plano (o COMPILOT
+    // planeia nesta mesma conversa) e segue para o ecrã de planos, para aprovar.
     if (q.workflow) {
       const root = q.folder;
       try {
@@ -2168,6 +2172,7 @@ function App() {
           'orch.plan.create',
           { root, project: pid, session: from ?? undefined, request: prompt, model: model || undefined, effort: effort || undefined, executor: 'copilot' },
           (ev) => {
+            usageTurn.event(ev);
             if (ev?.type === 'compilot_session') patch((c) => ({ ...c, hubSession: ev.session_id }));
             else if (ev?.type === 'assistant') {
               for (const b of ev.message?.content ?? []) {
@@ -2222,6 +2227,7 @@ function App() {
     const live = !!chats.current.get(run.key)?.remoteUrl; // em controlo remoto o processo já sobrevive
     const waiting = waitNote(update);
     const onEvent = (ev: any) => {
+      usageTurn.event(ev);
       track.seen = ev?.type === 'compilot_gap' && typeof ev.next === 'number' ? ev.next : track.seen + 1;
       if (ev?.type === 'compilot_session') {
         track.sid = ev.session_id;
@@ -2366,7 +2372,9 @@ function App() {
         return list === ch.agents ? ch : { ...ch, agents: list };
       });
     const track: Track = { sid, turn: info.turn, seen: 0 };
+    const usageTurn = trackUsage(usage.refresh);
     const onEvent = (ev: any) => {
+      usageTurn.event(ev);
       track.seen = ev?.type === 'compilot_gap' && typeof ev.next === 'number' ? ev.next : track.seen + 1;
       if (ev?.type === 'compilot_session') return;
       if (ev?.type === 'compilot_gap') update((m) => appendText(m, '_(o início desta resposta já não está no hub; reabre a conversa no fim para a ver inteira)_\n\n'));
@@ -2390,6 +2398,7 @@ function App() {
       skipTurns.current.add(info.turn);
       update((m) => ({ ...m, streaming: false, note: undefined, error: errText(e) }));
     } finally {
+      usageTurn.finish();
       following.current.delete(sid);
       patch((ch) => ({ ...ch, busy: false, hubSession: null, canInject: false, agents: settleAgents(ch.agents, !!ch.remoteUrl) }));
       loadSessions(pid);
@@ -2463,7 +2472,9 @@ function App() {
       const ch = chats.current.get(sid);
       return !!ch && ch.busy && !ch.remoteTurn;
     };
+    const usageWatch = trackUsage(usage.refresh);
     c.call('remote.watch', { session: sid }, (ev) => {
+      usageWatch.event(ev);
       if (ev?.type === 'compilot_remote') {
         patch((ch) => ({ ...ch, remoteUrl: ev.state === 'on' ? ev.url : undefined }));
         // Já vai um pedido a meio (do telemóvel, ou daqui antes de a ligação cair): o resto aparece aqui.
@@ -3205,7 +3216,7 @@ function App() {
               <span className="muted">Sem projeto escolhido</span>
             )}
             {settings && project && (
-              <div className="chat-line">
+              <div className="chat-line chat-details">
                 <span className="folder" title="Pasta principal do projeto nesta máquina: é o ponto de partida do COMPILOT (caminhos relativos, comandos, planos). Não é um limite: ele pode ir a outras pastas.">
                   <span className="muted">Pasta</span>
                   {folderChoices.length > 0 ? (
@@ -3217,6 +3228,7 @@ function App() {
                     escolher…
                   </button>
                 </span>
+                <UsageLine accounts={usage.accounts ?? review.accounts ?? []} usage={usage.usage} />
                 {memEnabled && !forkOf && projects.length > 1 && (
                   <MemoryLinks key={viewKey} projects={projects} projectId={projectId} links={memLinks} own={memOwn} disabled={!!session && !connected} onChange={(l) => void setChatMemory(l)} />
                 )}

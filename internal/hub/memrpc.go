@@ -96,7 +96,8 @@ func (h *Hub) memScope(inst, project string) (memory.Scope, error) {
 
 func (h *Hub) memInfo(inst string, _ []byte) ([]byte, error) {
 	enabled := h.cfg.Memory != nil && inst != ""
-	return reply(map[string]any{"enabled": enabled, "external": enabled})
+	// A app já faz este pedido ao ligar, mesmo sem memória e sem conversa.
+	return reply(map[string]any{"enabled": enabled, "external": enabled, "accounts": h.chatAccounts()})
 }
 
 func (h *Hub) memList(inst string, data []byte) ([]byte, error) {

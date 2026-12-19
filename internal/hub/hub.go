@@ -85,6 +85,7 @@ type Hub struct {
 	finished    map[string]*turnRun     // sessão -> pedido acabado há pouco, à espera de quem o retome
 	live        map[string]*liveSession // sessão -> processo vivo (controlo remoto)
 	arts        *artifactCache
+	usage       usageCache
 	accounts    *accounts   // o último uso visto das contas do Claude e do Codex
 	extract     *extractor  // a memória automática (memsched.go)
 	conns       *connSyncer // a publicação dos conectores (memsync.go)
@@ -280,6 +281,7 @@ func (h *Hub) ServeConn(c net.Conn) {
 	lc.Handle("session.list", with(h.sessionList))
 	lc.Handle("session.history", with(h.sessionHistory))
 	lc.Handle("session.files", with(h.sessionFiles))
+	lc.Handle("session.usage", with(h.sessionUsage))
 	lc.Handle("session.delete", with(h.sessionDelete))
 	lc.Handle("session.rename", with(h.sessionRename))
 	lc.Handle("session.move", with(h.sessionMove))
@@ -1006,6 +1008,9 @@ func (h *Hub) chat(ctx context.Context, lc *link.Conn, inst string, req ChatRequ
 			sess.changes.claude(ev, false)
 			watch.see(ev)
 			h.accounts.seeClaude(ev)
+			if window := claudeWindow(ev, t.Model); window > 0 {
+				run.window.Store(int64(window))
+			}
 			run.emit(ev)
 		})
 		sess.endCopies()
@@ -1031,7 +1036,7 @@ func (h *Hub) chat(ctx context.Context, lc *link.Conn, inst string, req ChatRequ
 			h.guestWrote(inst, res.SessionID, false)
 		}
 		sess.changes.finish(res.SessionID)
-		if err := h.cfg.Store.TouchSessionPrefixed(res.SessionID, p.ID, req.Prompt, req.TitlePrefix); err != nil {
+		if err := h.cfg.Store.touchClaude(res.SessionID, p.ID, req.Prompt, req.TitlePrefix, int(run.window.Load())); err != nil {
 			h.cfg.Log.Printf("gravar índice: %v", err)
 		} else if newSession && memID != res.SessionID {
 			h.forgetConnector(inst, memID)

@@ -488,6 +488,7 @@ button.icon-btn.on {
   color: #ecd9a4;
 }
 .chat-head {
+  container-type: inline-size;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -500,6 +501,36 @@ button.icon-btn.on {
   align-items: center;
   gap: 6px;
   min-width: 0;
+}
+.chat-usage {
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.chat-usage .warn {
+  color: var(--warn);
+}
+.chat-usage .bad {
+  color: var(--bad);
+}
+.chat-details .folder > .muted {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* Com pouco espaço a linha de uso passa para baixo, sem deslocar os botões. */
+@container (max-width: 750px) {
+  .chat-details {
+    flex-wrap: wrap;
+    row-gap: 2px;
+  }
+  .chat-usage {
+    order: 1;
+    flex-basis: 100%;
+    text-align: right;
+  }
 }
 .chat-line > strong {
   max-width: 30%;

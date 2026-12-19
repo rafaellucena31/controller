@@ -42,6 +42,8 @@ type Session struct {
 	Engine string `json:"engine,omitempty"`
 	// Thread é a conversa no Codex CLI (o id que `codex exec resume` recebe).
 	Thread string `json:"thread,omitempty"`
+	// Última janela anunciada pelo Claude Code. Zero enquanto não se souber.
+	ContextWindow int `json:"context_window,omitempty"`
 	// Remote: o controlo remoto está ligado. No índice diz ao hub que o deve
 	// voltar a ligar quando arranca; em session.list só aparece se estiver mesmo
 	// a correr, com o link.
@@ -436,6 +438,15 @@ func (s *Store) TouchSession(id, project, firstPrompt string) error {
 // sessão nova. Numa sessão que já existe o título fica como está.
 func (s *Store) TouchSessionPrefixed(id, project, firstPrompt, prefix string) error {
 	return s.touch(id, project, firstPrompt, prefix, nil)
+}
+
+// Aproveita a gravação da data no fim do turno, sem escritas adicionais.
+func (s *Store) touchClaude(id, project, prompt, prefix string, window int) error {
+	return s.touch(id, project, prompt, prefix, func(x *Session) {
+		if window > 0 && window != x.ContextWindow {
+			x.ContextWindow = window
+		}
+	})
 }
 
 // TouchCodexSession é TouchSessionPrefixed para uma conversa do Codex: guarda

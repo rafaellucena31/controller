@@ -113,6 +113,7 @@ export interface Session {
   remote?: { url: string; model?: string; effort?: string; mode?: string };
   /** Motor da conversa: ausente = Claude Code, 'codex' = Codex CLI. */
   engine?: string;
+  context_window?: number;
   /** Um pedido desta conversa está a correr no hub e pode ser retomado (chat.attach). */
   running?: { turn: string; prompt: string; started: string; write?: boolean; by?: string };
   /** Memórias ligadas só desta conversa; ausente = as do projeto. */
@@ -205,6 +206,15 @@ export interface AccountUsage {
   status?: string;
   windows: { name: string; used: number; resets_at?: string }[];
   seen: string;
+}
+
+/** Uso atual do contexto e totais da conversa (session.usage). */
+export interface SessionUsage {
+  engine: 'claude' | 'codex';
+  context: { used: number; window: number; compacted: boolean; pre: number; at: string };
+  total: { input: number; output: number; cache_read: number; cache_write: number };
+  compactions: number;
+  accounts: AccountUsage[];
 }
 
 /** Resposta de memory.config.get e memory.config.set. */

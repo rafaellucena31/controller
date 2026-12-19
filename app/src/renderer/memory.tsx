@@ -3,7 +3,7 @@
 // hoje, aprova o que ficou «Por rever», procura, corrige e recupera do lixo.
 // Recarrega ao abrir e depois de cada ação feita aqui (sem stream).
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import type { AgentClient, ExtractInfo, MemEntry, MemNote, MemOrigin, MemProposal, MemScope, MemSessionState, Project, Session } from './agent';
+import type { AccountUsage, AgentClient, ExtractInfo, MemEntry, MemNote, MemOrigin, MemProposal, MemScope, MemSessionState, Project, Session } from './agent';
 import { AccountsBar, BackfillPanel, engineName } from './memauto';
 import { ExternalMemory, ExternalNote, type ExternalSource, Sharing, useRequest } from './memconnectors';
 import { Markdown } from './md';
@@ -160,7 +160,7 @@ const noReview: RefreshReview = () => {};
 
 // A barra e o módulo usam a mesma resposta, mesmo quando só muda o conteúdo.
 export function useMemoryReview(client: AgentClient | null, connected: boolean) {
-  const [info, setInfo] = useState<{ client: AgentClient; enabled: boolean; external?: boolean; refresh: RefreshReview }>();
+  const [info, setInfo] = useState<{ client: AgentClient; enabled: boolean; external?: boolean; accounts?: AccountUsage[]; refresh: RefreshReview }>();
   const [pending, setPending] = useState<MemProposal[]>([]);
   useEffect(() => {
     setInfo(undefined);
@@ -175,13 +175,13 @@ export function useMemoryReview(client: AgentClient | null, connected: boolean) 
         .then(ps => { if (active && request === latest) setPending(ps ?? []); })
         .catch(e => { if (active && request === latest) fail?.(e); });
     };
-    client.call<{ enabled: boolean; external?: boolean }>('memory.info')
-      .then(r => { if (active) setInfo({ client, enabled: !!r?.enabled, external: r?.external === true, refresh }); })
+    client.call<{ enabled: boolean; external?: boolean; accounts?: AccountUsage[] }>('memory.info')
+      .then(r => { if (active) setInfo({ client, enabled: !!r?.enabled, external: r?.external === true, accounts: r?.accounts, refresh }); })
       .catch(() => { if (active) setInfo({ client, enabled: false, refresh: noReview }); });
     return () => { active = false; };
   }, [client, connected]);
   const enabled = connected && info?.client === client ? info.enabled : null;
-  return { enabled, external: enabled && info?.external, pending, refresh: enabled && info ? info.refresh : noReview };
+  return { enabled, accounts: enabled !== null ? info?.accounts : undefined, external: enabled && info?.external, pending, refresh: enabled && info ? info.refresh : noReview };
 }
 
 export function MemoryView(props: {

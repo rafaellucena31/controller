@@ -63,6 +63,7 @@ type turnRun struct {
 	instance string
 	project  string
 	engine   string
+	window   atomic.Int64 // janela do Claude entre o evento result e a gravação no índice
 	prompt   string
 	started  time.Time
 	keep     bool // sobrevive à ligação e pode ser retomado

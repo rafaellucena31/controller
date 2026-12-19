@@ -498,19 +498,20 @@ func (lv *liveSession) event(line []byte) {
 	}
 	lv.mu.Unlock()
 
+	// Quem recebe o resultado já pode consultar a nova janela.
+	if ev.Type == "result" {
+		if err := lv.h.cfg.Store.touchClaude(lv.id, lv.project.ID, "", "", claudeWindow(line, lv.conf.Model)); err != nil {
+			lv.h.cfg.Log.Printf("gravar índice: %v", err)
+		}
+	}
 	if toOwner && o.emit(line) != nil {
 		lv.disown(o) // o COMPILOT foi-se: o turno continua, e o resto vai para quem vigia
 	}
 	for _, w := range ws {
 		w.emit(line)
 	}
-	if ev.Type == "result" {
-		if err := lv.h.cfg.Store.TouchSession(lv.id, lv.project.ID, ""); err != nil {
-			lv.h.cfg.Log.Printf("gravar índice: %v", err)
-		}
-		if toOwner {
-			o.done <- TurnResult{SessionID: lv.id, Text: ev.Result, IsError: ev.IsError}
-		}
+	if ev.Type == "result" && toOwner {
+		o.done <- TurnResult{SessionID: lv.id, Text: ev.Result, IsError: ev.IsError}
 	}
 }
 

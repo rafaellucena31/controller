@@ -651,6 +651,11 @@ func TestCoworkWithRemoteControl(t *testing.T) {
 		t.Fatal(err)
 	}
 	seen.wait(t, "eco: do dono")
+	// O resultado chega ao convidado num evento separado, depois do eco.
+	deadline := time.Now().Add(5 * time.Second)
+	for seen.count(`"type":"result"`) < 2 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
 	if n := seen.count(`"type":"result"`); n != 2 {
 		t.Fatalf("resultados no convidado = %d, queria 2", n)
 	}

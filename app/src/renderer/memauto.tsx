@@ -68,6 +68,12 @@ function seenText(iso: string): { text: string; stale: boolean } {
   return { text: t, stale };
 }
 
+export function accountTitle(a: AccountUsage): string {
+  const seen = seenText(a.seen);
+  const windows = a.windows.map((w) => `${windowLabel(w.name)}: ${Math.round(w.used)}%` + (w.resets_at ? ` (renova ${new Date(w.resets_at).toLocaleString('pt-PT', { weekday: 'short', hour: '2-digit', minute: '2-digit' })})` : ''));
+  return [...windows, `visto às ${seen.text}${seen.stale ? ' (velho)' : ''}`].join('\n');
+}
+
 /** O uso das contas: o último valor visto em cada motor (sem chamadas extra). */
 export function AccountsBar(props: { accounts: AccountUsage[]; codex?: boolean }) {
   const byEngine = new Map(props.accounts.map((a) => [a.engine, a]));
@@ -88,7 +94,7 @@ export function AccountsBar(props: { accounts: AccountUsage[]; codex?: boolean }
           <span
             key={e}
             className={'mem-account' + (a.status === 'rejected' || worst >= 90 ? ' hot' : '')}
-            title={a.windows.map((w) => `${windowLabel(w.name)}: ${Math.round(w.used)}%` + (w.resets_at ? ` (renova ${new Date(w.resets_at).toLocaleString('pt-PT', { weekday: 'short', hour: '2-digit', minute: '2-digit' })})` : '')).join('\n')}
+            title={accountTitle(a)}
           >
             <b>{engineName(e)}</b>
             {a.plan ? ` ${a.plan}` : ''}: {a.status === 'rejected' ? 'esgotada' : a.windows.map((w) => `${Math.round(w.used)}% (${windowLabel(w.name)})`).join(' · ') || '—'}

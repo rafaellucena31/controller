@@ -39,7 +39,19 @@ export const engineName = (e?: string) => (e === 'codex' ? 'Codex' : e === 'clau
 const WINDOWS: Record<string, string> = {
   seven_day: 'semana',
   five_hour: '5 h',
+  seven_day_opus: 'semana, Opus',
+  seven_day_sonnet: 'semana, Sonnet',
+  seven_day_overage_included: 'semana, com o uso extra',
 };
+
+/** O nome de uma janela de uso em português; as que não se conhecem ficam legíveis (sem «_»). */
+function windowLabel(name: string): string {
+  const known = WINDOWS[name];
+  if (known) return known;
+  const min = /^(\d+)_min$/.exec(name);
+  if (min) return `${min[1]} min`;
+  return name.replace(/_/g, ' ');
+}
 
 function seenText(iso: string): { text: string; stale: boolean } {
   const d = new Date(iso);
@@ -76,10 +88,10 @@ export function AccountsBar(props: { accounts: AccountUsage[]; codex?: boolean }
           <span
             key={e}
             className={'mem-account' + (a.status === 'rejected' || worst >= 90 ? ' hot' : '')}
-            title={a.windows.map((w) => `${WINDOWS[w.name] ?? w.name}: ${Math.round(w.used)}%` + (w.resets_at ? ` (renova ${new Date(w.resets_at).toLocaleString('pt-PT', { weekday: 'short', hour: '2-digit', minute: '2-digit' })})` : '')).join('\n')}
+            title={a.windows.map((w) => `${windowLabel(w.name)}: ${Math.round(w.used)}%` + (w.resets_at ? ` (renova ${new Date(w.resets_at).toLocaleString('pt-PT', { weekday: 'short', hour: '2-digit', minute: '2-digit' })})` : '')).join('\n')}
           >
             <b>{engineName(e)}</b>
-            {a.plan ? ` ${a.plan}` : ''}: {a.status === 'rejected' ? 'esgotada' : a.windows.map((w) => `${Math.round(w.used)}% (${WINDOWS[w.name] ?? w.name})`).join(' · ') || '—'}
+            {a.plan ? ` ${a.plan}` : ''}: {a.status === 'rejected' ? 'esgotada' : a.windows.map((w) => `${Math.round(w.used)}% (${windowLabel(w.name)})`).join(' · ') || '—'}
             <span className="muted">
               {' '}
               · visto às {seen.text}

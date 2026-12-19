@@ -89,6 +89,12 @@ input:focus,
 textarea:focus {
   border-color: var(--accent);
 }
+/* Caixas de seleção e botões de opção: sem a largura e o padding das caixas de texto. */
+input[type='checkbox'],
+input[type='radio'] {
+  width: auto;
+  padding: 0;
+}
 
 .muted {
   color: var(--muted);
@@ -267,13 +273,22 @@ textarea:focus {
 .project .item .remote-mark {
   margin-left: 0;
 }
+/* Conversas por baixo do projeto: a linha cai do centro da seta e cada
+   conversa começa na coluna do nome do projeto, por isso fica mais à direita. */
 .sessions {
-  margin: 2px 0 8px 10px;
+  margin: 2px 0 8px 13px;
   border-left: 1px solid var(--line);
-  padding-left: 6px;
+  padding-left: 22px;
 }
 .item.new {
   color: var(--accent);
+}
+/* Seleção: o projeto aberto fica a cinzento e a conversa aberta a azul,
+   para se distinguirem quando estão as duas marcadas. */
+.sessions .item.sel,
+.sessions .item.sel:hover:not(:disabled) {
+  background: rgba(91, 156, 245, 0.18);
+  box-shadow: inset 2px 0 0 var(--accent);
 }
 .item.project-name .title,
 .item.session .title {
@@ -1070,6 +1085,9 @@ button.agents-pill .ag-spin {
   font: inherit;
   font-size: 12.5px;
   max-width: 170px;
+  min-width: 0;
+  flex: 0 1 auto;
+  text-overflow: ellipsis;
   cursor: pointer;
   outline: none;
 }
@@ -1096,6 +1114,7 @@ button.agents-pill .ag-spin {
   font-size: 17px;
   line-height: 1;
   font-weight: 400;
+  flex-shrink: 0;
 }
 .composer .icon:hover:not(:disabled) {
   color: var(--text);
@@ -1432,6 +1451,11 @@ button.agents-pill .ag-spin {
   min-height: 0;
   display: flex;
 }
+/* Sem pastas de projeto: a frase ocupa a largura toda, centrada e com margem. */
+.plans > .empty {
+  flex: 1;
+  padding: 0 32px;
+}
 .plans select,
 .plans textarea {
   background: var(--panel-2);
@@ -1448,7 +1472,8 @@ button.agents-pill .ag-spin {
   font-size: 12.5px;
 }
 .plans-side {
-  width: 270px;
+  /* Encolhe com a janela, para a coluna principal não ficar espremida. */
+  width: clamp(170px, 30%, 270px);
   flex: none;
   border-right: 1px solid var(--line);
   background: var(--panel);
@@ -2030,11 +2055,11 @@ button.mem-chip.on {
 .menu.mem-menu {
   min-width: 230px;
 }
-/* As caixas de seleção não herdam o estilo das caixas de texto (largura 100%, padding). */
-.mem-row input[type='checkbox'],
 .mem-pick-sub {
   padding-left: 22px;
 }
+/* As caixas de seleção não herdam o estilo das caixas de texto (largura 100%, padding). */
+.mem-row input[type='checkbox'],
 .mem-pick input[type='radio'],
 .mem-pick input[type='checkbox'],
 .mem-links input[type='checkbox'] {
@@ -2193,7 +2218,7 @@ label.mem-row:hover {
   min-height: 0;
 }
 .settings-nav {
-  width: 200px;
+  width: clamp(160px, 17vw, 200px);
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
@@ -2450,6 +2475,20 @@ label.mem-row:hover {
   margin: 0;
   font-size: 12px;
   color: var(--muted);
+}
+/* As escolhas do motor com o mesmo aspeto das outras páginas das Definições. */
+.sec-engine select {
+  font: inherit;
+  font-size: 14px;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 7px 10px;
+  outline: none;
+}
+.sec-engine select:focus {
+  border-color: var(--accent);
 }
 .sec-clean {
   padding: 8px 12px;

@@ -177,7 +177,7 @@ class _HomeScreenState extends State<HomeScreen> {
         return Container(
           width: double.infinity,
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-          color: color.withOpacity(0.15),
+          color: color.withValues(alpha: 0.15),
           child: Row(
             children: [
               Icon(Icons.circle, size: 10, color: color),

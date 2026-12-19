@@ -18,3 +18,7 @@ pubspec.lock
 **/jniLibs/
 *.so
 *.a
+
+# IDE
+.idea/
+*.iml

@@ -106,6 +106,10 @@ class Machine {
   /// A última vez que esteve ligada (null enquanto está ligada).
   final DateTime? seen;
 
+  /// Quantos pedidos estão a correr em conversas desta máquina (0 num hub
+  /// que ainda não o diz).
+  final int busy;
+
   const Machine({
     required this.id,
     required this.name,
@@ -116,6 +120,7 @@ class Machine {
     this.online = false,
     this.self = false,
     this.seen,
+    this.busy = 0,
   });
 
   bool get isDesktop => kind != 'mobile';
@@ -134,6 +139,7 @@ class Machine {
       online: j['online'] == true,
       self: j['self'] == true,
       seen: seen != null && seen.year > 2000 ? seen : null,
+      busy: intOf(j['busy']),
     );
   }
 }
@@ -275,6 +281,63 @@ class Session {
         running: running,
         memoryFrom: memoryFrom,
         machine: machine,
+      );
+}
+
+/// Um ficheiro em que as ferramentas mexeram numa conversa (session.files).
+class ConversationFile {
+  final String path;
+
+  /// Onde está: 'hub' (na máquina do hub) ou 'compilot' (na máquina do projeto).
+  final String machine;
+
+  /// O nome dessa máquina na rede.
+  final String host;
+
+  /// created | modified | deleted
+  final String action;
+  final DateTime? first;
+  final DateTime? last;
+
+  /// Quantas vezes foi escrito.
+  final int count;
+
+  /// claude | codex | agent
+  final String engine;
+
+  const ConversationFile({
+    required this.path,
+    this.machine = '',
+    this.host = '',
+    this.action = 'modified',
+    this.first,
+    this.last,
+    this.count = 0,
+    this.engine = '',
+  });
+
+  bool get onHub => machine == 'hub';
+
+  int get _cut {
+    final a = path.lastIndexOf('/'), b = path.lastIndexOf(r'\');
+    return a > b ? a : b;
+  }
+
+  /// O nome do ficheiro, sem a pasta.
+  String get name => _cut < 0 ? path : path.substring(_cut + 1);
+
+  /// A pasta, sem o nome ('' se o caminho não tiver pasta).
+  String get dir => _cut <= 0 ? '' : path.substring(0, _cut);
+
+  factory ConversationFile.fromJson(Json j) => ConversationFile(
+        path: str(j['path']),
+        machine: str(j['machine']),
+        host: str(j['host']),
+        action: const ['created', 'deleted'].contains(j['action']) ? j['action'] as String : 'modified',
+        first: parseTime(j['first']),
+        last: parseTime(j['last']),
+        count: intOf(j['count']),
+        engine: str(j['engine']),
       );
 }
 

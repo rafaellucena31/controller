@@ -17,6 +17,7 @@ import '../theme.dart';
 import '../usage.dart';
 import 'artifact_page.dart';
 import 'composer.dart';
+import 'files_sheet.dart';
 import 'messages.dart';
 
 /// A conversa em ecrã inteiro (telemóvel).
@@ -77,6 +78,7 @@ class ChatView extends StatefulWidget {
 class _ChatViewState extends State<ChatView> {
   int _shown = _page;
   Timer? _usageTimer;
+  Timer? _filesTimer;
   late AppState _app;
 
   @override
@@ -88,6 +90,10 @@ class _ChatViewState extends State<ChatView> {
     });
     // O uso das contas muda sem a conversa mexer: relê-se de minuto a minuto.
     _usageTimer = Timer.periodic(const Duration(seconds: 60), (_) => _app.chats.refreshUsage(widget.chat));
+    // Com um pedido a correr, os ficheiros mexidos vão aparecendo.
+    _filesTimer = Timer.periodic(const Duration(seconds: 5), (_) {
+      if (widget.chat.busy) unawaited(_app.chats.refreshFiles(widget.chat));
+    });
   }
 
   @override
@@ -99,6 +105,7 @@ class _ChatViewState extends State<ChatView> {
   @override
   void dispose() {
     _usageTimer?.cancel();
+    _filesTimer?.cancel();
     _app.chats.hide(widget.chat);
     super.dispose();
   }
@@ -155,6 +162,8 @@ class _ChatViewState extends State<ChatView> {
       case 'cowork':
         final s = _session;
         if (s != null) await showCoworkSheet(context, session: s);
+      case 'files':
+        await showFilesSheet(context, chat);
       case 'fork':
         _fork?.call();
       case 'remote':
@@ -337,6 +346,7 @@ class _Header extends StatelessWidget {
     final guests = shares.fold<int>(0, (n, x) => n + x.guests.length);
     final coworkOn = s != null && app.cowork != null && (app.cowork!.enabled || shares.isNotEmpty);
     final running = chat.agents.runningCount;
+    final files = chat.files?.length ?? 0;
     final title = chat.title.isEmpty ? 'Nova conversa' : chat.title;
 
     return Material(
@@ -376,6 +386,12 @@ class _Header extends StatelessWidget {
               label: Text(running > 0 ? '$running' : '${chat.agents.all.length}',
                   style: TextStyle(color: running > 0 ? p.accent : p.muted)),
             ),
+          if (files > 0)
+            IconButton(
+              tooltip: 'Ficheiros alterados nesta conversa',
+              icon: Badge(label: Text('$files'), child: const Icon(Icons.description_outlined)),
+              onPressed: () => onMenu('files'),
+            ),
           if (coworkOn)
             IconButton(
               tooltip: 'Coworking',
@@ -399,6 +415,7 @@ class _Header extends StatelessWidget {
               const PopupMenuItem(value: 'new', child: Text('Nova conversa')),
               if (s != null) const PopupMenuItem(value: 'rename', child: Text('Renomear')),
               if (app.memoryEnabled) const PopupMenuItem(value: 'memory', child: Text('Memória…')),
+              if (s != null) PopupMenuItem(value: 'files', child: Text(files > 0 ? 'Ficheiros ($files)' : 'Ficheiros')),
               if (coworkOn) const PopupMenuItem(value: 'cowork', child: Text('Coworking')),
               if (s != null && !s.isCodex)
                 PopupMenuItem(value: 'fork', enabled: canFork, child: const Text('Bifurcar')),
@@ -508,7 +525,8 @@ Future<void> showAgentsSheet(BuildContext context, Chat chat) => showModalBottom
             final list = [...chat.agents.all.where((a) => a.running), ...chat.agents.all.where((a) => !a.running)];
             return ListView(
               controller: scroll,
-              padding: const EdgeInsets.fromLTRB(12, 0, 12, 16),
+              // O fim da lista fica acima da barra do sistema.
+              padding: EdgeInsets.fromLTRB(12, 0, 12, 16 + MediaQuery.viewPaddingOf(context).bottom),
               children: [
                 const SectionTitle('Agentes desta conversa'),
                 for (final a in list) AgentCard(key: ValueKey(a.id), agent: a),

@@ -2,7 +2,7 @@
 // são as conversas à vista), a folha para escolher outra, e a linha do
 // cabeçalho da conversa que diz se a máquina dela está ligada.
 //
-//   ● ALS EUPTFWW069  online ▾      <- barra: toca para trocar
+//   ● ALS EUPTFWW069  online  ⇄ ▾   <- barra: toca para trocar; ⇄ volta à anterior
 //   ┌──────────────────────────┐
 //   │ ● ALS EUPTFWW069  online │
 //   │ ○ WS WSPTLWLB4M2W273     │    <- outra instância: a ligação muda
@@ -31,6 +31,75 @@ String machineShareText(Machine m) => switch (m.share) {
       'read' => 'só leitura',
       _ => 'não aceita pedidos de outros dispositivos',
     };
+
+/// «1 pedido a correr», «3 pedidos a correr», ou '' sem nenhum.
+String machineBusyText(Machine m) => switch (m.busy) {
+      <= 0 => '',
+      1 => '1 pedido a correr',
+      _ => '${m.busy} pedidos a correr',
+    };
+
+/// A altura do botão de voltar na barra das máquinas: a barra dá-lhe o espaço
+/// da sua margem, para não crescer.
+const switchBackHeight = 36.0;
+
+/// O botão que volta à máquina em que se estava antes (quem trabalha em duas
+/// alterna entre elas com um toque). Um ponto marca que ela tem pedidos a
+/// correr. Sem máquina anterior não mostra nada.
+class MachineSwitchBack extends StatelessWidget {
+  /// Mostra o nome da máquina ao lado do ícone.
+  final bool withName;
+  const MachineSwitchBack({super.key, this.withName = false});
+
+  @override
+  Widget build(BuildContext context) {
+    final app = AppScope.of(context);
+    final p = Palette.of(context);
+    final prev = app.previousMachine;
+    if (prev == null || app.switching || !app.hub.machines) return const SizedBox.shrink();
+    final busy = machineBusyText(prev);
+    final tip = 'Voltar a ${prev.name}${busy.isEmpty ? '' : ' ($busy)'}';
+    Future<void> go() async {
+      try {
+        await app.selectMachine(prev);
+      } catch (_) {
+        // Sem conseguir voltar a ligar, a app fica no ecrã de ligação.
+      }
+    }
+
+    final icon = Badge(
+      isLabelVisible: busy.isNotEmpty,
+      smallSize: 7,
+      backgroundColor: p.warn,
+      child: Icon(Icons.swap_horiz, size: 20, color: p.muted),
+    );
+    if (!withName) {
+      return IconButton(
+        tooltip: tip,
+        icon: icon,
+        onPressed: go,
+        padding: EdgeInsets.zero,
+        constraints: const BoxConstraints.tightFor(width: 44, height: switchBackHeight),
+        style: IconButton.styleFrom(tapTargetSize: MaterialTapTargetSize.shrinkWrap),
+      );
+    }
+    return Tooltip(
+      message: tip,
+      child: TextButton.icon(
+        onPressed: go,
+        icon: icon,
+        label: Text(prev.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+        style: TextButton.styleFrom(
+          foregroundColor: p.muted,
+          textStyle: Theme.of(context).textTheme.bodySmall?.copyWith(fontSize: 12.5),
+          padding: const EdgeInsets.symmetric(horizontal: 8),
+          minimumSize: const Size(0, 28),
+          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        ),
+      ),
+    );
+  }
+}
 
 /// O ponto do estado de uma máquina: verde ligada, cinzento desligada.
 class MachineDot extends StatelessWidget {
@@ -63,6 +132,7 @@ class MachineBar extends StatelessWidget {
     final p = Palette.of(context);
     if (!app.hub.machines || app.machines == null) return const SizedBox.shrink();
     final m = app.currentMachine;
+    final back = app.previousMachine != null && !app.switching;
     final String name;
     final String status;
     if (app.switching) {
@@ -81,7 +151,10 @@ class MachineBar extends StatelessWidget {
         onTap: app.switching ? null : () => showMachineSheet(context),
         child: Container(
           decoration: BoxDecoration(border: Border(bottom: BorderSide(color: p.line))),
-          padding: const EdgeInsets.fromLTRB(16, 9, 8, 9),
+          // A altura é a do botão de voltar, haja ou não: a barra não cresce
+          // quando ele aparece.
+          padding: const EdgeInsets.fromLTRB(16, 1, 8, 1),
+          constraints: const BoxConstraints(minHeight: switchBackHeight + 3),
           child: Row(children: [
             if (m != null) MachineDot(online: m.online) else Icon(Icons.dns_outlined, size: 15, color: p.muted),
             const SizedBox(width: 10),
@@ -101,8 +174,10 @@ class MachineBar extends StatelessWidget {
                 ],
               ]),
             ),
+            const MachineSwitchBack(),
             const SizedBox(width: 8),
-            Text('Máquinas', style: TextStyle(color: p.muted, fontSize: 12)),
+            // Com o botão de voltar, o espaço é do nome da máquina.
+            if (!back) Text('Máquinas', style: TextStyle(color: p.muted, fontSize: 12)),
             Icon(Icons.expand_more, size: 18, color: p.muted),
           ]),
         ),
@@ -169,6 +244,7 @@ class _MachineSheet extends StatelessWidget {
                   subtitle: Text(
                     [
                       machineStatus(m),
+                      if (m.busy > 0) machineBusyText(m),
                       machineShareText(m),
                       if (m.instance != app.instance) 'outra instância',
                     ].join(' · '),
@@ -260,11 +336,11 @@ class MachineLine extends StatelessWidget {
     return Container(
       width: double.infinity,
       decoration: BoxDecoration(color: p.bg, border: Border(bottom: BorderSide(color: p.line))),
-      padding: const EdgeInsets.fromLTRB(16, 6, 12, 6),
+      padding: const EdgeInsets.fromLTRB(16, 6, 8, 6),
       child: Row(children: [
         lead,
         const SizedBox(width: 8),
-        Flexible(
+        Expanded(
           child: Text.rich(
             TextSpan(children: [
               TextSpan(text: name, style: TextStyle(color: p.text, fontWeight: FontWeight.w600)),
@@ -275,6 +351,8 @@ class MachineLine extends StatelessWidget {
             style: const TextStyle(fontSize: 12.5),
           ),
         ),
+        // Com a lista escondida (ou no telemóvel) é por aqui que se alterna.
+        const MachineSwitchBack(withName: true),
       ]),
     );
   }

@@ -127,7 +127,8 @@ ThemeData buildTheme(Brightness brightness) {
     snackBarTheme: SnackBarThemeData(
       behavior: SnackBarBehavior.floating,
       backgroundColor: p.panel2,
-      contentTextStyle: TextStyle(color: p.text),
+      contentTextStyle: (base.textTheme.bodyMedium ?? const TextStyle()).copyWith(color: p.text),
+      actionTextColor: p.accent,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10), side: BorderSide(color: p.line)),
     ),
     dialogTheme: DialogThemeData(
@@ -142,7 +143,8 @@ ThemeData buildTheme(Brightness brightness) {
     chipTheme: base.chipTheme.copyWith(
       backgroundColor: p.panel2,
       side: BorderSide(color: p.line),
-      labelStyle: TextStyle(color: p.text, fontSize: 12),
+      // Parte do estilo do tema para herdar a família do tipo de letra.
+      labelStyle: (base.textTheme.bodyMedium ?? const TextStyle()).copyWith(color: p.text, fontSize: 12),
     ),
   );
 }

@@ -52,6 +52,16 @@ class SecureStore implements KeyValueStore {
 
 /// Uma ligação guardada: um hub, por onde se chega a ele, e a máquina em que
 /// se ficou da última vez.
+/// Onde se estava numa máquina: o projeto e a conversa aberta ('' = nenhuma).
+class Place {
+  final String project;
+  final String session;
+  const Place({this.project = '', this.session = ''});
+
+  factory Place.fromJson(Json j) => Place(project: str(j['project']), session: str(j['session']));
+  Json toJson() => {'project': project, if (session.isNotEmpty) 'session': session};
+}
+
 class Profile {
   final String id;
   String name;
@@ -69,6 +79,15 @@ class Profile {
   String lastMachine;
   String lastInstance;
 
+  /// A máquina em que se estava antes dessa (e a instância dela), para voltar
+  /// com um toque.
+  String prevMachine;
+  String prevInstance;
+
+  /// Onde se estava em cada máquina, pela chave de [placeKey]: quem trabalha
+  /// em duas empresas volta à conversa que tinha aberta em cada uma.
+  final Map<String, Place> places;
+
   /// Guardar a password e o token no cofre do dispositivo.
   bool remember;
 
@@ -83,8 +102,13 @@ class Profile {
     this.instance = '',
     this.lastMachine = '',
     this.lastInstance = '',
+    this.prevMachine = '',
+    this.prevInstance = '',
+    Map<String, Place>? places,
     this.remember = false,
-  });
+  }) : places = places ?? {};
+
+  static String placeKey(String instance, String machine) => '$instance|$machine';
 
   /// Uma ligação nova: tenta a rede local e, se não der, vai pelo relay.
   factory Profile.create() => Profile(id: _newId(), mode: 'auto');
@@ -105,6 +129,13 @@ class Profile {
         instance: str(j['instance']),
         lastMachine: str(j['last_machine']),
         lastInstance: str(j['last_instance']),
+        prevMachine: str(j['prev_machine']),
+        prevInstance: str(j['prev_instance']),
+        places: {
+          if (j['places'] is Map)
+            for (final e in (j['places'] as Map).entries)
+              if (e.value is Map) '${e.key}': Place.fromJson(asJson(e.value)),
+        },
         remember: j['remember'] == true,
       );
 
@@ -119,6 +150,9 @@ class Profile {
         'instance': instance,
         'last_machine': lastMachine,
         'last_instance': lastInstance,
+        if (prevMachine.isNotEmpty) 'prev_machine': prevMachine,
+        if (prevMachine.isNotEmpty) 'prev_instance': prevInstance,
+        if (places.isNotEmpty) 'places': {for (final e in places.entries) e.key: e.value.toJson()},
         'remember': remember,
       };
 

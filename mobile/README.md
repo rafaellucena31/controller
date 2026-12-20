@@ -15,6 +15,7 @@ Flutter (Dart)  ──ws local──►  núcleo Go (dentro da app)  ──Noise
 | Ligação | Vários perfis; modo **Auto** (tenta o hub na rede local e, se não o alcançar, vai pelo relay), só rede local ou só relay; password só no cofre do sistema e só se pedires; religar sozinha |
 | Máquinas | Os computadores ligados ao hub, com nome e estado; as conversas aparecem separadas por máquina; os pedidos usam os ficheiros dela enquanto estiver online |
 | Conversas | Projetos, conversas, resposta a transmitir, ferramentas e agentes, anexos, fila, mensagens a meio do pedido, parar, bifurcar |
+| Ficheiros | Os ficheiros que a conversa criou, alterou ou apagou, com filtro; tocar num copia o caminho (o conteúdo não se abre: está no computador) |
 | Opções | Modo (bypass, só leitura, plan), motor (Claude ou Codex), modelo e esforço |
 | Uso | Limites das contas e tamanho da conversa |
 | Controlo remoto | Ligar e desligar, abrir no claude.ai, acompanhar o que lá se escreve |
@@ -53,6 +54,29 @@ conversa, se ele estiver ligado ao hub.
 
 O que a máquina aceita escolhe-se nela: Definições → Conversas → «Esta
 máquina» (nada, só leitura, ou leitura e escrita). A omissão é só leitura.
+
+### Trabalhar em duas máquinas ao mesmo tempo
+
+Para quem tem um pedido a correr numa empresa e trabalha noutra entretanto:
+
+```
+● WS WSPTLWLB4M2W273  online   ⇄ ▾      ⇄ volta à máquina anterior (um toque)
+                                         um ponto no ⇄: ela tem pedidos a correr
+┌──────────────────────────────────────┐
+│ Um pedido acabou em «ALS EUPTFWW069». Ir │   o aviso, quando ele acaba
+└──────────────────────────────────────┘
+```
+
+- **Cada máquina lembra-se de onde estavas**: o projeto e a conversa aberta.
+  Ao voltar, reabre-se essa conversa (fica guardado no dispositivo). A app
+  também abre onde estava da última vez.
+- **⇄** alterna com a máquina anterior. Está na barra por cima da lista e na
+  linha da máquina da conversa (para quando a lista está escondida).
+- **O aviso** aparece quando um pedido acaba numa máquina que não é a que
+  estás a ver; «Ir» leva lá. A folha das máquinas diz quantos pedidos cada uma
+  tem a correr. Precisa de um hub que diga os pedidos a correr (`busy`); com um
+  anterior, o resto funciona e só o aviso não aparece.
+- O aviso só aparece com a app aberta (ver «Por fazer» no desenho).
 
 ## Montar o ambiente (Windows)
 

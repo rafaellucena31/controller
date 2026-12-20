@@ -86,6 +86,11 @@ class HubApi {
   Future<SessionUsage> usage(String session) async =>
       SessionUsage.fromJson(await _map('session.usage', {'session': session}));
 
+  /// Os ficheiros que as ferramentas criaram, alteraram ou apagaram nesta
+  /// conversa, os mexidos há menos tempo primeiro.
+  Future<List<ConversationFile>> sessionFiles(String session) async =>
+      listOf(await rpc.call<dynamic>('session.files', {'session': session}), ConversationFile.fromJson);
+
   // --- pedidos ---
 
   /// Envia um pedido. [params] é o ChatRequest do hub; [onChunk] recebe cada

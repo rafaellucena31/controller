@@ -68,6 +68,29 @@ app ◄── 1.º evento: machine {state: online|offline|denied, write} ── 
   hub que aceitaram ser vistas. Escolher uma reabre o núcleo com a instância
   dela (a moldura da app fica; só a lista recomeça).
 
+### Duas máquinas ao mesmo tempo
+
+Uma ligação é de uma só instância, por isso estar em duas empresas é alternar.
+Três coisas tornam isso prático, todas do lado da app menos a última:
+
+```
+perfil.places["instância|máquina"] = {projeto, conversa}   ← a moldura grava ao abrir/fechar
+selectMachine(m) ──► reopen = conversa guardada ──► a moldura reabre-a quando a lista chega
+machine.watch {all} ──► busy por máquina ──► desceu numa que não está à vista ⇒ aviso «Ir»
+```
+
+- **Sítio por máquina** (`Profile.places`): enquanto há uma conversa por
+  reabrir (`AppState.reopen`), nada se grava, porque o ecrã ainda mostra o que
+  era da máquina anterior. Uma conversa ou um projeto que já não existam dão
+  uma máquina sem conversa aberta.
+- **Máquina anterior** (`Profile.prevMachine`): o botão ⇄ chama o mesmo
+  `selectMachine`.
+- **`busy`** é o hub que conta (`machineBusy` em `internal/hub/machines.go`):
+  os pedidos a correr nas conversas de cada máquina, também as de outras
+  instâncias que aceitaram ser vistas. A conta fica na app de uma instância
+  para a outra, e é a descida que dá o aviso. Um pedido feito na própria app
+  já dá o seu aviso (com o nome da conversa), e esse não se repete.
+
 ## Rede local primeiro, relay depois
 
 Um perfil em modo **Auto** tem as duas rotas. O núcleo tenta o hub diretamente
@@ -132,7 +155,9 @@ O núcleo corre sem ferramentas (`tools.New(nil, nil)`), como o `--serve` sem
 
 - **iOS**: falta compilar o núcleo como `.a` e ligá-lo no Xcode (precisa de um Mac).
 - **Avisos com a app fechada**: o sistema suspende a app em segundo plano; para
-  avisar do fim de um pedido nesse caso é preciso um serviço em primeiro plano
-  ou *push* a partir do hub.
+  avisar do fim de um pedido nesse caso (na máquina à vista ou noutra) é
+  preciso um serviço em primeiro plano ou *push* a partir do hub.
+- **Abrir um ficheiro alterado**: a lista de ficheiros da conversa só mostra os
+  caminhos; ver o conteúdo pede lê-lo pela máquina (ela tem de estar online).
 - **Artefactos como página**: a app mostra os ficheiros da cópia; correr a
   página sem rede, como na secretária, pede uma WebView isolada.

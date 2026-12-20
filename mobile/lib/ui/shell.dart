@@ -12,12 +12,17 @@
 // No tablet, um botão no cabeçalho da conversa esconde a lista (a conversa
 // fica com o ecrã todo) e volta a mostrá-la. Sem conversa aberta a lista
 // aparece sempre: é por ela que se escolhe uma.
+//
+// Várias máquinas (duas empresas, por exemplo): ao trocar de máquina reabre-se
+// a conversa que lá estava aberta, e um pedido que acabe numa máquina que não
+// está à vista dá um aviso com um botão para lá ir.
 
 import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../api/models.dart';
 import '../state/app_state.dart';
 import '../state/chat_store.dart';
 import 'chat/chat_view.dart';
@@ -40,6 +45,12 @@ class _ShellState extends State<Shell> {
   Chat? _chat;
   AppState? _app;
 
+  /// Há uma conversa por reabrir já marcada para o fim deste desenho.
+  bool _reopening = false;
+
+  /// Quando acabou o último pedido feito aqui em cada máquina.
+  final Map<String, DateTime> _turnDone = {};
+
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
@@ -47,31 +58,126 @@ class _ShellState extends State<Shell> {
     if (_app != app) {
       _app = app;
       app.chats.onTurnDone = _onTurnDone;
+      app.onMachineDone = _onMachineDone;
     }
   }
 
   @override
   void dispose() {
     if (_app?.chats.onTurnDone == _onTurnDone) _app?.chats.onTurnDone = null;
+    if (_app?.onMachineDone == _onMachineDone) _app?.onMachineDone = null;
     super.dispose();
+  }
+
+  /// A conversa é de uma máquina que não é a que se está a ver.
+  bool _elsewhere(Chat chat) {
+    final app = _app!;
+    return app.byMachine && chat.machine.isNotEmpty && chat.machine != app.machineId;
   }
 
   /// Um pedido acabou: vibra e, se a conversa não estiver à vista, avisa.
   void _onTurnDone(Chat chat, bool ok) {
     if (!mounted || !(_app?.settings.notify ?? false)) return;
+    final app = _app!;
     HapticFeedback.mediumImpact();
+    final away = _elsewhere(chat);
+    if (away) _turnDone[chat.machine] = DateTime.now();
     final visible = _tab == 0 && _chat == chat;
     if (visible) return;
     final title = chat.title.isEmpty ? 'conversa' : '«${chat.title}»';
+    final where = !away
+        ? ''
+        : ' (${chat.machine == hubMachine ? 'Hub' : app.machine(chat.machine)?.name ?? 'outra máquina'})';
     ScaffoldMessenger.maybeOf(context)
       ?..hideCurrentSnackBar()
       ..showSnackBar(SnackBar(
-        content: Text(ok ? 'Pedido concluído em $title.' : 'O pedido em $title acabou com erro.'),
-        action: SnackBarAction(label: 'Abrir', onPressed: () => _open(chat)),
+        persist: false, // com um botão, o aviso ficaria até alguém o fechar
+        content: Text(ok ? 'Pedido concluído em $title$where.' : 'O pedido em $title$where acabou com erro.'),
+        action: SnackBarAction(label: 'Abrir', onPressed: () => _openThere(chat)),
       ));
   }
 
+  /// Um pedido acabou numa máquina que não está à vista (noutra empresa, por
+  /// exemplo): avisa, com um botão para lá ir.
+  void _onMachineDone(Machine m) {
+    if (!mounted || !(_app?.settings.notify ?? false)) return;
+    final app = _app!;
+    // Um pedido feito aqui já deu o seu aviso, com o nome da conversa.
+    final mine = _turnDone[m.id];
+    if (m.instance == app.instance && mine != null && DateTime.now().difference(mine).inSeconds < 15) return;
+    HapticFeedback.mediumImpact();
+    final left = m.busy <= 0 ? '' : ' Ainda tem ${m.busy} a correr.';
+    ScaffoldMessenger.maybeOf(context)
+      ?..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(
+        duration: const Duration(seconds: 8),
+        persist: false,
+        content: Text('Um pedido acabou em «${m.name}».$left'),
+        action: SnackBarAction(label: 'Ir', onPressed: () => _goTo(m)),
+      ));
+  }
+
+  /// Passa a ver uma máquina; a conversa que lá estava aberta reabre-se.
+  Future<void> _goTo(Machine m) async {
+    final app = _app!;
+    try {
+      await app.selectMachine(m);
+    } catch (e) {
+      if (mounted) showError(context, e);
+      return;
+    }
+    if (mounted && _tab != 0) setState(() => _tab = 0);
+  }
+
+  /// Abre uma conversa que pode ser de outra máquina: passa primeiro a ver
+  /// essa máquina (e o projeto da conversa), para a lista condizer.
+  Future<void> _openThere(Chat chat) async {
+    final app = _app!;
+    if (_elsewhere(chat)) {
+      final m = app.machine(chat.machine);
+      if (m != null || chat.machine == hubMachine) {
+        await app.selectMachine(m);
+        app.reopen = null; // abre-se esta, não a que lá estava aberta
+      }
+    }
+    if (!mounted || app.chats.byKey(chat.key) != chat) return;
+    if (app.project(chat.project) != null) app.selectProject(chat.project);
+    _open(chat);
+  }
+
+  /// Depois de trocar de máquina: reabre a conversa que lá estava aberta, ou
+  /// fecha a que cá estava (era da outra máquina).
+  void _reopen(AppState app) {
+    final want = app.reopen;
+    if (want == null || app.switching || _reopening) return;
+    Chat? chat;
+    if (want.isNotEmpty) {
+      final s = app.session(want);
+      if (s == null) return; // as conversas dela ainda não chegaram
+      chat = app.chats.forSession(s);
+    }
+    _reopening = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _reopening = false;
+      if (!mounted || app.reopen != want) return;
+      app.reopen = null;
+      if (chat != null) {
+        _open(chat);
+      } else {
+        _dismissChat();
+      }
+    });
+  }
+
+  /// Deixa de ter uma conversa aberta (no telemóvel, sai do ecrã dela).
+  void _dismissChat() {
+    if (!isWide(context)) Navigator.of(context).popUntil((r) => r.isFirst);
+    if (_chat != null) setState(() => _chat = null);
+  }
+
   void _open(Chat chat) {
+    // Quem escolhe uma conversa já não quer a que estava por reabrir.
+    _app?.reopen = null;
     final wide = isWide(context);
     setState(() {
       _tab = 0;
@@ -101,6 +207,9 @@ class _ShellState extends State<Shell> {
     final wide = isWide(context);
     // Uma conversa apagada (ou de um projeto apagado) deixa de estar selecionada.
     if (_chat != null && app.chats.byKey(_chat!.key) != _chat) _chat = null;
+    _reopen(app);
+    // Cada máquina lembra-se de onde se estava nela.
+    if (app.connected) app.notePlace(_chat == null || _chat!.isNew ? '' : _chat!.key);
 
     final guests = app.cowork?.shares.fold<int>(0, (n, s) => n + s.guests.length) ?? 0;
     final dests = [

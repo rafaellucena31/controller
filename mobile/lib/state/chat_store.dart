@@ -93,6 +93,11 @@ class Chat extends ChangeNotifier {
   final AgentBook agents = AgentBook();
   SessionUsage? usage;
 
+  /// Os ficheiros em que esta conversa mexeu; null = ainda não se perguntou
+  /// ao hub (ou ele não soube dizer).
+  List<ConversationFile>? files;
+  bool _filesBusy = false;
+
   /// Mensagens a meio escritas aqui cujo eco ainda não chegou.
   int _ownInjects = 0;
 
@@ -244,6 +249,7 @@ class ChatStore {
       unawaited(loadHistory(chat));
     }
     unawaited(refreshUsage(chat));
+    unawaited(refreshFiles(chat));
   }
 
   Future<void> loadHistory(Chat chat) async {
@@ -275,6 +281,26 @@ class ChatStore {
       chat.touch();
     } catch (_) {
       // Fica a última leitura.
+    }
+  }
+
+  /// Relê do hub os ficheiros em que a conversa mexeu.
+  Future<void> refreshFiles(Chat chat) async {
+    if (chat.isNew || !app.connected || chat._filesBusy) return;
+    chat._filesBusy = true;
+    try {
+      final list = await _api.sessionFiles(chat.key);
+      final old = chat.files;
+      final same = old != null &&
+          old.length == list.length &&
+          Iterable<int>.generate(list.length).every((i) =>
+              old[i].path == list[i].path && old[i].action == list[i].action && old[i].count == list[i].count);
+      chat.files = list;
+      if (!same) chat.touch();
+    } catch (_) {
+      // Fica a última leitura (um hub anterior pode não ter o método).
+    } finally {
+      chat._filesBusy = false;
     }
   }
 
@@ -312,10 +338,24 @@ class ChatStore {
 
   /// Chegou a lista de conversas de um projeto: acerta títulos e motores e,
   /// para as conversas no ecrã, acompanha o que estiver a correr.
+  /// A lista das máquinas chegou (ou mudou). Uma conversa aberta antes disso
+  /// ainda não sabia de que máquina é, e os pedidos dela iam sem máquina.
+  void onMachines() {
+    if (!app.byMachine) return;
+    for (final c in _chats.values) {
+      if (c.machine.isNotEmpty) continue;
+      final s = c.isNew ? null : app.session(c.key);
+      if (s == null && !c.isNew) continue; // as conversas dela ainda não chegaram
+      c.machine = s == null ? app.machineId : app.machineOf(s);
+      c.touch();
+    }
+  }
+
   void onSessions(String project, List<Session> list) {
     for (final s in list) {
       final c = _chats[s.id];
       if (c == null) continue;
+      if (c.machine.isEmpty && app.byMachine) c.machine = app.machineOf(s);
       if (!c.busy && c.title != s.title) c.setTitle(s.title);
       if (s.engine.isNotEmpty) c.engine = 'codex';
       if (_shown.contains(c)) {
@@ -507,6 +547,7 @@ class ChatStore {
     onTurnDone?.call(chat, ok);
     unawaited(app.refreshSessions(chat.project, quiet: true));
     unawaited(refreshUsage(chat));
+    unawaited(refreshFiles(chat));
     unawaited(app.refreshReviewCount());
     drain();
   }

@@ -74,6 +74,19 @@ class AppState extends ChangeNotifier {
   /// A trocar de instância para chegar a uma máquina: a moldura fica.
   bool switching = false;
 
+  /// A conversa a reabrir depois de trocar de máquina: null = nada à espera,
+  /// '' = nenhuma (a que estiver aberta fecha), senão o id dela. Quem a abre
+  /// é a moldura, que depois põe isto a null.
+  String? reopen;
+  String _reopenProject = '';
+
+  /// Um pedido acabou numa máquina que não é a que se está a ver.
+  void Function(Machine m)? onMachineDone;
+
+  /// Os pedidos a correr vistos da última vez em cada máquina. Fica de uma
+  /// instância para a outra: é ao trocar que mais interessa.
+  final Map<String, int> _busy = {};
+
   /// O ecrã de ligação já tentou ligar sozinho. É uma vez por arranque da app:
   /// quem volta a esse ecrã («Mudar de ligação») quer escolher, não ser religado.
   bool autoConnectTried = false;
@@ -149,6 +162,55 @@ class AppState extends ChangeNotifier {
     return own.length == 1 ? own.first.id : hubMachine;
   }
 
+  /// A máquina em que se estava antes desta, se o hub ainda a conhece.
+  Machine? get previousMachine {
+    final p = profile;
+    if (p == null || p.prevMachine.isEmpty || p.prevMachine == hubMachine) return null;
+    if (p.prevMachine == machineId && p.prevInstance == _instance) return null;
+    for (final m in machines ?? const <Machine>[]) {
+      if (m.isDesktop && m.id == p.prevMachine && m.instance == p.prevInstance) return m;
+    }
+    return null;
+  }
+
+  /// Guarda onde se está na máquina escolhida: o projeto à vista e a conversa
+  /// aberta ('' = nenhuma). Enquanto há uma conversa por reabrir não guarda
+  /// nada: o ecrã ainda mostra o que era da máquina anterior.
+  void notePlace(String session) {
+    final p = profile;
+    if (p == null || switching || reopen != null || machineId.isEmpty || currentProject.isEmpty) return;
+    final key = Profile.placeKey(_instance, machineId);
+    final old = p.places[key];
+    if (old != null && old.project == currentProject && old.session == session) return;
+    p.places[key] = Place(project: currentProject, session: session);
+    unawaited(settings.save().catchError((_) {}));
+  }
+
+  /// Vai para o projeto guardado, se ainda existir.
+  void _restoreProject() {
+    final want = _reopenProject;
+    if (want.isEmpty || projects.isEmpty) return;
+    _reopenProject = '';
+    if (project(want) != null) {
+      currentProject = want;
+    } else if (reopen != null) {
+      reopen = ''; // o projeto desapareceu, e a conversa com ele
+    }
+  }
+
+  /// Avisa de pedidos que acabaram noutras máquinas: a conta de uma delas
+  /// desceu desde a última lista.
+  void _noteBusy(List<Machine> list) {
+    for (final m in list) {
+      if (!m.isDesktop) continue;
+      final key = Profile.placeKey(m.instance, m.id);
+      final before = _busy[key] ?? 0;
+      _busy[key] = m.busy;
+      final here = m.id == machineId && m.instance == _instance;
+      if (m.busy < before && !here) onMachineDone?.call(m);
+    }
+  }
+
   void _setMachines(List<Machine> list) {
     machines = list;
     // Sem escolha (ou com uma máquina que já não existe): a única máquina da
@@ -160,7 +222,9 @@ class AppState extends ChangeNotifier {
           : own.where((m) => m.online).firstOrNull ?? own.firstOrNull;
       machineId = pick?.id ?? hubMachine;
     }
+    chats.onMachines();
     notifyListeners();
+    _noteBusy(list);
   }
 
   /// Passa a ver as conversas de uma máquina (null = as que são só do hub). Se
@@ -170,23 +234,51 @@ class AppState extends ChangeNotifier {
     if (p == null) return;
     final id = m?.id ?? hubMachine;
     final inst = m?.instance ?? p.instance.trim();
+    if (id == machineId && inst == _instance) return;
+    if (machineId.isNotEmpty) {
+      p
+        ..prevMachine = machineId
+        ..prevInstance = _instance;
+    }
     p
       ..lastMachine = id
       ..lastInstance = inst;
-    unawaited(settings.save());
+    // Cada máquina volta a onde se estava nela.
+    final place = p.places[Profile.placeKey(inst, id)] ?? const Place();
+    reopen = place.session;
+    _reopenProject = place.project;
+    unawaited(settings.save().catchError((_) {}));
     if (inst == _instance) {
       machineId = id;
+      final before = currentProject;
+      _restoreProject();
       notifyListeners();
+      if (currentProject != before) unawaited(refreshSessions(currentProject, quiet: true));
+      _checkReopen();
       return;
     }
     switching = true;
     notifyListeners();
     try {
       await open(p, password: _password, relayToken: _relayToken);
+    } catch (_) {
+      reopen = null;
+      _reopenProject = '';
+      rethrow;
     } finally {
       switching = false;
       notifyListeners();
     }
+  }
+
+  /// A conversa a reabrir já não existe (as conversas do projeto dela já
+  /// chegaram e ela não está lá): fica sem nenhuma aberta.
+  void _checkReopen() {
+    final want = reopen;
+    if (want == null || want.isEmpty || session(want) != null) return;
+    if (_reopenProject.isNotEmpty || !sessions.containsKey(currentProject)) return; // ainda não se sabe
+    reopen = '';
+    notifyListeners();
   }
 
   Future<void> forgetMachine(Machine m) async {
@@ -224,6 +316,14 @@ class AppState extends ChangeNotifier {
     _relayToken = relayToken;
     _instance = p.startInstance;
     machineId = p.lastMachine;
+    if (!switching) {
+      // Ao abrir a app volta-se a onde se estava nessa máquina: o projeto e a
+      // conversa que estava aberta.
+      final place = p.places[Profile.placeKey(_instance, machineId)] ?? const Place();
+      _reopenProject = place.project;
+      reopen = place.session.isEmpty ? null : place.session;
+      if (shellKey != p.id) _busy.clear();
+    }
     shellKey = p.id;
     core.onEvent = _onEvent;
     core.onClose = _onCoreClosed;
@@ -283,6 +383,10 @@ class AppState extends ChangeNotifier {
     _password = _relayToken = '';
     core.close();
     link = const LinkStatus();
+    if (!switching) {
+      reopen = null;
+      _reopenProject = '';
+    }
     _reset();
     notifyListeners();
   }
@@ -315,6 +419,8 @@ class AppState extends ChangeNotifier {
     api = null;
     profile = null;
     link = const LinkStatus();
+    reopen = null;
+    _reopenProject = '';
     _reset();
     notifyListeners();
   }
@@ -339,7 +445,7 @@ class AppState extends ChangeNotifier {
       if (known != null) {
         machines = [
           for (final m in known)
-            Machine(id: m.id, name: m.name, host: m.host, kind: m.kind, share: m.share, instance: m.instance, self: m.self, seen: m.seen)
+            Machine(id: m.id, name: m.name, host: m.host, kind: m.kind, share: m.share, instance: m.instance, self: m.self, seen: m.seen, busy: m.busy)
         ];
       }
     }
@@ -470,6 +576,7 @@ class AppState extends ChangeNotifier {
     final list = await a.projects();
     if (api != a) return;
     projects = list;
+    _restoreProject();
     if (project(currentProject) == null) currentProject = list.isEmpty ? '' : list.first.id;
     sessions.removeWhere((id, _) => project(id) == null);
     notifyListeners();
@@ -490,6 +597,7 @@ class AppState extends ChangeNotifier {
       sessions[projectId] = list;
       notifyListeners();
       chats.onSessions(projectId, list);
+      _checkReopen();
     } catch (e) {
       if (!quiet) rethrow;
     }

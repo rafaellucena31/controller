@@ -8,6 +8,12 @@
 //   ├──────────────┤  em ecrã    │    │         │              │
 //   │ barra de nav │  inteiro    └────┴─────────┴──────────────┘
 //   └──────────────┘
+//
+// No tablet, um botão no cabeçalho da conversa esconde a lista (a conversa
+// fica com o ecrã todo) e volta a mostrá-la. Sem conversa aberta a lista
+// aparece sempre: é por ela que se escolhe uma.
+
+import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -83,6 +89,12 @@ class _ShellState extends State<Shell> {
 
   void _closeChat() => setState(() => _chat = null);
 
+  void _toggleList() {
+    final s = AppScope.read(context).settings;
+    setState(() => s.listHidden = !s.listHidden);
+    unawaited(s.save().catchError((_) {}));
+  }
+
   @override
   Widget build(BuildContext context) {
     final app = AppScope.of(context);
@@ -100,16 +112,31 @@ class _ShellState extends State<Shell> {
 
     Widget icon(IconData i, int badge) => badge > 0 ? Badge(label: Text('$badge'), child: Icon(i)) : Icon(i);
 
+    // A lista só se esconde com uma conversa aberta.
+    final listHidden = wide && _chat != null && app.settings.listHidden;
+
     final body = switch (_tab) {
       0 => wide
           ? Row(children: [
-              SizedBox(width: 340, child: ConversationList(selected: _chat, onOpen: _open)),
-              const VerticalDivider(width: 1),
+              // Escondida, a lista continua montada (não perde a pesquisa nem
+              // a posição), só não ocupa espaço.
+              Offstage(
+                offstage: listHidden,
+                child: SizedBox(width: 340, child: ConversationList(selected: _chat, onOpen: _open)),
+              ),
+              if (!listHidden) const VerticalDivider(width: 1),
               Expanded(
                 child: _chat == null
                     ? const EmptyState(
                         icon: Icons.forum_outlined, text: 'Escolhe uma conversa, ou começa uma nova.')
-                    : ChatView(key: ObjectKey(_chat), chat: _chat!, onOpen: _open, onClose: _closeChat),
+                    : ChatView(
+                        key: ObjectKey(_chat),
+                        chat: _chat!,
+                        onOpen: _open,
+                        onClose: _closeChat,
+                        listHidden: listHidden,
+                        onToggleList: _toggleList,
+                      ),
               ),
             ])
           : ConversationList(selected: null, onOpen: _open),

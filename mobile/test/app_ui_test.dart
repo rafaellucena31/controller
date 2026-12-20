@@ -2,6 +2,7 @@
 // disposições (telemóvel e tablet). Com COMPILOT_SHOTS=1 grava capturas em
 // build/shots (correr com `flutter test --update-goldens test/app_ui_test.dart`).
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:compilot_mobile/state/app_state.dart';
@@ -74,6 +75,47 @@ void main() {
     await app.close(); // para o temporizador das conversas, que o teste não deixa pendente
   });
 
+  testWidgets('alterar uma ligação: token e password em branco mantêm os guardados', (tester) async {
+    setSurface(tester, tablet);
+    final secrets = MemoryStore();
+    final settings = AppSettings(prefs: MemoryStore(), secrets: secrets)..autoConnect = false;
+    final prof = Profile(id: 'p1', mode: 'auto', hubAddr: 'hub.local:5600', relayUrl: 'wss://antigo.exemplo:8443')
+      ..remember = true;
+    await tester.runAsync(() => settings.putProfile(prof, password: 'segredo', relayToken: 'tok-antigo'));
+    final app = AppState(settings: settings, startCore: (_) async => FakeHub());
+    await tester.pumpWidget(host(app, const ConnectScreen()));
+    await settle(tester);
+
+    Future<void> edit() async {
+      await tester.tap(find.byTooltip('Opções'));
+      await settle(tester);
+      await tester.tap(find.text('Alterar'));
+      await settle(tester);
+    }
+
+    // Só muda o endereço do relay: os dois segredos ficam como estavam.
+    await edit();
+    await tester.enterText(find.widgetWithText(TextField, 'Relay'), 'wss://novo.exemplo:8443');
+    await tester.ensureVisible(find.text('Guardar'));
+    await tester.tap(find.text('Guardar'));
+    await tester.runAsync(() => pump(10));
+    await settle(tester);
+    expect(settings.profiles.single.relayUrl, 'wss://novo.exemplo:8443');
+    expect(secrets.data['tok.p1'], 'tok-antigo');
+    expect(secrets.data['pw.p1'], 'segredo');
+    expect(app.started, false, reason: 'sem password escrita, guardar não liga');
+
+    // Com um token novo escrito, é esse que fica.
+    await edit();
+    await tester.enterText(find.widgetWithText(TextField, 'Token do relay'), 'tok-novo');
+    await tester.ensureVisible(find.text('Guardar'));
+    await tester.tap(find.text('Guardar'));
+    await tester.runAsync(() => pump(10));
+    await settle(tester);
+    expect(secrets.data['tok.p1'], 'tok-novo');
+    expect(secrets.data['pw.p1'], 'segredo');
+  });
+
   testWidgets('password errada aparece no ecrã de ligação e a app não avança', (tester) async {
     setSurface(tester, phone);
     final settings = AppSettings(prefs: MemoryStore(), secrets: MemoryStore());
@@ -140,6 +182,8 @@ void main() {
     expect(find.text('Faz o ponto 2.'), findsOneWidget);
     expect(find.textContaining('Conversa 45k / 200k (23%)'), findsOneWidget);
     expect(find.text('Claude 42%'), findsOneWidget);
+    // No telemóvel a conversa já ocupa o ecrã todo: não há lista para esconder.
+    expect(find.byTooltip('Esconder a lista de conversas'), findsNothing);
     await shot(tester, 'phone_chat');
   });
 
@@ -161,6 +205,68 @@ void main() {
     expect(find.byType(ChatView), findsOneWidget);
     expect(find.text('Faz o ponto 2.'), findsOneWidget);
     await shot(tester, 'tablet_chat');
+  });
+
+  testWidgets('tablet: o botão do cabeçalho esconde e volta a mostrar a lista de conversas', (tester) async {
+    setSurface(tester, tablet);
+    final hub = demoHub();
+    final store = MemoryStore();
+    final settings = AppSettings(prefs: store, secrets: MemoryStore());
+    final app = await tester.runAsync(() => openApp(hub, settings: settings));
+    await tester.pumpWidget(host(app!, const Shell()));
+    await settle(tester);
+    // Sem conversa aberta não há botão: é pela lista que se escolhe uma.
+    expect(find.byTooltip('Esconder a lista de conversas'), findsNothing);
+
+    await tester.tap(find.text('Rever o aperto de mão do relay'));
+    await tester.runAsync(() => pump(10));
+    await settle(tester);
+    final beside = tester.getSize(find.byType(ChatView)).width;
+
+    await tester.tap(find.byTooltip('Esconder a lista de conversas'));
+    await settle(tester);
+    // A lista sai da vista (continua montada) e a conversa fica com o espaço dela.
+    expect(find.byType(ConversationList), findsNothing);
+    expect(find.byType(ConversationList, skipOffstage: false), findsOneWidget);
+    expect(find.byType(VerticalDivider), findsOneWidget, reason: 'só o da calha');
+    expect(tester.getSize(find.byType(ChatView)).width, beside + 341);
+    expect(find.text('Faz o ponto 2.'), findsOneWidget);
+    expect(find.byTooltip('Esconder a lista de conversas'), findsNothing);
+    await shot(tester, 'tablet_chat_sem_lista');
+
+    // A escolha fica guardada para a próxima vez.
+    expect(settings.listHidden, true);
+    expect((jsonDecode(store.data['compilot.settings']!) as Map)['listHidden'], true);
+    final again = AppSettings(prefs: store, secrets: MemoryStore());
+    await tester.runAsync(again.load);
+    expect(again.listHidden, true);
+
+    await tester.tap(find.byTooltip('Mostrar a lista de conversas'));
+    await settle(tester);
+    expect(find.byType(ConversationList), findsOneWidget);
+    expect(find.byType(VerticalDivider), findsNWidgets(2));
+    expect(tester.getSize(find.byType(ChatView)).width, beside);
+    expect(settings.listHidden, false);
+    expect((jsonDecode(store.data['compilot.settings']!) as Map)['listHidden'], false);
+  });
+
+  testWidgets('tablet: com a lista escondida, sem conversa aberta ela aparece na mesma', (tester) async {
+    setSurface(tester, tablet);
+    final hub = demoHub();
+    final settings = AppSettings(prefs: MemoryStore(), secrets: MemoryStore())..listHidden = true;
+    final app = await tester.runAsync(() => openApp(hub, settings: settings));
+    await tester.pumpWidget(host(app!, const Shell()));
+    await settle(tester);
+    expect(find.byType(ConversationList), findsOneWidget);
+    expect(find.text('Escolhe uma conversa, ou começa uma nova.'), findsOneWidget);
+
+    // Ao abrir uma conversa, a lista esconde-se como ficou escolhido.
+    await tester.tap(find.text('Rever o aperto de mão do relay'));
+    await tester.runAsync(() => pump(10));
+    await settle(tester);
+    expect(find.byType(ConversationList), findsNothing);
+    expect(find.byType(ChatView), findsOneWidget);
+    expect(find.byTooltip('Mostrar a lista de conversas'), findsOneWidget);
   });
 
   testWidgets('enviar um pedido: aparece a transmitir, com ferramenta, e fecha', (tester) async {

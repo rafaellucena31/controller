@@ -55,7 +55,20 @@ class ChatView extends StatefulWidget {
   final void Function(Chat chat) onOpen;
   final VoidCallback onClose;
   final bool showBack;
-  const ChatView({super.key, required this.chat, required this.onOpen, required this.onClose, this.showBack = false});
+
+  /// No tablet: esconde ou mostra a lista de conversas ao lado. Sem isto
+  /// (telemóvel) o botão não aparece.
+  final VoidCallback? onToggleList;
+  final bool listHidden;
+  const ChatView({
+    super.key,
+    required this.chat,
+    required this.onOpen,
+    required this.onClose,
+    this.showBack = false,
+    this.onToggleList,
+    this.listHidden = false,
+  });
 
   @override
   State<ChatView> createState() => _ChatViewState();
@@ -178,6 +191,8 @@ class _ChatViewState extends State<ChatView> {
             session: s,
             showBack: widget.showBack,
             onBack: widget.onClose,
+            onToggleList: widget.onToggleList,
+            listHidden: widget.listHidden,
             onMenu: _menu,
             canFork: _fork != null,
             onRename: s == null ? null : _rename,
@@ -292,6 +307,8 @@ class _Header extends StatelessWidget {
   final Session? session;
   final bool showBack;
   final VoidCallback onBack;
+  final VoidCallback? onToggleList;
+  final bool listHidden;
   final void Function(String action) onMenu;
   final bool canFork;
   final VoidCallback? onRename;
@@ -301,6 +318,8 @@ class _Header extends StatelessWidget {
     required this.session,
     required this.showBack,
     required this.onBack,
+    required this.onToggleList,
+    required this.listHidden,
     required this.onMenu,
     required this.canFork,
     required this.onRename,
@@ -324,9 +343,15 @@ class _Header extends StatelessWidget {
       color: p.panel,
       child: Container(
         decoration: BoxDecoration(border: Border(bottom: BorderSide(color: p.line))),
-        padding: EdgeInsets.fromLTRB(showBack ? 0 : 12, 4, 0, 4),
+        padding: EdgeInsets.fromLTRB(showBack || onToggleList != null ? 0 : 12, 4, 0, 4),
         child: Row(children: [
           if (showBack) IconButton(tooltip: 'Voltar', icon: const Icon(Icons.arrow_back), onPressed: onBack),
+          if (onToggleList != null)
+            IconButton(
+              tooltip: listHidden ? 'Mostrar a lista de conversas' : 'Esconder a lista de conversas',
+              icon: Icon(listHidden ? Icons.menu : Icons.menu_open),
+              onPressed: onToggleList,
+            ),
           Expanded(
             child: InkWell(
               onTap: onRename,

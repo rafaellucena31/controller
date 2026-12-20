@@ -113,10 +113,13 @@ class _ConnectScreenState extends State<ConnectScreen> {
                     busy: _busy == editing.id,
                     onCancel: profiles.isEmpty ? null : () => setState(() => _editing = null),
                     onSubmit: (prof, pw, tok) async {
-                      await app.settings.putProfile(prof, password: pw, relayToken: tok);
+                      // Ao alterar, o token em branco quer dizer «manter o
+                      // guardado» (é o que o campo diz), não «apagar».
+                      final keepToken = tok.isEmpty && app.settings.profile(prof.id) != null;
+                      await app.settings.putProfile(prof, password: pw, relayToken: keepToken ? null : tok);
                       if (!mounted) return;
                       setState(() => _editing = null);
-                      if (pw.isNotEmpty) await _connect(prof, password: pw, token: tok);
+                      if (pw.isNotEmpty) await _connect(prof, password: pw, token: keepToken ? null : tok);
                     },
                   )
                 else ...[

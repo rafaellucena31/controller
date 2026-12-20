@@ -246,6 +246,10 @@ class AppSettings extends ChangeNotifier {
   /// Avisar com som/vibração quando um pedido acaba.
   bool notify = true;
 
+  /// No tablet: a lista de conversas fica escondida enquanto há uma conversa
+  /// aberta, para a conversa ocupar o ecrã todo.
+  bool listHidden = false;
+
   ChatOptions options = ChatOptions();
 
   Future<void> load() async {
@@ -263,6 +267,7 @@ class AppSettings extends ChangeNotifier {
         defaultEffort = str(j['defaultEffort']);
         theme = const ['system', 'light', 'dark'].contains(j['theme']) ? j['theme'] as String : 'system';
         notify = j['notify'] != false;
+        listHidden = j['listHidden'] == true;
         options = ChatOptions.fromJson(asJson(j['options']));
       } catch (_) {
         // Preferências ilegíveis: começa de novo em vez de não abrir.
@@ -296,6 +301,7 @@ class AppSettings extends ChangeNotifier {
           'defaultEffort': defaultEffort,
           'theme': theme,
           'notify': notify,
+          'listHidden': listHidden,
           'options': options.toJson(),
         }));
     notifyListeners();

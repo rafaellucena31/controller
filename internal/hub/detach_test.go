@@ -489,16 +489,31 @@ func TestAttachWatchDoesNotTakeOver(t *testing.T) {
 		t.Fatalf("o watch mexeu nas ferramentas: %v %q", lc, scope)
 	}
 
+	// Quem chega a meio com «from» só recebe o que ainda não viu.
+	_, already, _, _ := owner.snapshot()
+	d := dialHub(t, h, inst)
+	seenD := newTexts()
+	doneD := make(chan AttachResult, 1)
+	go func() {
+		var r AttachResult
+		call(t, d, "chat.attach", AttachRequest{Session: sid, Turn: turn, From: already, Watch: true}, &r, seenD.see)
+		doneD <- r
+	}()
+
 	// Um watcher que sai não afeta os outros.
 	c.Close()
 	<-doneC
 	be.step <- "três"
 	owner.waitFor(t, "um dois três")
 	seenB.waitFor(t, "um dois três")
+	seenD.waitFor(t, "três")
 
 	close(be.step)
 	if err := <-sent; err != nil || res.Text != "feito: do PC" {
 		t.Fatalf("resultado de quem fez o pedido: %+v, %v", res, err)
+	}
+	if r := <-doneD; r.State != "done" {
+		t.Fatalf("watch a meio = %+v", r)
 	}
 	r := <-doneB
 	var got TurnResult

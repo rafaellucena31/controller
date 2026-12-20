@@ -4,20 +4,18 @@
 build/
 .flutter-plugins
 .flutter-plugins-dependencies
-pubspec.lock
 
-# Gerado por `flutter create` (plataformas) — manter fora até decidirmos versioná-las
-/android/
-/ios/
+# Plataformas ainda não usadas
 /linux/
 /macos/
-/windows/
 /web/
 
-# Biblioteca nativa compilada do núcleo Go
+# Biblioteca nativa compilada do núcleo Go (scripts/build-mobile-core.ps1)
+/native/
 **/jniLibs/
 *.so
 *.a
+*.dll
 
 # IDE
 .idea/

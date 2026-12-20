@@ -1,4 +1,4 @@
-//go:build android || ios
+//go:build android || ios || corelib
 
 // bridge.go expõe o núcleo (internal/mobilecore) como três funções em C, para
 // a app Flutter as chamar por dart:ffi. O ciclo de vida é simples: CoreStart

@@ -5,7 +5,7 @@
 //   CoreStop()
 //   CoreFree(ptr)   liberta a string devolvida por CoreStart
 //
-// Ver docs/mobile/DESIGN.md para como compilar a biblioteca por plataforma.
+// Ver mobile/DESIGN.md para como compilar a biblioteca por plataforma.
 
 import 'dart:convert';
 import 'dart:ffi';
@@ -39,10 +39,22 @@ class NativeCore {
   }
 
   factory NativeCore.open() {
-    final lib = Platform.isAndroid
-        ? DynamicLibrary.open('libcontrollermobile.so')
-        : DynamicLibrary.process(); // iOS: ligada estaticamente ao binário
-    return NativeCore._(lib);
+    return NativeCore._(_openLibrary());
+  }
+
+  /// Onde está a biblioteca em cada plataforma. No iOS vem ligada ao binário;
+  /// nas outras é um ficheiro ao lado da app (ver scripts/build-mobile-core.*).
+  static DynamicLibrary _openLibrary() {
+    if (Platform.isIOS) return DynamicLibrary.process();
+    if (Platform.isAndroid || Platform.isLinux) return DynamicLibrary.open('libcontrollermobile.so');
+    if (Platform.isMacOS) return DynamicLibrary.open('libcontrollermobile.dylib');
+    if (Platform.isWindows) {
+      // Em `flutter test`/`dart run` a DLL não está ao lado do executável:
+      // COMPILOT_CORE_LIB aponta para ela.
+      final override = Platform.environment['COMPILOT_CORE_LIB'];
+      return DynamicLibrary.open(override != null && override.isNotEmpty ? override : 'controllermobile.dll');
+    }
+    throw UnsupportedError('Plataforma sem núcleo nativo: ${Platform.operatingSystem}');
   }
 
   /// Arranca o núcleo. Devolve o WebSocket local e o token, ou lança em erro.

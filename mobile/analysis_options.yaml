@@ -4,6 +4,9 @@ analyzer:
     - android/**
     - ios/**
     - windows/**
+  errors:
+    # O Flutter 3.50 marca material.dart como a substituir por material_ui; a migração fica para quando esse pacote estabilizar.
+    deprecated_member_use: ignore
 include: package:flutter_lints/flutter.yaml
 
 linter:

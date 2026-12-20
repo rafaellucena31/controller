@@ -1,0 +1,821 @@
+// O motor das conversas: enviar pedidos, a fila, as mensagens a meio do
+// pedido, cancelar, acompanhar pedidos a correr e o controlo remoto. Segue o
+// que a app Electron faz (app/src/renderer/app.tsx), com as diferenças de um
+// segundo cliente da mesma instância, que não tem ferramentas:
+//
+//  - Nunca toma um pedido a outro cliente. Um pedido que não começou aqui é
+//    acompanhado com chat.attach {watch} (só ver); num hub sem isso, a app
+//    espera que ele acabe e relê a conversa.
+//  - Nunca volta a ligar um controlo remoto que já está ligado (isso apontaria
+//    as ferramentas para aqui): só o observa com remote.watch.
+
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+
+import '../api/hub_api.dart';
+import '../api/models.dart';
+import '../core/agent_client.dart';
+import 'app_state.dart';
+import 'chat_model.dart';
+import 'settings.dart';
+
+const noteOffline =
+    'Sem ligação ao hub. O pedido continua a correr lá; a app volta a acompanhá-lo quando a ligação voltar.';
+const noteLive =
+    'A ligação caiu a meio. Com o controlo remoto ligado o pedido continua no hub; o resto aparece aqui quando a ligação voltar.';
+const noteElsewhere =
+    'Este pedido está a ser acompanhado noutro dispositivo. A resposta aparece aqui quando acabar.';
+const _gapDropped =
+    '\n\n_(parte desta resposta perdeu-se com a queda da ligação; reabre a conversa no fim para a ver inteira)_\n\n';
+const _gapFound = '_(o início desta resposta já não está no hub; reabre a conversa no fim para a ver inteira)_\n\n';
+
+/// Um pedido à espera de vez.
+class Queued {
+  static int _next = 0;
+  final int id = ++_next;
+  final String prompt;
+  final List<Attachment> atts;
+  final bool fork;
+  final ChatOptions options;
+  Queued(this.prompt, this.atts, this.fork, this.options);
+}
+
+/// Uma conversa aberta na app. A chave é o id da conversa no hub, ou uma
+/// chave temporária («~n») enquanto o hub ainda não lhe deu id.
+class Chat extends ChangeNotifier {
+  String key;
+  String project;
+  String title;
+  final List<ChatMsg> msgs = [];
+
+  /// Um pedido desta conversa está a correr (feito aqui ou acompanhado).
+  bool busy = false;
+
+  /// Id no hub do pedido a correr: o alvo de cancelar e de escrever a meio.
+  String hubSession = '';
+  final List<Queued> queue = [];
+  bool canInject = false;
+  bool injecting = false;
+
+  /// '' = ainda não se sabe (conversa nova); claude; codex.
+  String engine = '';
+
+  /// Link do claude.ai quando o controlo remoto está ligado.
+  String remoteUrl = '';
+
+  /// O pedido a correr veio de fora (telemóvel com o claude.ai, outro cliente).
+  bool remoteTurn = false;
+  bool remotePending = false;
+
+  /// Conversa de origem, numa bifurcação ainda sem id.
+  String forkOf = '';
+
+  /// Numa conversa nova: que memórias lê (null = as do projeto).
+  List<String>? memoryFrom;
+
+  bool historyLoaded = false;
+  bool loadingHistory = false;
+  String historyError = '';
+
+  /// A acompanhar um pedido que não começou aqui.
+  bool watching = false;
+  final AgentBook agents = AgentBook();
+  SessionUsage? usage;
+
+  /// Mensagens a meio escritas aqui cujo eco ainda não chegou.
+  int _ownInjects = 0;
+
+  Chat(this.key, this.project, [this.title = '']);
+
+  bool get isNew => key.startsWith('~');
+  bool get isCodex => engine == 'codex';
+
+  /// Com trabalho pendente: não se pode mover nem apagar.
+  bool get active => busy || queue.isNotEmpty;
+
+  void touch() => notifyListeners();
+
+  void setTitle(String t) {
+    title = t;
+    notifyListeners();
+  }
+}
+
+class _Track {
+  String sid;
+  String turn;
+  int seen = 0;
+  bool live = false;
+  _Track({this.sid = '', this.turn = ''});
+}
+
+/// O pedido acabou mal por uma razão a mostrar tal e qual.
+class TurnError implements Exception {
+  final String message;
+  TurnError(this.message);
+  @override
+  String toString() => message;
+}
+
+/// O pedido foi resolvido de outra maneira (a conversa foi relida): nada a mostrar.
+class _Handled implements Exception {}
+
+class ChatStore {
+  final AppState app;
+  ChatStore(this.app);
+
+  final Map<String, Chat> _chats = {};
+  final Set<Chat> _shown = {};
+  final Set<String> _followed = {};
+  final Set<String> _skipTurns = {};
+  final Set<String> _remoteWatch = {};
+  int _temp = 0;
+  int _gen = 0;
+
+  /// Chamado quando um pedido acaba (para avisar o utilizador).
+  void Function(Chat chat, bool ok)? onTurnDone;
+
+  HubApi get _api {
+    final a = app.api;
+    if (a == null) throw AgentException(AgentException.noCore);
+    return a;
+  }
+
+  Chat? byKey(String key) => _chats[key];
+
+  Iterable<Chat> get all => _chats.values;
+
+  /// A conversa da app para uma conversa do hub (criada na primeira vez).
+  Chat forSession(Session s) {
+    final c = _chats.putIfAbsent(s.id, () => Chat(s.id, s.project, s.title));
+    if (!c.busy) {
+      c.title = s.title;
+      c.project = s.project;
+    }
+    if (s.engine.isNotEmpty || !c.busy) c.engine = s.isCodex ? 'codex' : 'claude';
+    return c;
+  }
+
+  /// Uma conversa nova, ainda só na app. Com [forkOf] é uma bifurcação: o
+  /// primeiro pedido cria a cópia.
+  Chat newChat(String project, {Session? forkOf}) {
+    final c = Chat('~${++_temp}', project);
+    if (forkOf != null) {
+      c.forkOf = forkOf.id;
+      c.title = 'Fork de «${forkOf.title}»';
+      c.engine = 'claude';
+    }
+    _chats[c.key] = c;
+    return c;
+  }
+
+  /// Conversas da app que o hub ainda não lista (novas, com pedido a correr).
+  List<Chat> unlisted(String project) {
+    final listed = {for (final s in app.sessions[project] ?? const <Session>[]) s.id};
+    return _chats.values
+        .where((c) => c.project == project && !listed.contains(c.key) && (c.active || (c.isNew && c.msgs.isNotEmpty)))
+        .toList();
+  }
+
+  void reset() {
+    _gen++;
+    _chats.clear();
+    _shown.clear();
+    _followed.clear();
+    _skipTurns.clear();
+    _remoteWatch.clear();
+  }
+
+  void drop(String key) {
+    final c = _chats.remove(key);
+    if (c != null) _shown.remove(c);
+  }
+
+  void dropProject(String project) {
+    _chats.removeWhere((_, c) => c.project == project);
+    _shown.removeWhere((c) => c.project == project);
+  }
+
+  // --- o que a vista pede ---
+
+  /// A conversa passou a estar no ecrã: carrega o histórico e, se houver um
+  /// pedido a correr ou o controlo remoto ligado, passa a acompanhá-lo.
+  Future<void> show(Chat chat) async {
+    _shown.add(chat);
+    await _sync(chat);
+    // A lista de conversas pode ter até 20 s: ao abrir, pergunta-se de novo ao
+    // hub, para apanhar já um pedido que outro dispositivo acabou de começar.
+    if (!chat.isNew && app.connected) unawaited(app.refreshSessions(chat.project, quiet: true));
+  }
+
+  void hide(Chat chat) => _shown.remove(chat);
+
+  /// Volta a acertar as conversas que estão no ecrã com o hub.
+  void resync() {
+    for (final c in _shown.toList()) {
+      unawaited(_sync(c));
+    }
+  }
+
+  Future<void> _sync(Chat chat) async {
+    if (chat.isNew || !app.connected) return;
+    final s = app.session(chat.key);
+    if (s?.remote != null) {
+      _adoptRemote(chat, s!);
+      unawaited(_watchRemote(chat));
+    }
+    if (s?.running != null && s?.remote == null) {
+      unawaited(_followRunning(chat, s!));
+    } else if (!chat.historyLoaded) {
+      unawaited(loadHistory(chat));
+    }
+    unawaited(refreshUsage(chat));
+  }
+
+  Future<void> loadHistory(Chat chat) async {
+    if (chat.isNew || chat.active || chat.loadingHistory) return;
+    chat.loadingHistory = true;
+    chat.touch();
+    try {
+      final list = await _api.history(chat.key);
+      if (chat.active) return; // entretanto começou um pedido: fica o que está no ecrã
+      chat.msgs
+        ..clear()
+        ..addAll(list.where((m) => m.text.trim().isNotEmpty).map(fromHistory));
+      chat.historyLoaded = true;
+      chat.historyError = '';
+    } catch (e) {
+      chat.historyError = e.toString();
+    } finally {
+      chat.loadingHistory = false;
+      chat.touch();
+    }
+  }
+
+  Future<void> refreshUsage(Chat chat) async {
+    if (chat.isNew || !app.connected) return;
+    try {
+      final u = await _api.usage(chat.key);
+      chat.usage = u;
+      app.setAccounts(u.accounts);
+      chat.touch();
+    } catch (_) {
+      // Fica a última leitura.
+    }
+  }
+
+  /// Põe um pedido na fila da conversa. Se houver um a correr e o motor o
+  /// permitir, segue já como mensagem a meio do pedido.
+  void send(Chat chat, String prompt, {List<Attachment> atts = const []}) {
+    if (!app.connected) throw AgentException('Sem ligação ao hub.');
+    final text = prompt.trim().isEmpty && atts.isNotEmpty ? 'Vê os anexos.' : prompt.trim();
+    if (text.isEmpty) return;
+    final fork = chat.isNew && chat.forkOf.isNotEmpty;
+    chat.queue.add(Queued(text, atts, fork, app.settings.options.copy()));
+    if (chat.isNew && chat.msgs.isEmpty && !fork) {
+      final r = text.runes.toList();
+      chat.title = r.length > 60 ? String.fromCharCodes(r.take(60)) : text;
+    }
+    chat.touch();
+    app.touch();
+    drain();
+    unawaited(_tryInject(chat));
+  }
+
+  void unqueue(Chat chat, Queued q) {
+    chat.queue.remove(q);
+    chat.touch();
+  }
+
+  Future<void> cancel(Chat chat) async {
+    if (chat.hubSession.isEmpty) return;
+    await _api.cancel(chat.hubSession);
+  }
+
+  // --- reações ao estado da ligação e às listas ---
+
+  void onLinkUp() => drain();
+
+  /// Chegou a lista de conversas de um projeto: acerta títulos e motores e,
+  /// para as conversas no ecrã, acompanha o que estiver a correr.
+  void onSessions(String project, List<Session> list) {
+    for (final s in list) {
+      final c = _chats[s.id];
+      if (c == null) continue;
+      if (!c.busy && c.title != s.title) c.setTitle(s.title);
+      if (s.engine.isNotEmpty) c.engine = 'codex';
+      if (_shown.contains(c)) {
+        if (s.remote != null) {
+          _adoptRemote(c, s);
+          unawaited(_watchRemote(c));
+        }
+        if (s.running != null && s.remote == null) unawaited(_followRunning(c, s));
+      }
+    }
+  }
+
+  /// Arranca o próximo pedido de cada conversa parada com fila.
+  void drain() {
+    if (!app.connected) return;
+    for (final chat in _chats.values.toList()) {
+      if (chat.queue.isEmpty || chat.busy || chat.injecting) continue;
+      // Uma bifurcação a correr está registada no hub sob a conversa de origem.
+      if (_chats.values.any((f) => f.busy && f.isNew && f.forkOf == chat.key)) continue;
+      unawaited(_runTurn(chat, chat.queue.removeAt(0)));
+    }
+  }
+
+  // --- o pedido ---
+
+  ChatMsg _current(Chat chat) {
+    if (chat.msgs.isNotEmpty && !chat.msgs.last.isUser && chat.msgs.last.streaming) return chat.msgs.last;
+    final r = ChatMsg.reply();
+    chat.msgs.add(r);
+    return r;
+  }
+
+  void _rekey(Chat chat, String sid) {
+    if (sid.isEmpty || chat.key == sid) return;
+    _chats.remove(chat.key);
+    chat.key = sid;
+    chat.forkOf = '';
+    _chats[sid] = chat;
+    app.touch();
+  }
+
+  /// Fecha a resposta em curso, mostra a mensagem que outra pessoa escreveu e
+  /// abre uma resposta nova para o que vier a seguir.
+  void _splitFor(Chat chat, String prompt, String by) {
+    if (chat.msgs.isNotEmpty && !chat.msgs.last.isUser) {
+      chat.msgs.last.streaming = false;
+      if (chat.msgs.last.isEmpty) chat.msgs.removeLast();
+    }
+    chat.msgs
+      ..add(ChatMsg.user(prompt, by: by))
+      ..add(ChatMsg.reply());
+  }
+
+  void _onTurnEvent(Chat chat, _Track track, Json ev, {required bool found, bool fork = false}) {
+    final type = ev['type'];
+    if (type == 'compilot_gap') {
+      track.seen = intOf(ev['next']);
+      _current(chat).appendText(found ? _gapFound : _gapDropped);
+      chat.touch();
+      return;
+    }
+    track.seen++;
+    switch (type) {
+      case 'compilot_session':
+        if (found) break; // o pedido já era conhecido pela lista
+        track.sid = str(ev['session_id']);
+        track.turn = str(ev['turn']);
+        track.live = ev['live'] == true;
+        if (track.turn.isNotEmpty) _followed.add(track.turn);
+        chat.hubSession = track.sid;
+        if (!fork) _rekey(chat, track.sid);
+        chat.touch();
+        unawaited(_tryInject(chat));
+        return;
+      case 'compilot_inject':
+        final by = str(ev['by']);
+        if (by.isEmpty && chat._ownInjects > 0) {
+          chat._ownInjects--; // o eco do que foi escrito aqui
+        } else {
+          _splitFor(chat, str(ev['prompt']), by);
+        }
+      default:
+        if (isHumanReplay(ev)) {
+          _splitFor(chat, userEventText(ev), '');
+        } else {
+          applyClaudeEvent(_current(chat), ev, chat.agents);
+          if (type == 'result' || (type == 'system' && ev['subtype'] == 'compact_boundary')) {
+            unawaited(refreshUsage(chat));
+          }
+        }
+    }
+    chat.touch();
+  }
+
+  Json _sendParams(Chat chat, Queued q, String origin, bool fork, String engine) {
+    final o = q.options;
+    final s = app.settings;
+    final fresh = chat.isNew && !fork;
+    final model = engine == 'codex' ? o.codexModel : (o.model.isNotEmpty ? o.model : s.defaultModel);
+    final effort = engine == 'codex' ? o.codexEffort : (o.effort.isNotEmpty ? o.effort : s.defaultEffort);
+    return {
+      'project': chat.project,
+      if (origin.isNotEmpty) 'session': origin,
+      if (fork) 'fork': true,
+      'prompt': q.prompt,
+      'detach': true,
+      // «Só leitura» não é um modo do hub: é a memória só de leitura.
+      'mode': o.mode == 'plan' ? 'plan' : 'bypassPermissions',
+      if (o.mode == 'readonly') 'memory': 'read',
+      if (fresh && engine == 'codex') 'engine': 'codex',
+      if (model.isNotEmpty) 'model': model,
+      if (effort.isNotEmpty) 'effort': effort,
+      if (q.atts.isNotEmpty) 'attachments': q.atts.map((a) => a.toJson()).toList(),
+      if (fresh && chat.memoryFrom != null) 'memory_from': chat.memoryFrom,
+    };
+  }
+
+  Future<void> _runTurn(Chat chat, Queued q) async {
+    final gen = _gen;
+    final fork = q.fork && chat.isNew && chat.forkOf.isNotEmpty;
+    final origin = chat.isNew ? (fork ? chat.forkOf : '') : chat.key;
+    final engine = chat.engine.isNotEmpty
+        ? chat.engine
+        : (q.options.engine == 'codex' && app.codex != null ? 'codex' : 'claude');
+    chat.engine = engine;
+    chat.msgs
+      ..add(ChatMsg.user(q.prompt, atts: q.atts))
+      ..add(ChatMsg.reply());
+    chat
+      ..busy = true
+      ..watching = false
+      ..hubSession = origin
+      ..canInject = engine != 'codex'
+      ..historyLoaded = true;
+    chat.touch();
+    app.touch();
+
+    final track = _Track();
+    void onEvent(Json ev) => _onTurnEvent(chat, track, ev, found: false, fork: fork);
+    var ok = false;
+    try {
+      TurnResult res;
+      final epoch = app.linkEpoch;
+      try {
+        res = await _api.send(_sendParams(chat, q, origin, fork, engine), onEvent);
+      } catch (e) {
+        res = await _recover(chat, track, e, epoch, onEvent);
+      }
+      if (gen != _gen) return;
+      closeReply(_current(chat), res.text, res.isError);
+      _rekey(chat, res.sessionId);
+      ok = !res.isError;
+    } on _Handled {
+      ok = true;
+    } catch (e) {
+      if (gen != _gen) return;
+      final cur = _current(chat);
+      cur.streaming = false;
+      if (cur.note != noteLive) {
+        cur.note = '';
+        cur.error = e.toString();
+      }
+    } finally {
+      if (gen == _gen) _endTurn(chat, ok);
+    }
+  }
+
+  void _endTurn(Chat chat, bool ok) {
+    chat
+      ..busy = false
+      ..watching = false
+      ..remoteTurn = false
+      ..hubSession = ''
+      ..canInject = false
+      .._ownInjects = 0;
+    chat.agents.settle(keepBackground: chat.remoteUrl.isNotEmpty);
+    chat.touch();
+    app.touch();
+    onTurnDone?.call(chat, ok);
+    unawaited(app.refreshSessions(chat.project, quiet: true));
+    unawaited(refreshUsage(chat));
+    unawaited(app.refreshReviewCount());
+    drain();
+  }
+
+  /// O chat.send falhou: se foi a ligação ou outro cliente que tomou o pedido,
+  /// continua a acompanhá-lo; senão o erro é do próprio pedido.
+  Future<TurnResult> _recover(Chat chat, _Track track, Object error, int epoch, void Function(Json) onEvent) async {
+    final msg = error.toString();
+    if (track.turn.isNotEmpty && msg.contains('acompanhado por outra ligação')) {
+      // O PC tomou o pedido (e deu-lhe as ferramentas dele): daqui só se vê.
+      if (app.hub.attachWatch) return _follow(chat, track, onEvent, dropped: false);
+      await _passive(chat, track.sid, track.turn);
+      throw _Handled();
+    }
+    if (!await app.linkDropped(error, epoch)) throw error;
+    if (track.turn.isNotEmpty) return _follow(chat, track, onEvent, dropped: true);
+    if (track.live) {
+      final cur = _current(chat);
+      cur.streaming = false;
+      cur.note = noteLive;
+    }
+    throw error;
+  }
+
+  /// Acompanha um pedido até ao resultado, voltando a pegar nele cada vez que
+  /// a ligação cai. Num hub com attach.watch é sempre «só ver».
+  Future<TurnResult> _follow(Chat chat, _Track track, void Function(Json) onEvent, {required bool dropped}) async {
+    final gen = _gen;
+    for (var first = true;; first = false) {
+      if (gen != _gen) throw _Handled();
+      if (dropped || !first || !app.connected) {
+        _current(chat).note = noteOffline;
+        chat.touch();
+      }
+      await app.waitConnected();
+      await app.hubReady;
+      if (gen != _gen) throw _Handled();
+      final epoch = app.linkEpoch;
+      try {
+        final r = await _api.attach(
+          session: track.sid,
+          turn: track.turn,
+          from: track.seen,
+          watch: app.hub.attachWatch,
+          onChunk: (ev) {
+            final cur = _current(chat);
+            if (cur.note.isNotEmpty) cur.note = '';
+            onEvent(ev);
+          },
+        );
+        _current(chat).note = '';
+        switch (r.state) {
+          case 'done' when r.result != null:
+            return r.result!;
+          case 'failed':
+            throw TurnError(r.error.isEmpty ? 'O pedido falhou.' : r.error);
+          case 'replaced':
+            throw TurnError('Este pedido passou a ser acompanhado noutro dispositivo.');
+          default:
+            throw TurnError(
+                'A ligação caiu e o hub já não tem este pedido (pode ter sido reiniciado). Vê o que ficou feito e pede para continuar.');
+        }
+      } on TurnError {
+        _skipTurns.add(track.turn);
+        rethrow;
+      } catch (e) {
+        if (gen != _gen) throw _Handled();
+        if (!await app.linkDropped(e, epoch)) rethrow;
+        dropped = true;
+      }
+    }
+  }
+
+  /// Hub sem attach.watch: espera que o pedido acabe (quem o acompanha é outro
+  /// cliente) e relê a conversa.
+  Future<void> _passive(Chat chat, String sid, String turn) async {
+    final gen = _gen;
+    _current(chat).note = noteElsewhere;
+    chat.touch();
+    while (true) {
+      await Future<void>.delayed(const Duration(seconds: 3));
+      if (gen != _gen) throw _Handled();
+      if (!app.connected) {
+        await app.waitConnected();
+        continue;
+      }
+      try {
+        final list = await _api.sessions(chat.project);
+        final s = list.where((x) => x.id == sid).firstOrNull;
+        if (s?.running?.turn != turn) break;
+      } catch (_) {
+        // Tenta de novo na próxima volta.
+      }
+    }
+    final hist = await _api.history(sid);
+    if (gen != _gen) throw _Handled();
+    chat.msgs
+      ..clear()
+      ..addAll(hist.where((m) => m.text.trim().isNotEmpty).map(fromHistory));
+    _rekey(chat, sid);
+  }
+
+  /// Um pedido já corria no hub quando a app o encontrou (feito no PC, por um
+  /// convidado, ou aqui antes de a app fechar): mostra-o e acompanha-o.
+  Future<void> _followRunning(Chat chat, Session s) async {
+    final run = s.running!;
+    if (chat.busy || _followed.contains(run.turn) || _skipTurns.contains(run.turn)) return;
+    _followed.add(run.turn);
+    final gen = _gen;
+    chat
+      ..busy = true
+      ..watching = true
+      ..hubSession = s.id
+      ..canInject = !s.isCodex;
+    chat.touch();
+    var ok = false;
+    try {
+      List<HistoryMessage> hist = const [];
+      try {
+        hist = await _api.history(s.id); // o hub corta-o antes deste pedido
+      } catch (_) {}
+      if (gen != _gen) return;
+      chat.msgs
+        ..clear()
+        ..addAll(hist.where((m) => m.text.trim().isNotEmpty).map(fromHistory))
+        ..add(ChatMsg.user(run.prompt, by: run.by))
+        ..add(ChatMsg.reply());
+      chat.historyLoaded = true;
+      chat.touch();
+      await app.hubReady;
+      if (!app.hub.attachWatch) {
+        await _passive(chat, s.id, run.turn);
+        ok = true;
+        return;
+      }
+      final track = _Track(sid: s.id, turn: run.turn);
+      final res = await _follow(chat, track, (ev) => _onTurnEvent(chat, track, ev, found: true), dropped: false);
+      if (gen != _gen) return;
+      closeReply(_current(chat), res.text, res.isError);
+      ok = !res.isError;
+    } on _Handled {
+      ok = true;
+    } catch (e) {
+      if (gen != _gen) return;
+      final cur = _current(chat);
+      cur
+        ..streaming = false
+        ..note = ''
+        ..error = e.toString();
+      _skipTurns.add(run.turn);
+    } finally {
+      if (gen == _gen) _endTurn(chat, ok);
+    }
+  }
+
+  // --- mensagens a meio do pedido ---
+
+  Future<void> _tryInject(Chat chat) async {
+    if (!chat.busy || !chat.canInject || chat.hubSession.isEmpty || chat.injecting || chat.queue.isEmpty) return;
+    final q = chat.queue.first;
+    if (q.fork) return;
+    final gen = _gen;
+    chat.queue.removeAt(0);
+    chat.injecting = true;
+    // Otimista: parte já a resposta, para o que vier a seguir cair depois da mensagem.
+    final before = _current(chat)..streaming = false;
+    final user = ChatMsg.user(q.prompt, atts: q.atts);
+    final after = ChatMsg.reply();
+    chat.msgs
+      ..add(user)
+      ..add(after);
+    chat._ownInjects++;
+    chat.touch();
+    var accepted = false;
+    try {
+      accepted = await _api.inject(chat.hubSession, q.prompt, q.atts);
+    } catch (_) {}
+    if (gen != _gen) return;
+    chat.injecting = false;
+    if (accepted) {
+      chat.touch();
+      unawaited(_tryInject(chat));
+      return;
+    }
+    // Recusada (o pedido já tinha acabado, ou o motor não aceita): desfaz e
+    // volta para a frente da fila, para seguir como pedido normal.
+    if (chat._ownInjects > 0) chat._ownInjects--;
+    chat.msgs.remove(user);
+    if (chat.msgs.remove(after)) {
+      before.parts.addAll(after.parts);
+      before.streaming = chat.busy && after.streaming;
+      if (before.isEmpty) chat.msgs.remove(before);
+    }
+    chat.queue.insert(0, q);
+    chat.touch();
+    drain();
+  }
+
+  // --- controlo remoto ---
+
+  Json _remoteOptions() {
+    final o = app.settings.options;
+    final s = app.settings;
+    final model = o.model.isNotEmpty ? o.model : s.defaultModel;
+    final effort = o.effort.isNotEmpty ? o.effort : s.defaultEffort;
+    return {
+      if (model.isNotEmpty) 'model': model,
+      if (effort.isNotEmpty) 'effort': effort,
+      'mode': o.mode == 'plan' ? 'plan' : 'bypassPermissions',
+      if (o.mode == 'readonly') 'memory': 'read',
+    };
+  }
+
+  /// Liga ou desliga o controlo remoto da conversa.
+  ///
+  /// Ligar o que já está ligado relançava o processo no hub e mudava as
+  /// ferramentas de sítio (tirava-as ao computador). Por isso, antes de ligar,
+  /// pergunta-se ao hub o estado de agora: se outro dispositivo já o ligou, a
+  /// app só passa a acompanhar. Devolve false nesse caso.
+  Future<bool> toggleRemote(Chat chat) async {
+    if (chat.isNew || chat.remotePending) return true;
+    final on = chat.remoteUrl.isNotEmpty;
+    chat.remotePending = true;
+    chat.touch();
+    try {
+      if (!on) {
+        await app.refreshSessions(chat.project); // se falhar, não se liga às cegas
+        final live = app.session(chat.key)?.remote;
+        if (live != null) {
+          if (live.url.isNotEmpty) chat.remoteUrl = live.url;
+          unawaited(_watchRemote(chat));
+          return false;
+        }
+      }
+      final url = await _api.setRemote(chat.key, !on, options: on ? const {} : _remoteOptions());
+      chat.remoteUrl = on ? '' : url;
+      if (!on) unawaited(_watchRemote(chat));
+      return true;
+    } finally {
+      chat.remotePending = false;
+      chat.touch();
+      unawaited(app.refreshSessions(chat.project, quiet: true));
+    }
+  }
+
+  /// O controlo remoto já ligado (aqui ou noutro dispositivo) aparece logo
+  /// como ligado, sem esperar pelo primeiro evento do remote.watch.
+  void _adoptRemote(Chat chat, Session s) {
+    final url = s.remote?.url ?? '';
+    if (url.isEmpty || chat.remoteUrl == url) return;
+    chat.remoteUrl = url;
+    chat.touch();
+  }
+
+  Future<void> _watchRemote(Chat chat) async {
+    final sid = chat.key;
+    if (chat.isNew || !_remoteWatch.add(sid)) return;
+    final gen = _gen;
+    try {
+      await _api.watchRemote(sid, (ev) {
+        if (gen == _gen) _onRemoteEvent(chat, sid, ev);
+      });
+    } catch (_) {
+      // A ligação caiu: volta a observar com a próxima lista de conversas.
+    }
+    if (gen != _gen) return;
+    _remoteWatch.remove(sid);
+    chat.remoteUrl = '';
+    if (chat.remoteTurn) {
+      if (chat.msgs.isNotEmpty && !chat.msgs.last.isUser) chat.msgs.last.streaming = false;
+      _endTurn(chat, true);
+    } else {
+      chat.touch();
+    }
+  }
+
+  void _beginRemoteTurn(Chat chat, String sid) {
+    chat
+      ..busy = true
+      ..remoteTurn = true
+      ..hubSession = sid
+      ..canInject = true;
+  }
+
+  void _onRemoteEvent(Chat chat, String sid, Json ev) {
+    final type = ev['type'];
+    if (type == 'compilot_remote') {
+      if (ev['state'] == 'on') {
+        chat.remoteUrl = str(ev['url']);
+        if (ev['busy'] == true && !chat.busy) {
+          _current(chat);
+          _beginRemoteTurn(chat, sid);
+        }
+      } else {
+        chat.remoteUrl = '';
+      }
+      chat.touch();
+      return;
+    }
+    if (type == 'system' && ev['subtype'] == 'session_title_changed') {
+      chat.setTitle(str(ev['title']));
+      unawaited(app.refreshSessions(chat.project, quiet: true));
+      return;
+    }
+    // Um pedido feito aqui recebe os seus eventos pelo chat.send.
+    if (chat.busy && !chat.remoteTurn) return;
+
+    final injected = type == 'compilot_inject' && str(ev['by']).isNotEmpty;
+    final typed = type == 'user' && ev['isReplay'] == true && str(ev['parent_tool_use_id']).isEmpty;
+    if (injected || typed) {
+      final text = injected ? str(ev['prompt']) : userEventText(ev);
+      if (text.isEmpty) return;
+      // A repetição de uma mensagem que já está no ecrã (escrita aqui) não entra outra vez.
+      final lastUser = chat.msgs.where((m) => m.isUser).lastOrNull;
+      if (!injected && !isHumanReplay(ev) && lastUser != null && lastUser.text == text) return;
+      _splitFor(chat, text, injected ? str(ev['by']) : '');
+      _beginRemoteTurn(chat, sid);
+      chat.touch();
+      return;
+    }
+    if (type == 'result') {
+      if (!chat.remoteTurn) return;
+      closeReply(_current(chat), str(ev['result']), ev['is_error'] == true);
+      _endTurn(chat, ev['is_error'] != true);
+      return;
+    }
+    if (type != 'stream_event' && type != 'assistant' && type != 'user' && type != 'compilot_agent' && type != 'system') {
+      return;
+    }
+    if (!chat.busy && (type == 'stream_event' || type == 'assistant')) _beginRemoteTurn(chat, sid);
+    if (!chat.busy) return;
+    applyClaudeEvent(_current(chat), ev, chat.agents);
+    chat.touch();
+  }
+}

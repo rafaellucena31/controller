@@ -16,13 +16,20 @@ import 'package:web_socket_channel/web_socket_channel.dart';
 
 typedef EventHandler = void Function(String name, dynamic data);
 
+/// O mínimo que a app precisa para falar com o núcleo: chamar um método e,
+/// se ele transmitir, receber os pedaços. Os testes dão uma implementação
+/// falsa; a verdadeira é [AgentClient].
+abstract class Rpc {
+  Future<T> call<T>(String method, [dynamic params, void Function(dynamic chunk)? onChunk]);
+}
+
 class _Pending {
   final Completer<dynamic> completer = Completer<dynamic>();
   final void Function(dynamic chunk)? onChunk;
   _Pending(this.onChunk);
 }
 
-class AgentClient {
+class AgentClient implements Rpc {
   final WebSocketChannel _ch;
   final _pending = <int, _Pending>{};
   int _nextId = 1;
@@ -82,7 +89,7 @@ class AgentClient {
     _closed = true;
     for (final p in _pending.values) {
       if (!p.completer.isCompleted) {
-        p.completer.completeError(AgentException('A ligação ao núcleo fechou.'));
+        p.completer.completeError(AgentException(AgentException.closed));
       }
     }
     _pending.clear();
@@ -90,9 +97,10 @@ class AgentClient {
   }
 
   /// Chama um método. [onChunk], se existir, recebe cada pedaço antes do fim.
+  @override
   Future<T> call<T>(String method, [dynamic params, void Function(dynamic chunk)? onChunk]) {
     if (_closed) {
-      return Future.error(AgentException('Sem ligação ao núcleo.'));
+      return Future.error(AgentException(AgentException.noCore));
     }
     final id = _nextId++;
     final p = _Pending(onChunk);
@@ -110,6 +118,9 @@ class AgentClient {
 }
 
 class AgentException implements Exception {
+  static const closed = 'A ligação ao núcleo fechou.';
+  static const noCore = 'Sem ligação ao núcleo.';
+
   final String message;
   AgentException(this.message);
   @override

@@ -1,43 +1,78 @@
 import 'package:flutter/material.dart';
 
-import 'controller.dart';
+import 'state/app_state.dart';
+import 'state/settings.dart';
+import 'ui/common.dart';
 import 'ui/connect_screen.dart';
-import 'ui/home_screen.dart';
+import 'ui/shell.dart';
+import 'package:flutter/services.dart';
+import 'ui/theme.dart';
 
-void main() => runApp(const CompilotApp());
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  final settings = AppSettings();
+  await settings.load();
+  runApp(CompilotApp(state: AppState(settings: settings)));
+}
 
 class CompilotApp extends StatefulWidget {
-  const CompilotApp({super.key});
+  final AppState state;
+  const CompilotApp({super.key, required this.state});
 
   @override
   State<CompilotApp> createState() => _CompilotAppState();
 }
 
-class _CompilotAppState extends State<CompilotApp> {
-  final controller = CompilotController();
+class _CompilotAppState extends State<CompilotApp> with WidgetsBindingObserver {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
 
   @override
   void dispose() {
-    controller.dispose();
+    WidgetsBinding.instance.removeObserver(this);
+    widget.state.dispose();
     super.dispose();
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) widget.state.onResume();
+  }
+
+  @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'COMPILOT',
-      debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        useMaterial3: true,
-        colorScheme: ColorScheme.fromSeed(
-          seedColor: const Color(0xFF6C5CE7),
-          brightness: Brightness.dark,
+    final app = widget.state;
+    return AppScope(
+      state: app,
+      child: ListenableBuilder(
+        listenable: Listenable.merge([app, app.settings]),
+        builder: (context, _) => MaterialApp(
+          title: 'COMPILOT',
+          debugShowCheckedModeBanner: false,
+          // Barra de estado transparente, com os ícones a contrastar com o tema.
+          builder: (context, child) {
+            final dark = Theme.of(context).brightness == Brightness.dark;
+            return AnnotatedRegion<SystemUiOverlayStyle>(
+              value: (dark ? SystemUiOverlayStyle.light : SystemUiOverlayStyle.dark).copyWith(
+                statusBarColor: Colors.transparent,
+                systemNavigationBarColor: Colors.transparent,
+              ),
+              child: child!,
+            );
+          },
+          theme: buildTheme(Brightness.light),
+          darkTheme: buildTheme(Brightness.dark),
+          themeMode: switch (app.settings.theme) {
+            'light' => ThemeMode.light,
+            'dark' => ThemeMode.dark,
+            _ => ThemeMode.system,
+          },
+          // A chave muda com o perfil: ao trocar de ligação a navegação recomeça.
+          home: app.started ? Shell(key: ValueKey(app.profile?.id)) : const ConnectScreen(),
         ),
-      ),
-      home: ValueListenableBuilder<bool>(
-        valueListenable: controller.started,
-        builder: (_, started, __) =>
-            started ? HomeScreen(controller: controller) : ConnectScreen(controller: controller),
       ),
     );
   }

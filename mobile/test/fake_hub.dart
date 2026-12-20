@@ -1,0 +1,92 @@
+// Um hub de faz-de-conta para os testes: responde aos métodos com funções
+// dadas pelo teste, e deixa-o enviar eventos (link.status) quando quer.
+import 'dart:async';
+
+import 'package:compilot_mobile/api/models.dart';
+import 'package:compilot_mobile/core/agent_client.dart';
+import 'package:compilot_mobile/core/core_session.dart';
+import 'package:compilot_mobile/state/app_state.dart';
+import 'package:compilot_mobile/state/settings.dart';
+
+typedef Handler = FutureOr<dynamic> Function(Json params, void Function(Json chunk) emit);
+
+class FakeHub implements Rpc, CoreSession {
+  final Map<String, Handler> handlers = {};
+  final List<(String, Json)> calls = [];
+  EventHandler _onEvent = (_, __) {};
+  void Function() _onClose = () {};
+  bool closed = false;
+
+  FakeHub() {
+    // O mínimo para a app ligar e ficar parada.
+    on('link.connect', (p, _) => {'connected': true, 'target': 'teste'});
+    on('link.disconnect', (p, _) => {'connected': false, 'target': 'teste'});
+    on('hub.info', (p, _) => {'version': 't', 'features': <String>['attach.watch']});
+    on('project.list', (p, _) => [
+          {'id': 'p1', 'name': 'Projeto'}
+        ]);
+    on('session.list', (p, _) => null);
+    on('memory.info', (p, _) => {'enabled': false});
+    on('codex.info', (p, _) => throw AgentException('este hub não tem o Codex ligado (--codex)'));
+    on('cowork.watch', (p, _) => Completer<dynamic>().future);
+    on('session.usage', (p, _) => {
+          'engine': 'claude',
+          'context': {'used': 1000, 'window': 200000},
+          'total': <String, dynamic>{},
+          'accounts': <dynamic>[]
+        });
+    on('ui.prefix', (p, _) => {'prefix': ''});
+  }
+
+  void on(String method, Handler h) => handlers[method] = h;
+
+  /// Os pedidos feitos a um método, por ordem.
+  List<Json> sent(String method) => [for (final c in calls) if (c.$1 == method) c.$2];
+
+  void event(String name, Json data) => _onEvent(name, data);
+
+  @override
+  Future<T> call<T>(String method, [dynamic params, void Function(dynamic chunk)? onChunk]) async {
+    final p = asJson(params);
+    calls.add((method, p));
+    final h = handlers[method];
+    if (h == null) throw AgentException('método desconhecido: "$method"');
+    return await h(p, (c) => onChunk?.call(c)) as T;
+  }
+
+  @override
+  Rpc get rpc => this;
+  @override
+  set onEvent(EventHandler handler) => _onEvent = handler;
+  @override
+  set onClose(void Function() handler) => _onClose = handler;
+  @override
+  void close() => closed = true;
+
+  /// O núcleo morreu sem ser pedido.
+  void die() => _onClose();
+}
+
+/// Uma app ligada a um [FakeHub], pronta a usar.
+Future<AppState> openApp(FakeHub hub, {AppSettings? settings}) async {
+  final s = settings ?? AppSettings(prefs: MemoryStore(), secrets: MemoryStore());
+  final app = AppState(settings: s, startCore: (_) async => hub);
+  await app.open(Profile(id: 'x', mode: 'direct', hubAddr: 'h:1'), password: 'pw');
+  await pump();
+  return app;
+}
+
+/// Deixa correr o que está pendente (microtarefas e temporizadores a zero).
+Future<void> pump([int times = 5]) async {
+  for (var i = 0; i < times; i++) {
+    await Future<void>.delayed(Duration.zero);
+  }
+}
+
+Json delta(String text) => {
+      'type': 'stream_event',
+      'event': {
+        'type': 'content_block_delta',
+        'delta': {'type': 'text_delta', 'text': text}
+      }
+    };

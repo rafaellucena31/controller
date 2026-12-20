@@ -70,6 +70,7 @@ type turnRun struct {
 	write    bool
 	by       string // dispositivo que o fez por um link de coworking (vazio = o COMPILOT)
 	via      string // a máquina cujas ferramentas usa, num pedido feito noutro dispositivo
+	home     string // a máquina da conversa (vazio = não se sabe aqui: vê-se no índice)
 	// base: quantas mensagens a conversa tinha antes deste pedido (-1 = não se
 	// sabe). session.history corta aí enquanto ele corre: o resto vem pelos eventos.
 	base  int
@@ -219,6 +220,7 @@ func (r *turnRun) info() *RunInfo {
 // startRun regista um pedido como o que está a correr na conversa.
 func (h *Hub) startRun(r *turnRun, rt runningTurn) error {
 	defer h.cowork.bump() // corre depois de largar h.mu
+	defer h.machines.bump()
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	// O controlo remoto pode ter arrancado entre liveOf e esta reserva.
@@ -251,6 +253,7 @@ func (h *Hub) endRun(r *turnRun, res []byte, err error) {
 	h.mu.Unlock()
 	r.finish(res, err)
 	h.cowork.bump()
+	h.machines.bump() // a máquina da conversa tem menos um pedido a correr
 }
 
 // runOf devolve o pedido retomável da conversa: o que está a correr ou, se

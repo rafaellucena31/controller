@@ -62,6 +62,9 @@ type Machine struct {
 	// Só em machine.list: está ligada agora, e é a ligação que pergunta.
 	Online bool `json:"online,omitempty"`
 	Self   bool `json:"self,omitempty"`
+	// Busy: quantos pedidos estão a correr em conversas desta máquina. Quem
+	// está a ver outra máquina (ou outra instância) sabe assim quando acabam.
+	Busy int `json:"busy,omitempty"`
 }
 
 // clean valida e arruma o que uma máquina diz de si em hub.hello.
@@ -115,7 +118,7 @@ func (s *Store) SeeMachine(m Machine) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.refresh()
-	m.Online, m.Self = false, false
+	m.Online, m.Self, m.Busy = false, false, 0
 	for i := range s.data.Machines {
 		if x := &s.data.Machines[i]; x.ID == m.ID && x.Instance == m.Instance {
 			*x = m
@@ -329,10 +332,12 @@ func (h *Hub) machineListing(pr *peer, all bool) []Machine {
 	inst := pr.Instance()
 	self, _ := pr.Machine()
 	list := h.cfg.Store.Machines(inst, all)
+	busy := h.machineBusy()
 	for i := range list {
 		m := &list[i]
 		m.Online = h.machines.link(machineKey{m.Instance, m.ID}) != nil
 		m.Self = m.ID == self && m.Instance == inst
+		m.Busy = busy[machineKey{m.Instance, m.ID}]
 		if m.Online {
 			m.Seen = time.Time{}
 		}
@@ -344,6 +349,63 @@ func (h *Hub) machineListing(pr *peer, all bool) []Machine {
 		return strings.ToLower(list[i].Name) < strings.ToLower(list[j].Name)
 	})
 	return list
+}
+
+// homeOf é a máquina da conversa de um pedido: a que a conversa já tem ou, se
+// ainda não tem nenhuma, a do pedido.
+func homeOf(existing *Session, home string) string {
+	if existing != nil && existing.Machine != "" {
+		return existing.Machine
+	}
+	return home
+}
+
+// machineBusy conta, por máquina, os pedidos a correr nas conversas dela. Uma
+// conversa só do hub não conta para máquina nenhuma; uma anterior às máquinas
+// conta para a única máquina da sua instância, se só houver uma (é onde as
+// interfaces a mostram).
+func (h *Hub) machineBusy() map[machineKey]int {
+	type turn struct{ inst, session, home string }
+	h.mu.Lock()
+	var turns []turn
+	for id, rt := range h.running {
+		switch {
+		case rt.run != nil:
+			turns = append(turns, turn{rt.instance, id, rt.run.home})
+		case rt.live != nil: // um pedido em controlo remoto
+			turns = append(turns, turn{rt.instance, id, ""})
+		}
+	}
+	h.mu.Unlock()
+	out := map[machineKey]int{}
+	loose := map[string]int{}
+	for _, t := range turns {
+		home := t.home
+		if home == "" {
+			if s, ok := h.cfg.Store.Session(t.session); ok {
+				home = s.Machine
+			}
+		}
+		switch home {
+		case MachineHub:
+		case "":
+			loose[t.inst]++
+		default:
+			out[machineKey{t.inst, home}]++
+		}
+	}
+	for inst, n := range loose {
+		var only []string
+		for _, m := range h.cfg.Store.Machines(inst, false) {
+			if m.Kind == KindDesktop {
+				only = append(only, m.ID)
+			}
+		}
+		if len(only) == 1 {
+			out[machineKey{inst, only[0]}] += n
+		}
+	}
+	return out
 }
 
 func (h *Hub) machineList(pr *peer, data []byte) ([]byte, error) {

@@ -510,3 +510,152 @@ func TestSessionKeepsItsMachine(t *testing.T) {
 		t.Fatalf("a ALS pediu %d bilhetes a si própria", n)
 	}
 }
+
+// busyOf devolve os pedidos a correr de uma máquina numa lista.
+func busyOf(list []Machine, id string) int {
+	for _, m := range list {
+		if m.ID == id {
+			return m.Busy
+		}
+	}
+	return -1
+}
+
+// Cada máquina diz quantos pedidos tem a correr nas conversas dela, também a
+// quem está noutra instância (com "all"), e machine.watch avisa quando acabam:
+// é assim que a app sabe que um pedido deixado noutra empresa acabou.
+func TestMachineBusy(t *testing.T) {
+	st, _ := OpenStore(t.TempDir())
+	be := &stepBackend{step: make(chan string), dead: make(chan struct{})}
+	h := New(Config{PSK: testPSK, Store: st, Backend: be})
+	const a, b = "instancia-a-0001", "instancia-b-0002"
+	dialMachine(t, h, a, Machine{ID: "maq-als-0001", Name: "ALS", Share: ShareWrite, Visible: true}, true)
+	dialMachine(t, h, b, Machine{ID: "maq-ws-00001", Name: "WS", Share: ShareWrite, Visible: true}, true)
+	phone := dialMachine(t, h, a, Machine{ID: "maq-tel-0001", Name: "Tel", Kind: KindMobile}, false)
+	// O mesmo telemóvel, já na outra instância, a acompanhar as máquinas.
+	other := dialMachine(t, h, b, Machine{ID: "maq-tel-0001", Name: "Tel", Kind: KindMobile}, false)
+
+	var mu sync.Mutex
+	var seen [][]Machine
+	wake := make(chan struct{}, 64)
+	watched := make(chan error, 1)
+	go func() {
+		watched <- call(t, other.lc, "machine.watch", map[string]bool{"all": true}, nil, func(c []byte) {
+			var list []Machine
+			json.Unmarshal(c, &list)
+			mu.Lock()
+			seen = append(seen, list)
+			mu.Unlock()
+			wake <- struct{}{}
+		})
+	}()
+	// waitBusy espera que o machine.watch diga isto da ALS e da WS.
+	waitBusy := func(als, ws int) {
+		t.Helper()
+		deadline := time.After(5 * time.Second)
+		for {
+			mu.Lock()
+			var last []Machine
+			if len(seen) > 0 {
+				last = seen[len(seen)-1]
+			}
+			mu.Unlock()
+			if last != nil && busyOf(last, "maq-als-0001") == als && busyOf(last, "maq-ws-00001") == ws {
+				return
+			}
+			select {
+			case <-wake:
+			case <-deadline:
+				t.Fatalf("machine.watch: ALS=%d WS=%d, queria %d e %d", busyOf(last, "maq-als-0001"), busyOf(last, "maq-ws-00001"), als, ws)
+			}
+		}
+	}
+	waitBusy(0, 0)
+
+	var p Project
+	if err := call(t, phone.lc, "project.create", map[string]string{"name": "P"}, &p, nil); err != nil {
+		t.Fatal(err)
+	}
+	// Um pedido a partir da ALS: a ALS fica com um pedido a correr.
+	_, done := sendVia(t, phone.lc, map[string]any{"project": p.ID, "prompt": "olá", "detach": true, "machine": "maq-als-0001"})
+	waitBusy(1, 0)
+	// Um pedido só do hub não conta para máquina nenhuma.
+	_, doneHub := sendVia(t, phone.lc, map[string]any{"project": p.ID, "prompt": "só no hub", "detach": true, "machine": MachineHub})
+	var list []Machine
+	if err := call(t, other.lc, "machine.list", map[string]bool{"all": true}, &list, nil); err != nil {
+		t.Fatal(err)
+	}
+	if busyOf(list, "maq-als-0001") != 1 || busyOf(list, "maq-ws-00001") != 0 || busyOf(list, "maq-tel-0001") != 0 {
+		t.Fatalf("machine.list = %+v", list)
+	}
+	// O que uma máquina diz de si não mexe na conta, nem fica gravado.
+	if err := call(t, phone.lc, "hub.hello", map[string]any{"instance": a, "machine": map[string]any{"id": "maq-tel-0001", "name": "Tel", "kind": KindMobile, "busy": 7}}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if m, _ := st.Machine("maq-tel-0001", a); m.Busy != 0 {
+		t.Fatalf("o busy ficou gravado: %+v", m)
+	}
+
+	// O telemóvel sai desta instância (foi ver a outra): o pedido continua lá.
+	phone.lc.Close()
+	time.Sleep(50 * time.Millisecond)
+	if err := call(t, other.lc, "machine.list", map[string]bool{"all": true}, &list, nil); err != nil || busyOf(list, "maq-als-0001") != 1 {
+		t.Fatalf("depois de o telemóvel sair: %+v, %v", list, err)
+	}
+
+	// Os pedidos acabam: quem acompanha as máquinas fica a saber.
+	close(be.step)
+	waitBusy(0, 0)
+	<-done
+	<-doneHub
+}
+
+// Uma conversa anterior às máquinas conta para a única máquina da instância;
+// com mais do que uma, não se sabe de qual é e não conta para nenhuma.
+func TestMachineBusyOldSession(t *testing.T) {
+	st, _ := OpenStore(t.TempDir())
+	be := &stepBackend{step: make(chan string), dead: make(chan struct{})}
+	h := New(Config{PSK: testPSK, Store: st, Backend: be})
+	const inst = "instancia-a-0001"
+	old := dialHub(t, h, inst) // um agent que não se apresenta como máquina
+	als := dialMachine(t, h, inst, Machine{ID: "maq-als-0001", Name: "ALS", Share: ShareWrite}, true)
+	var p Project
+	if err := call(t, old, "project.create", map[string]string{"name": "P"}, &p, nil); err != nil {
+		t.Fatal(err)
+	}
+	_, done := sendVia(t, old, map[string]any{"project": p.ID, "prompt": "olá", "detach": true})
+	busy := func() []Machine {
+		t.Helper()
+		var list []Machine
+		if err := call(t, als.lc, "machine.list", nil, &list, nil); err != nil {
+			t.Fatal(err)
+		}
+		return list
+	}
+	if list := busy(); busyOf(list, "maq-als-0001") != 1 {
+		t.Fatalf("com uma só máquina: %+v", list)
+	}
+	dialMachine(t, h, inst, Machine{ID: "maq-ws-00001", Name: "WS"}, true)
+	if list := busy(); busyOf(list, "maq-als-0001") != 0 || busyOf(list, "maq-ws-00001") != 0 {
+		t.Fatalf("com duas máquinas: %+v", list)
+	}
+	close(be.step)
+	<-done
+}
+
+// A máquina de um pedido é a da conversa; só uma conversa sem máquina fica com
+// a de quem pede (um pedido feito noutra máquina não a muda de sítio).
+func TestHomeOf(t *testing.T) {
+	if got := homeOf(nil, "maq-b"); got != "maq-b" {
+		t.Fatalf("conversa nova = %q", got)
+	}
+	if got := homeOf(&Session{}, "maq-b"); got != "maq-b" {
+		t.Fatalf("conversa sem máquina = %q", got)
+	}
+	if got := homeOf(&Session{Machine: "maq-a"}, "maq-b"); got != "maq-a" {
+		t.Fatalf("conversa da máquina A pedida na B = %q", got)
+	}
+	if got := homeOf(&Session{Machine: MachineHub}, ""); got != MachineHub {
+		t.Fatalf("conversa do hub = %q", got)
+	}
+}

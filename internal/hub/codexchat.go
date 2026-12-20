@@ -261,6 +261,7 @@ func (h *Hub) codexChat(ctx context.Context, lc *link.Conn, inst string, p Proje
 	if req.via != nil {
 		run.via = req.via.m.ID
 	}
+	run.home = homeOf(s, req.home)
 	tctx, cancel := h.turnContext(ctx, req.Detach)
 	if err := h.startRun(run, runningTurn{cancel: cancel}); err != nil {
 		cancel()

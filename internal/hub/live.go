@@ -692,10 +692,12 @@ func (h *Hub) liveChat(ctx context.Context, lc *link.Conn, inst string, lv *live
 	}
 	h.running[lv.id] = runningTurn{cancel: func() { once.Do(func() { close(stopped) }) }, instance: inst, project: lv.project.ID, live: lv}
 	h.mu.Unlock()
+	h.machines.bump()
 	defer func() {
 		h.mu.Lock()
 		delete(h.running, lv.id)
 		h.mu.Unlock()
+		h.machines.bump()
 	}()
 
 	// Só um pedido do dono atualiza o papel guardado, que vale para o que

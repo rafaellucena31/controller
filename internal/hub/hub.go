@@ -1011,6 +1011,7 @@ func (h *Hub) chat(ctx context.Context, lc *link.Conn, inst string, req ChatRequ
 	if req.via != nil {
 		run.via = req.via.m.ID
 	}
+	run.home = homeOf(existing, req.home)
 	tctx, cancel := h.turnContext(ctx, req.Detach)
 	t.Inbox = &Inbox{}
 	if err := h.startRun(run, runningTurn{cancel: cancel, inbox: t.Inbox, fork: req.Fork}); err != nil {

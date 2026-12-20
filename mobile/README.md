@@ -15,7 +15,7 @@ Flutter (Dart)  ──ws local──►  núcleo Go (dentro da app)  ──Noise
 | Ligação | Vários perfis; modo **Auto** (tenta o hub na rede local e, se não o alcançar, vai pelo relay), só rede local ou só relay; password só no cofre do sistema e só se pedires; religar sozinha |
 | Máquinas | Os computadores ligados ao hub, com nome e estado; as conversas aparecem separadas por máquina; os pedidos usam os ficheiros dela enquanto estiver online |
 | Conversas | Projetos, conversas, resposta a transmitir, ferramentas e agentes, anexos, fila, mensagens a meio do pedido, parar, bifurcar |
-| Ficheiros | Os ficheiros que a conversa criou, alterou ou apagou, com filtro; tocar num copia o caminho (o conteúdo não se abre: está no computador) |
+| Ficheiros | Os ficheiros que a conversa criou, alterou ou apagou, com filtro; tocar num abre o conteúdo, lido pelo hub na máquina onde ele está |
 | Opções | Modo (bypass, só leitura, plan), motor (Claude ou Codex), modelo e esforço |
 | Uso | Limites das contas e tamanho da conversa |
 | Controlo remoto | Ligar e desligar, abrir no claude.ai, acompanhar o que lá se escreve |
@@ -54,6 +54,26 @@ conversa, se ele estiver ligado ao hub.
 
 O que a máquina aceita escolhe-se nela: Definições → Conversas → «Esta
 máquina» (nada, só leitura, ou leitura e escrita). A omissão é só leitura.
+
+### Ver o conteúdo de um ficheiro
+
+Na lista «Ficheiros» de uma conversa, tocar num ficheiro abre-o:
+
+```
+app ── session.file ──► hub ── lê aqui (ficheiro do hub)
+                            └─ ou pede à máquina da conversa (COMPILOT ligado ao hub)
+```
+
+- O ficheiro não está no telemóvel: é lido **na altura**, onde está. A máquina
+  tem de estar online e de aceitar pedidos de outros dispositivos (basta «só
+  leitura»); offline, a app diz que não o consegue ler.
+- Só se abrem os ficheiros que estão na lista dessa conversa, e só para ver.
+- Texto com números de linha, com ou sem quebra de linhas; «Copiar o conteúdo»
+  e «Copiar o caminho». Vem aos blocos de 256 KB («Carregar mais»), até 4 MB.
+- O que não é texto (imagens, Excel, zip) não se mostra. UTF-8, UTF-16 com
+  marca e Windows-1252 leem-se bem.
+- Precisa de um hub que o saiba fazer (`files.read`); com um anterior, tocar
+  copia o caminho, como antes. O COMPILOT das máquinas não precisa de mudar.
 
 ### Trabalhar em duas máquinas ao mesmo tempo
 

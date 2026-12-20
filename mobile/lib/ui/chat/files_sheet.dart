@@ -1,7 +1,8 @@
 // Os ficheiros em que uma conversa mexeu: o que as ferramentas criaram,
 // alteraram ou apagaram, na máquina do projeto ou no hub. A lista vem do hub
-// (session.files); a app só a mostra. O conteúdo dos ficheiros não se abre
-// aqui: estão na outra máquina.
+// (session.files); a app só a mostra. Tocar num ficheiro abre o conteúdo, que
+// o hub vai ler onde o ficheiro está (file_view.dart); com um hub anterior,
+// que não o sabe fazer, tocar copia o caminho.
 
 import 'dart:async';
 
@@ -13,6 +14,7 @@ import '../../state/app_state.dart';
 import '../../state/chat_store.dart';
 import '../common.dart';
 import '../theme.dart';
+import 'file_view.dart';
 
 const _actionLabel = {'created': 'criado', 'modified': 'alterado', 'deleted': 'apagado'};
 
@@ -140,11 +142,15 @@ class _FilesSheetState extends State<_FilesSheet> {
                   file: f,
                   where: _where(f),
                   copied: _copied == f.path,
-                  onTap: () => _copy(f.path),
+                  onTap: () => _app.hub.filesRead ? _open(f) : _copy(f.path),
+                  onCopy: _app.hub.filesRead ? () => _copy(f.path) : null,
                 ),
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
-                child: Text('Toca num ficheiro para copiar o caminho.',
+                child: Text(
+                    _app.hub.filesRead
+                        ? 'Toca num ficheiro para ver o conteúdo.'
+                        : 'Toca num ficheiro para copiar o caminho.',
                     style: TextStyle(color: p.muted, fontSize: 12)),
               ),
             ],
@@ -152,6 +158,13 @@ class _FilesSheetState extends State<_FilesSheet> {
         );
       },
     );
+  }
+
+  void _open(ConversationFile f) {
+    if (widget.chat.isNew) return;
+    final session = widget.chat.key;
+    Navigator.of(context).push(MaterialPageRoute<void>(
+        builder: (_) => FileViewPage(session: session, file: f, where: _where(f))));
   }
 
   /// Em que máquina está o ficheiro, pelo nome que ela tem na app.
@@ -169,7 +182,11 @@ class _FileRow extends StatelessWidget {
   final String where;
   final bool copied;
   final VoidCallback onTap;
-  const _FileRow({super.key, required this.file, required this.where, required this.copied, required this.onTap});
+
+  /// Com isto, a linha ganha um botão para copiar o caminho (tocar abre o ficheiro).
+  final VoidCallback? onCopy;
+  const _FileRow(
+      {super.key, required this.file, required this.where, required this.copied, required this.onTap, this.onCopy});
 
   @override
   Widget build(BuildContext context) {
@@ -221,6 +238,13 @@ class _FileRow extends StatelessWidget {
                 ),
             ]),
           ),
+          if (onCopy != null)
+            IconButton(
+              tooltip: 'Copiar o caminho',
+              visualDensity: VisualDensity.compact,
+              icon: Icon(Icons.copy, size: 18, color: p.muted),
+              onPressed: onCopy,
+            ),
         ]),
       ),
     );

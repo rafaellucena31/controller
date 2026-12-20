@@ -5,6 +5,9 @@
 // listas vazias podem vir como null, e as datas são RFC 3339 com até 9 casas
 // decimais (ver [parseTime]).
 
+import 'dart:convert';
+import 'dart:typed_data';
+
 typedef Json = Map<String, dynamic>;
 
 Json asJson(dynamic v) => v is Map ? v.cast<String, dynamic>() : <String, dynamic>{};
@@ -80,6 +83,58 @@ class HubInfo {
 
   /// O hub conhece as máquinas ligadas e aceita pedidos «a partir de» uma.
   bool get machines => features.contains('machines');
+
+  /// O hub dá o conteúdo dos ficheiros da lista de uma conversa (session.file).
+  bool get filesRead => features.contains('files.read');
+}
+
+/// Um bloco do conteúdo de um ficheiro da lista de uma conversa. O hub lê-o
+/// onde o ficheiro está: nele próprio ou na máquina da conversa.
+class FileChunk {
+  /// text | binary (sem dados) | missing (o ficheiro já não existe)
+  final String kind;
+
+  /// '' = UTF-8 ou um byte por letra; 'utf-16le' / 'utf-16be'.
+  final String encoding;
+  final Uint8List data;
+  final int offset;
+
+  /// O ficheiro acaba neste bloco.
+  final bool eof;
+
+  /// Até onde o hub deixa pedir.
+  final int max;
+
+  /// O nome da máquina de onde veio.
+  final String from;
+
+  const FileChunk({
+    required this.kind,
+    required this.data,
+    this.encoding = '',
+    this.offset = 0,
+    this.eof = true,
+    this.max = 0,
+    this.from = '',
+  });
+
+  factory FileChunk.fromJson(Json j) {
+    Uint8List data;
+    try {
+      data = base64Decode(str(j['data']));
+    } on FormatException {
+      data = Uint8List(0);
+    }
+    return FileChunk(
+      kind: str(j['kind']),
+      encoding: str(j['encoding']),
+      data: data,
+      offset: intOf(j['offset']),
+      eof: j['eof'] == true,
+      max: intOf(j['max']),
+      from: str(j['from']),
+    );
+  }
 }
 
 /// Marca, em [Session.machine], uma conversa que é só do hub.

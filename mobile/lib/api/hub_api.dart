@@ -91,6 +91,18 @@ class HubApi {
   Future<List<ConversationFile>> sessionFiles(String session) async =>
       listOf(await rpc.call<dynamic>('session.files', {'session': session}), ConversationFile.fromJson);
 
+  /// Um bloco do conteúdo de um ficheiro dessa lista, a partir de [offset]
+  /// (só em hubs com files.read). A máquina do ficheiro tem de estar ligada
+  /// ao hub e aceitar pedidos de outros dispositivos.
+  Future<FileChunk> sessionFile(String session, ConversationFile file, {int offset = 0}) async =>
+      FileChunk.fromJson(asJson(await rpc.call<dynamic>('session.file', {
+        'session': session,
+        'path': file.path,
+        'machine': file.machine,
+        'host': file.host,
+        'offset': offset,
+      })));
+
   // --- pedidos ---
 
   /// Envia um pedido. [params] é o ChatRequest do hub; [onChunk] recebe cada

@@ -68,6 +68,33 @@ app ◄── 1.º evento: machine {state: online|offline|denied, write} ── 
   hub que aceitaram ser vistas. Escolher uma reabre o núcleo com a instância
   dela (a moldura da app fica; só a lista recomeça).
 
+### Ver um ficheiro da conversa
+
+A lista de ficheiros de uma conversa (`session.files`) só traz caminhos. Para
+ver o conteúdo, a app pede-o ao hub, um bloco de cada vez:
+
+```
+app ── session.file {session, path, machine, host, offset} ──► hub
+        ficheiro do hub:          lido no hub
+        ficheiro de uma máquina:  hub ── machine.grant (leitura) + tool.invoke transfer.read ──► agent do PC
+app ◄── {kind: text|binary|missing, data, eof, encoding, max, from} ── hub
+```
+
+- **O caminho não é escolhido por quem pede**: o hub só lê o que está no
+  registo de ficheiros dessa conversa (caminho, máquina e nome na rede iguais).
+- **Quem decide é o computador**, como nos pedidos: o bilhete é o mesmo
+  `machine.grant`, só de leitura, e fica limitado à pasta do projeto. Por isso
+  o COMPILOT das máquinas não mudou.
+- **Um bilhete por máquina e projeto, não por bloco**: o agent só mantém 64
+  bilhetes dados a outros dispositivos e deita fora os mais antigos; um por
+  bloco lido acabava com o de um pedido a correr. O hub guarda o bilhete
+  enquanto a ligação da máquina durar e pede outro se ele deixar de valer.
+- **Só para ver**: blocos de 256 KB (o tamanho que as cópias já usam, por causa
+  do ping da ligação), até 4 MB. Um byte nulo no primeiro bloco = binário, e o
+  conteúdo não segue. A codificação decide-se na app: UTF-8 se for válido,
+  senão um byte por letra; o hub só avisa da marca de UTF-16.
+- Hubs que o sabem fazer anunciam `files.read`.
+
 ### Duas máquinas ao mesmo tempo
 
 Uma ligação é de uma só instância, por isso estar em duas empresas é alternar.
@@ -157,7 +184,7 @@ O núcleo corre sem ferramentas (`tools.New(nil, nil)`), como o `--serve` sem
 - **Avisos com a app fechada**: o sistema suspende a app em segundo plano; para
   avisar do fim de um pedido nesse caso (na máquina à vista ou noutra) é
   preciso um serviço em primeiro plano ou *push* a partir do hub.
-- **Abrir um ficheiro alterado**: a lista de ficheiros da conversa só mostra os
-  caminhos; ver o conteúdo pede lê-lo pela máquina (ela tem de estar online).
+- **Ver imagens e diferenças**: um ficheiro alterado abre-se como texto; não
+  há realce de sintaxe, nem imagens, nem o que mudou em relação a antes.
 - **Artefactos como página**: a app mostra os ficheiros da cópia; correr a
   página sem rede, como na secretária, pede uma WebView isolada.

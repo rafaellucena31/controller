@@ -15,7 +15,7 @@ import { initPinned, stopPinned, syncPinned, taskbarIcon } from './pinned';
 import { deleteEnv, listEnv, revealEnv, setEnv } from './envvars';
 import { confirmFileClose, registerFiles } from './files-ipc';
 import { browserSettingsChanged, browserTitleChanged, initBrowser, openBrowser, stopBrowser } from './browser';
-import { hubAddressError, ICON_PRESETS, LOCK_BACKGROUNDS, NOTIFY_SOUNDS, type AgentState, type AppearanceInfo, type ArtifactPayload, type CopilotInfo, type Executor, type HubMode, type LockImage, type PublicSettings, type SettingsPatch, type UnlockResult } from '../shared';
+import { hubAddressError, ICON_PRESETS, LOCK_BACKGROUNDS, MAX_MACHINE_NAME, NOTIFY_SOUNDS, type MachineShare, type AgentState, type AppearanceInfo, type ArtifactPayload, type CopilotInfo, type Executor, type HubMode, type LockImage, type PublicSettings, type SettingsPatch, type UnlockResult } from '../shared';
 
 interface StoredSettings {
   hubMode: HubMode;
@@ -34,6 +34,11 @@ interface StoredSettings {
   instanceId: string;
   /** Prefixo do título das conversas novas. */
   sessionPrefix: string;
+  /** Esta máquina no hub: o id (gerado na primeira execução), o nome e o que aceita de outros dispositivos. */
+  machineId: string;
+  machineName: string;
+  machineShare: MachineShare;
+  machineVisible: boolean;
   /** Modelo e esforço quando o compositor está em «omissão» (vazio = os do Claude Code). */
   defaultModel: string;
   defaultEffort: string;
@@ -71,6 +76,10 @@ const defaults: StoredSettings = {
   executor: 'claude',
   instanceId: '',
   sessionPrefix: '',
+  machineId: '',
+  machineName: '',
+  machineShare: 'read',
+  machineVisible: true,
   defaultModel: '',
   defaultEffort: '',
   locked: false,
@@ -131,6 +140,19 @@ function loadSettings(): void {
   }
   // Cada instalação nasce com o seu código; para partilhar projetos com outra
   // máquina, copia-se o código de uma para a outra nas Definições.
+  if (typeof settings.machineName !== 'string') settings.machineName = '';
+  if (settings.machineShare !== '' && settings.machineShare !== 'read' && settings.machineShare !== 'write') settings.machineShare = defaults.machineShare;
+  settings.machineVisible = settings.machineVisible !== false;
+  // O id da máquina também nasce com a instalação e não muda: é por ele que o
+  // hub sabe de que máquina são as conversas, mesmo que o nome mude.
+  if (typeof settings.machineId !== 'string' || !instanceRe.test(settings.machineId)) {
+    settings.machineId = randomUUID();
+    try {
+      saveSettings();
+    } catch {
+      // sem disco para gravar: o id vale só para esta execução
+    }
+  }
   if (typeof settings.instanceId !== 'string' || !instanceRe.test(settings.instanceId)) {
     settings.instanceId = randomUUID();
     try {
@@ -251,6 +273,7 @@ function publicSettings(): PublicSettings {
     serverRoomDefault: serverRoomDefault(),
     serverRelayFile: serverRelayFile(),
     serverRelayReady: serverRelayReady(),
+    hostName: hostname(),
     hasToken: !!tokenEnc,
     hasPassword: !!passwordEnc,
     canEncrypt: safeStorage.isEncryptionAvailable(),
@@ -531,6 +554,13 @@ function applyPatch(p: SettingsPatch): void {
     if ([...prefix].length > MAX_PREFIX) throw new Error(`O prefixo das conversas tem no máximo ${MAX_PREFIX} caracteres.`);
     settings.sessionPrefix = prefix;
   }
+  if (typeof p.machineName === 'string') {
+    const name = p.machineName.replace(/\s+/g, ' ').trim();
+    if ([...name].length > MAX_MACHINE_NAME) throw new Error(`O nome da máquina tem no máximo ${MAX_MACHINE_NAME} caracteres.`);
+    settings.machineName = name;
+  }
+  if (p.machineShare === '' || p.machineShare === 'read' || p.machineShare === 'write') settings.machineShare = p.machineShare;
+  if (typeof p.machineVisible === 'boolean') settings.machineVisible = p.machineVisible;
   if (typeof p.defaultModel === 'string') {
     const m = p.defaultModel.trim();
     if (m !== '' && !modelRe.test(m)) throw new Error('Nome de modelo inválido (ex.: opus, sonnet ou claude-opus-5-5).');
@@ -961,10 +991,10 @@ if (!app.requestSingleInstanceLock()) {
     ipcMain.handle('settings:set', async (_e, patch: SettingsPatch) => {
       if (settings.locked) throw new Error('O COMPILOT está bloqueado.');
       // Só o que o agent usa pede um agent novo. As pastas (pontos de partida
-      // que a interface mostra), o prefixo (a interface manda-o ao agent) e o
+      // que a interface mostra), o prefixo e a máquina (a interface manda-os ao agent) e o
       // modelo e esforço por omissão (vão em cada pedido) mudam sem desligar do hub.
       const agentView = () => {
-        const { roots, sessionPrefix, defaultModel, defaultEffort, lockHash, locked, autoLockMinutes, serverRelay, serverRoom, windowTitle, appIcon, lockBackground, lockHideForm, notifySound, notifyOnlyAway, notifyVolume, ...rest } = settings;
+        const { roots, sessionPrefix, machineName, machineShare, machineVisible, defaultModel, defaultEffort, lockHash, locked, autoLockMinutes, serverRelay, serverRoom, windowTitle, appIcon, lockBackground, lockHideForm, notifySound, notifyOnlyAway, notifyVolume, ...rest } = settings;
         return JSON.stringify(rest);
       };
       const before = agentView();

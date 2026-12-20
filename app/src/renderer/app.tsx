@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
-import { hubAddressError, LOCK_BACKGROUNDS, LOCK_REVEAL_CLICKS, NOTIFY_SOUNDS, type AgentState, type AppearanceInfo, type CompilotApi, type CopilotInfo, type Executor, type PublicSettings, type SettingsPatch } from '../shared';
+import { hubAddressError, LOCK_BACKGROUNDS, LOCK_REVEAL_CLICKS, machineDisplayName, MAX_MACHINE_NAME, NOTIFY_SOUNDS, type MachineShare, type AgentState, type AppearanceInfo, type CompilotApi, type CopilotInfo, type Executor, type PublicSettings, type SettingsPatch } from '../shared';
 import { AgentClient, type AdminStatus, type AttachResult, type CodexInfo, type ExtractConfig, type ExtractInfo, type HistoryMessage, type LinkStatus, type Plan, type Project, type Session, type TurnResult } from './agent';
 import { settleAgents, toolDetail, toolName, type AgentRun } from './agents';
 import { AgentsBadge, AgentsCtx } from './agents-ui';
@@ -690,6 +690,9 @@ function SettingsPage(props: {
   const [serverRoom, setServerRoom] = useState(s.serverRoom ?? '');
   const [instanceId, setInstanceId] = useState(s.instanceId);
   const [sessionPrefix, setSessionPrefix] = useState(s.sessionPrefix ?? '');
+  const [machineName, setMachineName] = useState(s.machineName ?? '');
+  const [machineShare, setMachineShare] = useState<MachineShare>(s.machineShare ?? 'read');
+  const [machineVisible, setMachineVisible] = useState(s.machineVisible !== false);
   const [defaultModel, setDefaultModel] = useState(s.defaultModel ?? '');
   // «outro…»: um modelo escrito à mão (um id completo, por exemplo).
   const [otherModel, setOtherModel] = useState(() => !!s.defaultModel && !MODELS.includes(s.defaultModel));
@@ -837,6 +840,9 @@ function SettingsPage(props: {
         notifyVolume,
         instanceId: instanceId.trim(),
         sessionPrefix,
+        machineName,
+        machineShare,
+        machineVisible,
         defaultModel,
         defaultEffort,
         hubMode,
@@ -964,6 +970,26 @@ function SettingsPage(props: {
         <label>
           Prefixo do título
           <input value={sessionPrefix} onChange={(e) => setSessionPrefix(e.target.value)} placeholder="ex.: [WS] ou ALS ·" maxLength={40} spellCheck={false} />
+        </label>
+
+        <h3>Esta máquina</h3>
+        <p className="hint">É com este nome que a máquina aparece no hub e na app móvel, que mostra as conversas de cada máquina e se ela está ligada. Vazio usa o prefixo das conversas e o nome na rede.</p>
+        <label>
+          Nome da máquina
+          <input value={machineName} onChange={(e) => setMachineName(e.target.value)} placeholder={machineDisplayName('', sessionPrefix, s.hostName ?? '')} maxLength={MAX_MACHINE_NAME} spellCheck={false} />
+        </label>
+        <label>
+          Pedidos feitos noutros dispositivos
+          <select value={machineShare} onChange={(e) => setMachineShare(e.target.value as MachineShare)}>
+            <option value="">Não usam esta máquina</option>
+            <option value="read">Podem ler os ficheiros desta máquina</option>
+            <option value="write">Podem ler, alterar ficheiros e correr comandos</option>
+          </select>
+        </label>
+        <p className="hint">Com o COMPILOT ligado ao hub, um pedido que faças na app móvel numa conversa desta máquina corre como se fosse feito aqui: na pasta do projeto, com as ferramentas desta máquina. Quem pode fazê-lo é quem tem a password do link e o código desta instância. Com esta máquina desligada, o pedido corre na mesma, sem os ficheiros dela.</p>
+        <label className="check">
+          <input type="checkbox" checked={machineVisible} onChange={(e) => setMachineVisible(e.target.checked)} />
+          Aparecer na lista de máquinas de quem se liga ao hub com outra instância (leva o código desta instância)
         </label>
 
         <h3>Modelo e esforço por omissão</h3>
@@ -1852,6 +1878,22 @@ function App() {
     if (!client) return;
     client.call('ui.prefix', { prefix: sessionPrefix }).catch(fail);
   }, [client, sessionPrefix, fail]);
+
+  // A máquina (o nome, o que aceita de outros dispositivos) e a pasta de cada
+  // projeto também vivem no agent local: é ele que se apresenta ao hub e que
+  // responde quando um pedido feito noutro dispositivo quer usar esta máquina.
+  const machineId = settings?.machineId ?? '';
+  const machineLabel = machineDisplayName(settings?.machineName ?? '', sessionPrefix, settings?.hostName ?? '');
+  const machineShare = settings?.machineShare ?? '';
+  const machineVisible = settings?.machineVisible !== false;
+  const hostName = settings?.hostName ?? '';
+  const firstRoot = settings?.roots[0] ?? '';
+  useEffect(() => {
+    if (!client || !machineId) return;
+    client
+      .call('ui.machine', { id: machineId, name: machineLabel, host: hostName, kind: 'desktop', share: machineShare, visible: machineVisible, folders, root: firstRoot })
+      .catch(fail);
+  }, [client, machineId, machineLabel, hostName, machineShare, machineVisible, folders, firstRoot, fail]);
 
   // Modelo e esforço de cada pedido: os do compositor ou, em «omissão», os das
   // Definições; vazio deixa o Claude Code escolher.

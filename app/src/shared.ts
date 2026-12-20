@@ -63,6 +63,16 @@ export interface PublicSettings {
   instanceId: string;
   /** Vai à frente do título de cada conversa nova (vazio = nenhum). */
   sessionPrefix: string;
+  /** O id com que esta máquina se apresenta ao hub; gerado na primeira execução. */
+  machineId: string;
+  /** O nome desta máquina no hub (vazio = o prefixo das conversas e o nome na rede). */
+  machineName: string;
+  /** O que esta máquina aceita de pedidos feitos noutros dispositivos (a app móvel). */
+  machineShare: MachineShare;
+  /** A máquina aparece a ligações de outras instâncias, com o código desta. */
+  machineVisible: boolean;
+  /** O nome desta máquina na rede. */
+  hostName: string;
   /** Modelo quando o compositor está em «omissão» (vazio = o do Claude Code). */
   defaultModel: string;
   /** Esforço quando o compositor está em «omissão» (vazio = o do Claude Code). */
@@ -170,6 +180,9 @@ export interface SettingsPatch {
   executor?: Executor;
   instanceId?: string;
   sessionPrefix?: string;
+  machineName?: string;
+  machineShare?: MachineShare;
+  machineVisible?: boolean;
   defaultModel?: string;
   defaultEffort?: string;
   autoLockMinutes?: number;
@@ -343,4 +356,23 @@ export interface BrowserBarApi {
   cmd(c: 'back' | 'forward' | 'reload' | 'stop' | 'retry' | 'focus-page' | 'copy'): void;
   onState(cb: (s: BrowserState) => void): () => void;
   onFocusAddress(cb: () => void): () => void;
+}
+
+/** O que a máquina aceita de outros dispositivos: nada, só leitura, ou leitura e escrita. */
+export type MachineShare = '' | 'read' | 'write';
+
+/** Tamanho máximo do nome de uma máquina (o hub recusa mais). */
+export const MAX_MACHINE_NAME = 60;
+
+/**
+ * O nome com que a máquina aparece no hub: o escolhido nas Definições ou, sem
+ * ele, o prefixo das conversas (sem parênteses nem pontuação à volta) e o nome
+ * na rede. Ex.: prefixo «[WS]» na máquina WSPTLWLB4M2W273 dá «WS WSPTLWLB4M2W273».
+ */
+export function machineDisplayName(name: string, prefix: string, host: string): string {
+  const chosen = name.replace(/\s+/g, ' ').trim();
+  if (chosen) return [...chosen].slice(0, MAX_MACHINE_NAME).join('');
+  const tag = prefix.replace(/^[\s\[\](){}<>·:|\-–—]+|[\s\[\](){}<>·:|\-–—]+$/g, '').replace(/\s+/g, ' ');
+  const auto = [tag, host.trim()].filter(Boolean).join(' ') || 'COMPILOT';
+  return [...auto].slice(0, MAX_MACHINE_NAME).join('');
 }

@@ -47,3 +47,8 @@ kotlin {
 flutter {
     source = "../.."
 }
+
+dependencies {
+    // FileProvider: entregar a outra app um ficheiro que o utilizador pediu para abrir.
+    implementation("androidx.core:core:1.13.1")
+}

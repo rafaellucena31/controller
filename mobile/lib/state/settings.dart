@@ -280,6 +280,10 @@ class AppSettings extends ChangeNotifier {
   /// Avisar com som/vibração quando um pedido acaba.
   bool notify = true;
 
+  /// Se o hub parar a meio de um pedido feito aqui, a app pede sozinha para
+  /// continuar quando a ligação voltar.
+  bool autoContinue = true;
+
   /// No tablet: a lista de conversas fica escondida enquanto há uma conversa
   /// aberta, para a conversa ocupar o ecrã todo.
   bool listHidden = false;
@@ -301,6 +305,7 @@ class AppSettings extends ChangeNotifier {
         defaultEffort = str(j['defaultEffort']);
         theme = const ['system', 'light', 'dark'].contains(j['theme']) ? j['theme'] as String : 'system';
         notify = j['notify'] != false;
+        autoContinue = j['autoContinue'] != false;
         listHidden = j['listHidden'] == true;
         options = ChatOptions.fromJson(asJson(j['options']));
       } catch (_) {
@@ -335,6 +340,7 @@ class AppSettings extends ChangeNotifier {
           'defaultEffort': defaultEffort,
           'theme': theme,
           'notify': notify,
+          'autoContinue': autoContinue,
           'listHidden': listHidden,
           'options': options.toJson(),
         }));

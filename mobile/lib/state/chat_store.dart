@@ -10,6 +10,7 @@
 //    as ferramentas para aqui): só o observa com remote.watch.
 
 import 'dart:async';
+import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 
@@ -26,6 +27,26 @@ const noteLive =
     'A ligação caiu a meio. Com o controlo remoto ligado o pedido continua no hub; o resto aparece aqui quando a ligação voltar.';
 const noteElsewhere =
     'Este pedido está a ser acompanhado noutro dispositivo. A resposta aparece aqui quando acabar.';
+const noteResend = 'Sem ligação ao hub. O pedido segue assim que a ligação voltar.';
+
+/// Um pedido interrompido usava os ficheiros de uma máquina que ainda não
+/// voltou a ligar-se ao hub: continuar já era correr sem eles.
+String noteWaitMachine(String name) => 'À espera de «$name» voltar a ligar-se ao hub para continuar o pedido…';
+String errMachineAway(String name) =>
+    'O pedido foi interrompido e «$name» ainda não voltou a ligar-se ao hub. Pede para continuar quando ela estiver online.';
+
+/// O que a app pede sozinha quando o hub parou a meio de um pedido feito aqui.
+const continuePrompt = 'Continua de onde ficaste: o pedido anterior foi interrompido a meio.';
+
+/// Quem «escreveu» um pedido que a app fez sozinha.
+const autoBy = 'automático';
+const errInterrupted = 'O hub parou a meio deste pedido (foi reiniciado). Vê o que ficou feito e pede para continuar.';
+
+/// Quantas vezes seguidas a app retoma sozinha a mesma conversa, e quantas
+/// vezes volta a enviar um pedido que o hub nunca chegou a receber.
+const maxAutoContinue = 2;
+const maxResend = 3;
+
 const _gapDropped =
     '\n\n_(parte desta resposta perdeu-se com a queda da ligação; reabre a conversa no fim para a ver inteira)_\n\n';
 const _gapFound = '_(o início desta resposta já não está no hub; reabre a conversa no fim para a ver inteira)_\n\n';
@@ -38,7 +59,22 @@ class Queued {
   final List<Attachment> atts;
   final bool fork;
   final ChatOptions options;
-  Queued(this.prompt, this.atts, this.fork, this.options);
+
+  /// A app fez este pedido sozinha, para retomar um que o hub interrompeu.
+  final bool auto;
+
+  /// A máquina (id) por que este pedido espera antes de seguir: a de um
+  /// pedido interrompido que usava os ficheiros dela.
+  final String waitFor;
+
+  /// A chave com que o hub reconhece este pedido se ele for enviado outra vez
+  /// (a ligação caiu e não se sabe se o primeiro envio chegou).
+  final String key = _newKey();
+  Queued(this.prompt, this.atts, this.fork, this.options, {this.auto = false, this.waitFor = ''});
+
+  static final _rnd = Random.secure();
+  static const _alphabet = 'abcdefghijklmnopqrstuvwxyz0123456789';
+  static String _newKey() => List.generate(24, (_) => _alphabet[_rnd.nextInt(_alphabet.length)]).join();
 }
 
 /// Uma conversa aberta na app. A chave é o id da conversa no hub, ou uma
@@ -85,6 +121,9 @@ class Chat extends ChangeNotifier {
   /// O que o hub disse da máquina no início do último pedido feito aqui.
   TurnMachine? via;
 
+  /// Para a espera pela máquina de um pedido que ia continuar sozinho.
+  void Function()? _stopWait;
+
   /// O último pedido pediu escrita na máquina.
   bool askedWrite = false;
 
@@ -100,6 +139,9 @@ class Chat extends ChangeNotifier {
 
   /// Mensagens a meio escritas aqui cujo eco ainda não chegou.
   int _ownInjects = 0;
+
+  /// Vezes seguidas que a app retomou sozinha um pedido interrompido.
+  int _autoRuns = 0;
 
   Chat(this.key, this.project, [this.title = '']);
 
@@ -133,12 +175,20 @@ class TurnError implements Exception {
   String toString() => message;
 }
 
-/// O pedido foi resolvido de outra maneira (a conversa foi relida): nada a mostrar.
-class _Handled implements Exception {}
+/// O pedido foi resolvido de outra maneira (a conversa foi relida): nada a
+/// mostrar. Sem [notify], o trabalho ainda não acabou (vai ser retomado) e
+/// não se avisa que o pedido terminou.
+class _Handled implements Exception {
+  final bool notify;
+  _Handled({this.notify = true});
+}
 
 class ChatStore {
   final AppState app;
   ChatStore(this.app);
+
+  /// Quanto um pedido que ia continuar sozinho espera pela máquina dele.
+  Duration machineWait = const Duration(minutes: 2);
 
   final Map<String, Chat> _chats = {};
   final Set<Chat> _shown = {};
@@ -306,8 +356,9 @@ class ChatStore {
 
   /// Põe um pedido na fila da conversa. Se houver um a correr e o motor o
   /// permitir, segue já como mensagem a meio do pedido.
+  /// Sem ligação fica na fila e segue quando ela voltar (ver [onLinkUp]).
   void send(Chat chat, String prompt, {List<Attachment> atts = const []}) {
-    if (!app.connected) throw AgentException('Sem ligação ao hub.');
+    if (app.api == null) throw AgentException(AgentException.noCore);
     final text = prompt.trim().isEmpty && atts.isNotEmpty ? 'Vê os anexos.' : prompt.trim();
     if (text.isEmpty) return;
     final fork = chat.isNew && chat.forkOf.isNotEmpty;
@@ -328,13 +379,21 @@ class ChatStore {
   }
 
   Future<void> cancel(Chat chat) async {
+    final stop = chat._stopWait;
+    if (stop != null) return stop(); // ainda nem foi enviado: só espera pela máquina
     if (chat.hubSession.isEmpty) return;
     await _api.cancel(chat.hubSession);
   }
 
   // --- reações ao estado da ligação e às listas ---
 
-  void onLinkUp() => drain();
+  /// A ligação voltou: seguem os pedidos que ficaram na fila sem ela.
+  void onLinkUp() {
+    drain();
+    for (final chat in _chats.values.toList()) {
+      unawaited(_tryInject(chat));
+    }
+  }
 
   /// Chegou a lista de conversas de um projeto: acerta títulos e motores e,
   /// para as conversas no ecrã, acompanha o que estiver a correr.
@@ -476,6 +535,7 @@ class ChatStore {
       if (fresh && engine == 'codex') 'engine': 'codex',
       if (model.isNotEmpty) 'model': model,
       if (effort.isNotEmpty) 'effort': effort,
+      if (app.hub.turnLookup) 'key': q.key,
       if (q.atts.isNotEmpty) 'attachments': q.atts.map((a) => a.toJson()).toList(),
       if (fresh && chat.memoryFrom != null) 'memory_from': chat.memoryFrom,
       if (via.isNotEmpty) 'machine': via,
@@ -492,7 +552,7 @@ class ChatStore {
         : (q.options.engine == 'codex' && app.codex != null ? 'codex' : 'claude');
     chat.engine = engine;
     chat.msgs
-      ..add(ChatMsg.user(q.prompt, atts: q.atts))
+      ..add(ChatMsg.user(q.prompt, atts: q.atts, by: q.auto ? autoBy : ''))
       ..add(ChatMsg.reply());
     chat
       ..busy = true
@@ -506,20 +566,33 @@ class ChatStore {
     final track = _Track();
     void onEvent(Json ev) => _onTurnEvent(chat, track, ev, found: false, fork: fork);
     var ok = false;
+    var notify = true;
     try {
-      TurnResult res;
-      final epoch = app.linkEpoch;
-      try {
-        res = await _api.send(_sendParams(chat, q, origin, fork, engine), onEvent);
-      } catch (e) {
-        res = await _recover(chat, track, e, epoch, onEvent);
+      // Entrou na fila sem ligação, ou a ligação acabou de voltar: só com o
+      // que o hub suporta se sabe se o pedido leva chave.
+      if (!app.connected) {
+        _current(chat).note = noteResend;
+        chat.touch();
+        await app.waitConnected();
+        if (gen != _gen) return;
+        _current(chat).note = '';
       }
+      await app.hubReady;
+      if (gen != _gen) return;
+      if (q.waitFor.isNotEmpty) {
+        await _waitMachine(chat, q.waitFor, gen);
+        if (gen != _gen) return;
+      }
+      final res = await _sendTurn(chat, q, track, _sendParams(chat, q, origin, fork, engine), onEvent, 0);
       if (gen != _gen) return;
       closeReply(_current(chat), res.text, res.isError);
       _rekey(chat, res.sessionId);
       ok = !res.isError;
-    } on _Handled {
+      chat._autoRuns = 0;
+    } on _Handled catch (h) {
       ok = true;
+      notify = h.notify;
+      if (notify) chat._autoRuns = 0;
     } catch (e) {
       if (gen != _gen) return;
       final cur = _current(chat);
@@ -529,11 +602,45 @@ class ChatStore {
         cur.error = e.toString();
       }
     } finally {
-      if (gen == _gen) _endTurn(chat, ok);
+      if (gen == _gen) _endTurn(chat, ok, notify: notify);
     }
   }
 
-  void _endTurn(Chat chat, bool ok) {
+  /// Espera que a máquina [id] volte a ligar-se ao hub, até [machineWait].
+  /// Depois de um reinício do hub a app volta primeiro do que os
+  /// computadores: sem esta espera, o pedido que continua sozinho corria sem
+  /// os ficheiros da máquina.
+  Future<void> _waitMachine(Chat chat, String id, int gen) async {
+    bool back() => app.machine(id)?.online ?? false;
+    if (back()) return;
+    final name = app.machine(id)?.name ?? chat.via?.name ?? id;
+    _current(chat).note = noteWaitMachine(name);
+    chat.touch();
+    final done = Completer<String>();
+    void end(String how) {
+      if (!done.isCompleted) done.complete(how);
+    }
+
+    void check() {
+      if (gen != _gen || back()) end('');
+    }
+
+    final timer = Timer(machineWait, () => end(errMachineAway(name)));
+    chat._stopWait = () => end(errInterrupted);
+    app.addListener(check);
+    try {
+      final error = await done.future;
+      if (gen != _gen) return;
+      _current(chat).note = '';
+      if (error.isNotEmpty) throw TurnError(error);
+    } finally {
+      timer.cancel();
+      chat._stopWait = null;
+      app.removeListener(check);
+    }
+  }
+
+  void _endTurn(Chat chat, bool ok, {bool notify = true}) {
     chat
       ..busy = false
       ..watching = false
@@ -544,7 +651,7 @@ class ChatStore {
     chat.agents.settle(keepBackground: chat.remoteUrl.isNotEmpty);
     chat.touch();
     app.touch();
-    onTurnDone?.call(chat, ok);
+    if (notify) onTurnDone?.call(chat, ok);
     unawaited(app.refreshSessions(chat.project, quiet: true));
     unawaited(refreshUsage(chat));
     unawaited(refreshFiles(chat));
@@ -552,29 +659,168 @@ class ChatStore {
     drain();
   }
 
+  /// Envia o pedido ao hub e fica até ao resultado; [sent] conta os envios
+  /// repetidos do mesmo pedido.
+  Future<TurnResult> _sendTurn(
+      Chat chat, Queued q, _Track track, Json params, void Function(Json) onEvent, int sent) async {
+    final epoch = app.linkEpoch;
+    try {
+      return await _api.send(params, onEvent);
+    } catch (e) {
+      return _recover(chat, q, track, params, e, epoch, onEvent, sent);
+    }
+  }
+
   /// O chat.send falhou: se foi a ligação ou outro cliente que tomou o pedido,
   /// continua a acompanhá-lo; senão o erro é do próprio pedido.
-  Future<TurnResult> _recover(Chat chat, _Track track, Object error, int epoch, void Function(Json) onEvent) async {
+  Future<TurnResult> _recover(Chat chat, Queued q, _Track track, Json params, Object error, int epoch,
+      void Function(Json) onEvent, int sent) async {
     final msg = error.toString();
     if (track.turn.isNotEmpty && msg.contains('acompanhado por outra ligação')) {
       // O PC tomou o pedido (e deu-lhe as ferramentas dele): daqui só se vê.
-      if (app.hub.attachWatch) return _follow(chat, track, onEvent, dropped: false);
+      if (app.hub.attachWatch) return _follow(chat, track, onEvent, dropped: false, own: q);
       await _passive(chat, track.sid, track.turn);
       throw _Handled();
     }
+    final keyed = params.containsKey('key');
+    // O hub já tinha este pedido: o envio anterior chegou lá, afinal.
+    if (keyed && track.turn.isEmpty && msg.contains('pedido repetido')) {
+      return _refind(chat, q, track, params, error, onEvent, sent);
+    }
     if (!await app.linkDropped(error, epoch)) throw error;
-    if (track.turn.isNotEmpty) return _follow(chat, track, onEvent, dropped: true);
+    if (track.turn.isNotEmpty) return _follow(chat, track, onEvent, dropped: true, own: q);
     if (track.live) {
       final cur = _current(chat);
       cur.streaming = false;
       cur.note = noteLive;
     }
+    // A ligação caiu antes de o hub dizer que pedido era: não se sabe se o
+    // recebeu. Com a chave pergunta-se-lhe, em vez de desistir.
+    if (keyed) return _refind(chat, q, track, params, error, onEvent, sent);
     throw error;
+  }
+
+  /// O envio caiu sem se saber se o hub o recebeu. Com a ligação de volta, o
+  /// hub diz pela chave o que foi feito do pedido: se corre, acompanha-se; se
+  /// acabou, relê-se a conversa; se nunca lá chegou, envia-se outra vez.
+  Future<TurnResult> _refind(Chat chat, Queued q, _Track track, Json params, Object error,
+      void Function(Json) onEvent, int sent) async {
+    final gen = _gen;
+    while (true) {
+      if (gen != _gen) throw _Handled();
+      if (!app.connected) {
+        _current(chat).note = noteResend;
+        chat.touch();
+      }
+      await app.waitConnected();
+      await app.hubReady;
+      if (gen != _gen) throw _Handled();
+      final epoch = app.linkEpoch;
+      final TurnLookup found;
+      try {
+        found = await _api.lookup(q.key);
+      } catch (e) {
+        if (gen != _gen) throw _Handled();
+        if (!await app.linkDropped(e, epoch)) rethrow;
+        continue; // caiu outra vez: pergunta de novo quando voltar
+      }
+      if (gen != _gen) throw _Handled();
+      _current(chat).note = '';
+      chat.touch();
+      if (found.state == 'running') {
+        track
+          ..sid = found.session
+          ..turn = found.turn;
+        return _follow(chat, track, onEvent, dropped: false, own: q);
+      }
+      if (found.state == 'failed') throw TurnError(found.error.isEmpty ? 'O pedido falhou.' : found.error);
+      if (found.state == 'done' || found.state == 'interrupted') {
+        try {
+          if (found.state == 'done') {
+            await _reload(chat, found.session);
+            throw _Handled();
+          }
+          await _interrupted(chat, q, found.session);
+        } on _Handled {
+          rethrow;
+        } on TurnError {
+          rethrow;
+        } catch (e) {
+          if (gen != _gen) throw _Handled();
+          if (!await app.linkDropped(e, epoch)) rethrow;
+          continue; // caiu ao reler a conversa: volta a perguntar
+        }
+      }
+      // O hub nunca o recebeu: envia-se outra vez, com a mesma chave.
+      if (sent >= maxResend) throw error;
+      return _sendTurn(chat, q, track, params, onEvent, sent + 1);
+    }
+  }
+
+  /// Troca o que está no ecrã pelo que o hub tem da conversa.
+  Future<List<HistoryMessage>> _reload(Chat chat, String sid) async {
+    final gen = _gen;
+    final hist = await _api.history(sid);
+    if (gen != _gen) throw _Handled();
+    chat.msgs
+      ..clear()
+      ..addAll(hist.where((m) => m.text.trim().isNotEmpty).map(fromHistory));
+    chat.historyLoaded = true;
+    // Uma bifurcação que não acabou continua sem conversa própria.
+    if (!(chat.isNew && chat.forkOf.isNotEmpty && sid == chat.forkOf)) _rekey(chat, sid);
+    chat.touch();
+    return hist;
+  }
+
+  /// O hub parou a meio de um pedido (foi reiniciado). Se o pedido foi feito
+  /// aqui ([own]), a app retoma-o sozinha: pede para continuar, ou volta a
+  /// fazer o pedido se ele nem chegou a ficar na conversa. Acaba sempre numa
+  /// exceção: [_Handled] se retomou, [TurnError] se fica para o utilizador.
+  Future<Never> _interrupted(Chat chat, Queued? own, String sid) async {
+    final fork = chat.isNew && chat.forkOf.isNotEmpty;
+    final auto = own != null && !fork && app.settings.autoContinue && chat._autoRuns < maxAutoContinue;
+    var kept = false; // o pedido ficou escrito na conversa
+    var reloaded = false;
+    if (sid.isNotEmpty && !fork) {
+      final epoch = app.linkEpoch;
+      try {
+        final hist = await _reload(chat, sid);
+        reloaded = true;
+        final last = hist.where((m) => m.role == 'user').lastOrNull;
+        kept = own != null && last != null && last.text.contains(own.prompt);
+      } on _Handled {
+        rethrow;
+      } catch (e) {
+        // Sem ligação tenta-se de novo quando ela voltar; qualquer outro erro
+        // quer dizer que a conversa nem chegou a existir.
+        if (await app.linkDropped(e, epoch)) rethrow;
+      }
+    }
+    if (!auto) throw TurnError(errInterrupted);
+    chat._autoRuns++;
+    // O pedido usava os ficheiros de uma máquina: só continua com ela de volta.
+    final via = chat.via;
+    final waitFor = via != null && via.online ? via.id : '';
+    final again = kept
+        ? Queued(continuePrompt, const [], false, own.options, auto: true, waitFor: waitFor)
+        : Queued(own.prompt, own.atts, own.fork, own.options, auto: true, waitFor: waitFor);
+    if (!reloaded) {
+      // O ecrã ainda tem o pedido e a resposta a meio; o pedido volta a
+      // aparecer quando for enviado de novo.
+      if (chat.msgs.isNotEmpty && !chat.msgs.last.isUser) chat.msgs.removeLast();
+      if (chat.msgs.isNotEmpty && chat.msgs.last.isUser && chat.msgs.last.text == own.prompt) chat.msgs.removeLast();
+    }
+    chat.queue.insert(0, again);
+    chat.touch();
+    throw _Handled(notify: false);
   }
 
   /// Acompanha um pedido até ao resultado, voltando a pegar nele cada vez que
   /// a ligação cai. Num hub com attach.watch é sempre «só ver».
-  Future<TurnResult> _follow(Chat chat, _Track track, void Function(Json) onEvent, {required bool dropped}) async {
+  /// [own] é o pedido, quando foi feito aqui: só esse a app retoma sozinha se
+  /// o hub o interrompeu.
+  Future<TurnResult> _follow(Chat chat, _Track track, void Function(Json) onEvent,
+      {required bool dropped, Queued? own}) async {
     final gen = _gen;
     for (var first = true;; first = false) {
       if (gen != _gen) throw _Handled();
@@ -606,11 +852,25 @@ class ChatStore {
             throw TurnError(r.error.isEmpty ? 'O pedido falhou.' : r.error);
           case 'replaced':
             throw TurnError('Este pedido passou a ser acompanhado noutro dispositivo.');
-          default:
-            throw TurnError(
-                'A ligação caiu e o hub já não tem este pedido (pode ter sido reiniciado). Vê o que ficou feito e pede para continuar.');
         }
+        // O hub já não tem o pedido à mão, mas o diário dele ainda sabe como
+        // acabou (hubs com turn.lookup; nos outros `last` vem vazio).
+        final sid = r.session.isEmpty ? track.sid : r.session;
+        switch (r.last) {
+          case 'done':
+            await _reload(chat, sid);
+            throw _Handled();
+          case 'failed':
+            throw TurnError(r.error.isEmpty ? 'O pedido falhou.' : r.error);
+          case 'interrupted':
+            await _interrupted(chat, own, sid);
+        }
+        throw TurnError(
+            'A ligação caiu e o hub já não tem este pedido (pode ter sido reiniciado). Vê o que ficou feito e pede para continuar.');
       } on TurnError {
+        _skipTurns.add(track.turn);
+        rethrow;
+      } on _Handled {
         _skipTurns.add(track.turn);
         rethrow;
       } catch (e) {
@@ -706,6 +966,7 @@ class ChatStore {
   // --- mensagens a meio do pedido ---
 
   Future<void> _tryInject(Chat chat) async {
+    if (!app.connected) return; // fica na fila até a ligação voltar
     if (!chat.busy || !chat.canInject || chat.hubSession.isEmpty || chat.injecting || chat.queue.isEmpty) return;
     final q = chat.queue.first;
     if (q.fork) return;

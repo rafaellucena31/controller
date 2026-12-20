@@ -414,6 +414,13 @@ class CheckLine extends StatelessWidget {
 /// O que as vistas partilham: carregar, correr ações uma de cada vez e
 /// mostrar o erro. Como na app de secretária, cada ação volta a carregar a
 /// vista e a contagem de «Por rever».
+/// O hub recusou porque a nota já não está na versão em que se baseava quem a
+/// quis mudar (memory.ErrConflict).
+bool noteChanged(String error) => error.contains('mudou desde que foi lida');
+
+/// O hub diz que a nota não existe (memory.ErrNotFound).
+bool noteGone(String error) => error.contains('a nota não existe');
+
 mixin MemLoader<T extends StatefulWidget> on State<T> {
   /// Uma ação (ou o primeiro carregamento) está a correr.
   bool busy = false;

@@ -48,11 +48,91 @@ class _ReviewViewState extends State<ReviewView> with MemLoader {
     final api = memApi(context);
     await act(() async {
       final r = await api.acceptAll();
-      if (r.failed.isNotEmpty) {
-        throw AgentException(
-            '${r.accepted} aceite(s); ${r.failed.length} falharam: ${r.failed.values.join('; ')}');
+      if (r.failed.isEmpty) return;
+      // As que só falharam porque a nota mudou resolvem-se uma a uma, com o
+      // botão «Aceitar» de cada: não são um erro a decifrar.
+      final changed = r.failed.values.where(noteChanged).length;
+      final other = r.failed.values.where((e) => !noteChanged(e)).toSet();
+      throw AgentException([
+        '${r.accepted} aceite(s).',
+        if (changed > 0) '$changed ficaram por aceitar porque a nota mudou entretanto: aceita-as uma a uma.',
+        if (other.isNotEmpty) '${r.failed.length - changed} falharam: ${other.join('; ')}',
+      ].join(' '));
+    });
+  }
+
+  /// Aceita uma proposta. Se a nota mudou depois de a proposta ser feita, o
+  /// hub recusa: em vez de mostrar esse erro (que não tinha saída), a app
+  /// mostra a nota de agora e deixa aceitar por cima dela.
+  Future<void> _accept(MemProposal q) async {
+    final api = memApi(context);
+    await act(() async {
+      try {
+        await api.accept(q.id);
+      } catch (e) {
+        if (q.action == 'create' || !noteChanged(e.toString())) rethrow;
+        await _acceptChanged(q);
       }
     });
+  }
+
+  Future<void> _acceptChanged(MemProposal q) async {
+    final api = memApi(context);
+    final app = AppScope.read(context);
+    while (mounted) {
+      final MemNote cur;
+      try {
+        cur = await api.read(q.project, q.note.name);
+      } catch (e) {
+        if (!noteGone(e.toString()) || !mounted) rethrow;
+        // A nota foi apagada: a proposta já não tem onde assentar.
+        final drop = await confirm(context,
+            title: 'A nota «${q.note.name}» já não existe',
+            message: 'Foi apagada depois de esta proposta ser feita, por isso a proposta já não se pode aplicar.',
+            ok: 'Rejeitar a proposta',
+            cancel: 'Fechar');
+        if (drop) await api.reject(q.id, why: 'a nota já não existe');
+        return;
+      }
+      if (!mounted) return;
+      final choice = await showDialog<String>(
+        context: context,
+        builder: (c) => AlertDialog(
+          title: const Text('A nota mudou depois desta proposta'),
+          content: Text(!app.hub.memoryOver
+              ? 'A nota «${q.note.name}» foi alterada depois de a proposta ser feita. Este hub ainda não deixa aceitar por cima: vê as diferenças e rejeita a proposta, ou atualiza o hub.'
+              : q.action == 'delete'
+                  ? 'A nota «${q.note.name}» foi alterada depois de a proposta ser feita. Aceitar apaga a nota como ela está agora.'
+                  : 'A nota «${q.note.name}» foi alterada depois de a proposta ser feita. Aceitar troca o texto de agora pelo da proposta.'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(c), child: const Text('Cancelar')),
+            TextButton(onPressed: () => Navigator.pop(c, 'diff'), child: const Text('Ver diferenças')),
+            if (app.hub.memoryOver)
+              FilledButton(onPressed: () => Navigator.pop(c, 'over'), child: const Text('Aceitar na mesma')),
+          ],
+        ),
+      );
+      if (!mounted) return;
+      if (choice == 'diff') {
+        await pushDetail<void>(
+          context,
+          (_) => DiffPage(
+            title: 'Diferenças · ${q.note.name}',
+            before: cur,
+            after: q.action == 'delete' ? null : q.note,
+          ),
+        );
+        continue; // volta à pergunta, já com a nota relida
+      }
+      if (choice != 'over') return;
+      try {
+        await api.accept(q.id, over: cur.version);
+        return;
+      } catch (e) {
+        // Mudou outra vez enquanto se decidia: mostra a de agora.
+        if (!noteChanged(e.toString())) rethrow;
+      }
+    }
   }
 
   Future<void> _reject(MemProposal p) async {
@@ -178,7 +258,7 @@ class _ReviewViewState extends State<ReviewView> with MemLoader {
             if (q.action != 'delete') OutlinedButton(onPressed: busy ? null : () => _edit(q), child: const Text('Editar')),
             OutlinedButton(onPressed: busy ? null : () => _reject(q), child: const Text('Rejeitar')),
             FilledButton(
-              onPressed: busy ? null : () => act(() => memApi(context).accept(q.id)),
+              onPressed: busy ? null : () => _accept(q),
               child: const Text('Aceitar'),
             ),
           ]),

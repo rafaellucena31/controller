@@ -86,12 +86,42 @@ class HubInfo {
 
   /// O hub dá o conteúdo dos ficheiros da lista de uma conversa (session.file).
   bool get filesRead => features.contains('files.read');
+
+  /// O hub dá também os bytes de um ficheiro que não é de texto, para o abrir
+  /// noutra app.
+  bool get filesRaw => features.contains('files.raw');
+
+  /// O hub guarda o que foi feito de cada pedido: chat.send aceita uma chave,
+  /// chat.lookup responde por ela, e chat.attach diz o fim de um pedido antigo.
+  bool get turnLookup => features.contains('turn.lookup');
+
+  /// memory.review.accept aceita uma proposta por cima de uma nota que mudou.
+  bool get memoryOver => features.contains('memory.over');
+}
+
+/// O que o hub sabe de um pedido (chat.lookup).
+class TurnLookup {
+  /// none | running | done | failed | interrupted
+  final String state;
+  final String session;
+  final String turn;
+  final String error;
+
+  const TurnLookup({this.state = 'none', this.session = '', this.turn = '', this.error = ''});
+
+  factory TurnLookup.fromJson(Json j) => TurnLookup(
+        state: str(j['state']),
+        session: str(j['session']),
+        turn: str(j['turn']),
+        error: str(j['error']),
+      );
 }
 
 /// Um bloco do conteúdo de um ficheiro da lista de uma conversa. O hub lê-o
 /// onde o ficheiro está: nele próprio ou na máquina da conversa.
 class FileChunk {
-  /// text | binary (sem dados) | missing (o ficheiro já não existe)
+  /// text | binary (sem dados) | missing (o ficheiro já não existe) | raw (os
+  /// bytes tal como estão, pedidos para abrir o ficheiro noutra app)
   final String kind;
 
   /// '' = UTF-8 ou um byte por letra; 'utf-16le' / 'utf-16be'.
@@ -424,12 +454,21 @@ class AttachResult {
   final TurnResult? result;
   final String error;
 
-  const AttachResult({required this.state, this.result, this.error = ''});
+  /// Com state none, o que o hub ainda sabe do pedido: done, failed (com
+  /// [error]) ou interrupted (o hub parou a meio); '' = nada.
+  final String last;
+
+  /// Com [last], a conversa em que o pedido ficou.
+  final String session;
+
+  const AttachResult({required this.state, this.result, this.error = '', this.last = '', this.session = ''});
 
   factory AttachResult.fromJson(Json j) => AttachResult(
         state: str(j['state']),
         result: j['result'] is Map ? TurnResult.fromJson(asJson(j['result'])) : null,
         error: str(j['error']),
+        last: str(j['last']),
+        session: str(j['session']),
       );
 }
 

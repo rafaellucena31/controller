@@ -12,10 +12,10 @@ Flutter (Dart)  ──ws local──►  núcleo Go (dentro da app)  ──Noise
 
 | Módulo | O que tem |
 |---|---|
-| Ligação | Vários perfis; modo **Auto** (tenta o hub na rede local e, se não o alcançar, vai pelo relay), só rede local ou só relay; password só no cofre do sistema e só se pedires; religar sozinha |
+| Ligação | Vários perfis; modo **Auto** (tenta o hub na rede local e, se não o alcançar, vai pelo relay), só rede local ou só relay; password só no cofre do sistema e só se pedires; religar sozinha, e os pedidos apanhados por uma queda continuam sozinhos |
 | Máquinas | Os computadores ligados ao hub, com nome e estado; as conversas aparecem separadas por máquina; os pedidos usam os ficheiros dela enquanto estiver online |
 | Conversas | Projetos, conversas, resposta a transmitir, ferramentas e agentes, anexos, fila, mensagens a meio do pedido, parar, bifurcar |
-| Ficheiros | Os ficheiros que a conversa criou, alterou ou apagou, com filtro; tocar num abre o conteúdo, lido pelo hub na máquina onde ele está |
+| Ficheiros | Os ficheiros que a conversa criou, alterou ou apagou, com filtro; tocar num abre o conteúdo, lido pelo hub na máquina onde ele está; um PDF ou um Excel abrem-se noutra app |
 | Opções | Modo (bypass, só leitura, plan), motor (Claude ou Codex), modelo e esforço |
 | Uso | Limites das contas e tamanho da conversa |
 | Controlo remoto | Ligar e desligar, abrir no claude.ai, acompanhar o que lá se escreve |
@@ -72,8 +72,47 @@ app ── session.file ──► hub ── lê aqui (ficheiro do hub)
   e «Copiar o caminho». Vem aos blocos de 256 KB («Carregar mais»), até 4 MB.
 - O que não é texto (imagens, Excel, zip) não se mostra. UTF-8, UTF-16 com
   marca e Windows-1252 leem-se bem.
+- **Abrir noutra app** (o ícone no cabeçalho, e o botão quando o ficheiro não
+  é de texto): a app descarrega o ficheiro inteiro (até 100 MB) para a sua
+  pasta temporária e entrega-o ao Android, que o abre na app que tiveres para
+  esse tipo (PDF, Excel, imagem…); sem nenhuma, aparece a folha de partilha.
+  Só fica guardado o último ficheiro aberto. Precisa de um hub com `files.raw`.
 - Precisa de um hub que o saiba fazer (`files.read`); com um anterior, tocar
   copia o caminho, como antes. O COMPILOT das máquinas não precisa de mudar.
+
+### Quando a ligação cai
+
+```
+rede muda / app volta a primeiro plano ──► link.check (ping de 4 s) ──► caiu? religa já
+religar: rede local e relay ao mesmo tempo; tentativas a 0,5 s, 2 s, 5 s, 10 s, 20 s, 30 s…
+```
+
+| O que aconteceu ao pedido | O que a app faz quando a ligação volta |
+|---|---|
+| Continuou a correr no hub | Retoma-o de onde ficou |
+| Acabou entretanto | Relê a conversa e mostra a resposta |
+| O hub reiniciou e ele ficou a meio | Envia sozinha «Continua de onde ficaste…» (marcado «automático»), no máximo 2 vezes seguidas |
+| Nunca chegou ao hub | Envia-o outra vez (o hub recusa repetidos, por isso nunca corre duas vezes) |
+
+- Sem ligação pode-se continuar a escrever: o pedido fica na fila e segue
+  quando ela voltar.
+- Se o pedido usava os ficheiros de uma máquina, o «continua» espera que ela
+  volte a ligar-se ao hub (depois de um reinício do hub, a app volta primeiro
+  do que os computadores). Passados 2 minutos sem ela, desiste e diz porquê;
+  o botão de parar também acaba com a espera.
+- «Continuar sozinho um pedido interrompido» desliga-se nas Definições.
+- **Definições → Registo da ligação** mostra o que o núcleo registou (quedas,
+  tentativas, por que rota ligou), para se perceber uma falha fora de casa.
+- Precisa de um hub com `turn.lookup`; com um anterior, a app religa mais
+  depressa mas um pedido cujo resultado o hub já não tenha dá o erro de antes.
+
+### Memória: aceitar uma proposta quando a nota mudou
+
+Se a nota mudou depois de a proposta ser feita, «Aceitar» já não fica num
+erro sem saída: a app mostra «A nota mudou depois desta proposta», com «Ver
+diferenças» (a nota de agora contra a proposta) e «Aceitar na mesma», que
+substitui a nota atual pela proposta. Se a nota já não existir, oferece
+rejeitar a proposta. Precisa de um hub com `memory.over`.
 
 ### Trabalhar em duas máquinas ao mesmo tempo
 

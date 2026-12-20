@@ -246,14 +246,13 @@ class _ComposerState extends State<Composer> {
                   child: TextField(
                     controller: _text,
                     focusNode: _focus,
-                    enabled: connected,
                     minLines: 1,
                     maxLines: 6,
                     textCapitalization: TextCapitalization.sentences,
                     keyboardType: TextInputType.multiline,
                     decoration: InputDecoration(
                       hintText: !connected
-                          ? 'Sem ligação ao hub'
+                          ? 'Sem ligação: o que escreveres segue quando ela voltar…'
                           : chat.busy
                               ? (chat.canInject ? 'Escrever a meio do pedido…' : 'Fica na fila até o pedido acabar…')
                               : 'Pede alguma coisa…',
@@ -270,11 +269,13 @@ class _ComposerState extends State<Composer> {
                 ),
               if (!chat.busy || hasDraft)
                 IconButton.filled(
-                  tooltip: chat.busy
-                      ? (chat.canInject ? 'Enviar já: é lido na próxima pausa do pedido em curso' : 'Pôr na fila')
-                      : 'Enviar',
+                  tooltip: !connected
+                      ? 'Pôr na fila: segue quando a ligação voltar'
+                      : chat.busy
+                          ? (chat.canInject ? 'Enviar já: é lido na próxima pausa do pedido em curso' : 'Pôr na fila')
+                          : 'Enviar',
                   icon: const Icon(Icons.arrow_upward),
-                  onPressed: connected && hasDraft ? _send : null,
+                  onPressed: hasDraft ? _send : null,
                 ),
             ]),
             Align(

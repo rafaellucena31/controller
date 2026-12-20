@@ -8,6 +8,7 @@ import 'dart:io';
 import 'package:compilot_mobile/state/app_state.dart';
 import 'package:compilot_mobile/state/settings.dart';
 import 'package:compilot_mobile/ui/chat/chat_view.dart';
+import 'package:compilot_mobile/ui/chat/composer.dart';
 import 'package:compilot_mobile/ui/connect_screen.dart';
 import 'package:compilot_mobile/ui/conversations.dart';
 import 'package:compilot_mobile/ui/shell.dart';
@@ -313,11 +314,11 @@ void main() {
     expect(find.byTooltip('Parar o pedido'), findsNothing);
   });
 
-  testWidgets('sem ligação: a faixa explica e o compositor fica desligado', (tester) async {
+  testWidgets('sem ligação: a faixa explica, e o que se escreve fica na fila até ela voltar', (tester) async {
     setSurface(tester, phone);
     final hub = demoHub();
-    final app = await tester.runAsync(() => openApp(hub));
-    await tester.pumpWidget(host(app!, const Shell()));
+    final app = (await tester.runAsync(() => openApp(hub)))!;
+    await tester.pumpWidget(host(app, const Shell()));
     await settle(tester);
     hub.event('link.status',
         {'connected': false, 'target': 't', 'reconnecting': true, 'attempts': 2, 'last_error': 'dial tcp: timeout'});
@@ -325,5 +326,21 @@ void main() {
     expect(find.textContaining('A ligação caiu. A app está a tentar de novo sozinha (2).'), findsOneWidget);
     expect(find.textContaining('dial tcp: timeout'), findsOneWidget);
     await shot(tester, 'phone_offline');
+
+    // Numa conversa, o compositor continua a aceitar texto: fica na fila.
+    final chat = app.chats.newChat('p1');
+    await tester.pumpWidget(
+        host(app, Scaffold(body: Composer(chat: chat, onNew: () {}, onFork: null, onArtifact: (_) {}))));
+    await settle(tester);
+    expect(find.text('Sem ligação: o que escreveres segue quando ela voltar…'), findsOneWidget);
+    expect(tester.widget<IconButton>(find.widgetWithIcon(IconButton, Icons.attach_file)).onPressed, isNull,
+        reason: 'anexar precisa do hub');
+    await tester.enterText(find.byType(TextField), 'para quando voltar');
+    await tester.pump();
+    await tester.tap(find.byTooltip('Pôr na fila: segue quando a ligação voltar'));
+    await settle(tester);
+    expect(chat.queue.single.prompt, 'para quando voltar');
+    expect(hub.sent('chat.send'), isEmpty);
+    expect(tester.takeException(), isNull);
   });
 }

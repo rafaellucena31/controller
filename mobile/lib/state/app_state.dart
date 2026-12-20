@@ -11,14 +11,24 @@ import '../api/models.dart';
 import '../core/agent_client.dart';
 import '../core/core_session.dart';
 import 'chat_store.dart';
+import '../core/device.dart';
 import 'settings.dart';
 
 class AppState extends ChangeNotifier {
   final AppSettings settings;
   final CoreStarter _startCore;
 
-  AppState({required this.settings, CoreStarter? startCore}) : _startCore = startCore ?? NativeCoreSession.start {
+  /// O sistema do aparelho: avisa das mudanças de rede e abre ficheiros
+  /// noutra app. Sem ele (testes, sistemas sem canal) nada disso acontece.
+  final Device device;
+
+  AppState({required this.settings, CoreStarter? startCore, Device? device})
+      : _startCore = startCore ?? NativeCoreSession.start,
+        device = device ?? NoDevice() {
     chats = ChatStore(this);
+    // Outro Wi-Fi, dados móveis, a rede voltou: não se espera pelo próximo
+    // ping para saber se a ligação ao hub ainda serve.
+    this.device.onNetwork = () => unawaited(checkLink());
   }
 
   late final ChatStore chats;
@@ -342,12 +352,44 @@ class AppState extends ChangeNotifier {
   }
 
   /// A app voltou a primeiro plano: o sistema pode ter cortado a rede
-  /// entretanto, por isso volta a pedir as listas e a acompanhar o que corre.
-  void onResume() {
+  /// entretanto. Primeiro confirma a ligação (ou antecipa a tentativa de
+  /// voltar a ligar); com ela de pé volta a pedir as listas e a acompanhar o
+  /// que corre.
+  Future<void> onResume() async {
+    await checkLink();
     if (!connected) return;
     unawaited(refreshSessions(currentProject, quiet: true));
     chats.resync();
     unawaited(refreshReviewCount());
+  }
+
+  Future<void>? _checking;
+  bool _checkAgain = false;
+
+  /// Pede ao núcleo para confirmar já a ligação ao hub: um ping de prazo
+  /// curto com ela de pé, ou a próxima tentativa já, se estava a voltar a
+  /// ligar. Os pedidos não se sobrepõem: um feito a meio de outro corre a
+  /// seguir (a rede pode ter mudado outra vez entretanto).
+  Future<void> checkLink() {
+    if (_checking != null) {
+      _checkAgain = true;
+      return _checking!;
+    }
+    return _checking = _check().whenComplete(() => _checking = null);
+  }
+
+  Future<void> _check() async {
+    do {
+      _checkAgain = false;
+      final a = api;
+      if (a == null || profile == null) return;
+      try {
+        final s = await a.checkLink();
+        if (api == a) _setLink(s);
+      } catch (_) {
+        // o núcleo parou entretanto: quem o parou trata do resto
+      }
+    } while (_checkAgain);
   }
 
   Future<void> connect({bool keep = false}) async {

@@ -70,7 +70,11 @@ class MemoryApi {
 
   Future<List<MemProposal>> pending() => _list('memory.review.list', MemProposal.fromJson, {'status': 'pending'});
 
-  Future<void> accept(String id) => rpc.call<dynamic>('memory.review.accept', {'id': id});
+  /// Aceita uma proposta. Com [over] (a versão da nota que se acabou de ver),
+  /// aceita-a por cima de uma nota que mudou depois de a proposta ser feita
+  /// (só em hubs com memory.over).
+  Future<void> accept(String id, {String over = ''}) =>
+      rpc.call<dynamic>('memory.review.accept', {'id': id, if (over.isNotEmpty) 'over': over});
 
   Future<AcceptAllResult> acceptAll() async => AcceptAllResult.fromJson(await _map('memory.review.acceptAll'));
 

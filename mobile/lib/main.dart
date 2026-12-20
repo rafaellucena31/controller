@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import 'core/device.dart';
 import 'state/app_state.dart';
 import 'state/settings.dart';
 import 'ui/common.dart';
@@ -12,7 +13,7 @@ Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   final settings = AppSettings();
   await settings.load();
-  runApp(CompilotApp(state: AppState(settings: settings)));
+  runApp(CompilotApp(state: AppState(settings: settings, device: NativeDevice())));
 }
 
 class CompilotApp extends StatefulWidget {

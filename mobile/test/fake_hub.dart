@@ -1,10 +1,12 @@
 // Um hub de faz-de-conta para os testes: responde aos métodos com funções
 // dadas pelo teste, e deixa-o enviar eventos (link.status) quando quer.
 import 'dart:async';
+import 'dart:io';
 
 import 'package:compilot_mobile/api/models.dart';
 import 'package:compilot_mobile/core/agent_client.dart';
 import 'package:compilot_mobile/core/core_session.dart';
+import 'package:compilot_mobile/core/device.dart';
 import 'package:compilot_mobile/state/app_state.dart';
 import 'package:compilot_mobile/state/settings.dart';
 
@@ -76,9 +78,9 @@ class FakeHub implements Rpc, CoreSession {
 }
 
 /// Uma app ligada a um [FakeHub], pronta a usar.
-Future<AppState> openApp(FakeHub hub, {AppSettings? settings}) async {
+Future<AppState> openApp(FakeHub hub, {AppSettings? settings, Device? device}) async {
   final s = settings ?? AppSettings(prefs: MemoryStore(), secrets: MemoryStore());
-  final app = AppState(settings: s, startCore: (_) async => hub);
+  final app = AppState(settings: s, startCore: (_) async => hub, device: device);
   await app.open(Profile(id: 'x', mode: 'direct', hubAddr: 'h:1'), password: 'pw');
   await pump();
   return app;
@@ -98,3 +100,26 @@ Json delta(String text) => {
         'delta': {'type': 'text_delta', 'text': text}
       }
     };
+
+/// Um aparelho de faz-de-conta: guarda os ficheiros numa pasta temporária do
+/// teste e regista o que foi pedido para abrir.
+class FakeDevice implements Device {
+  final Directory dir;
+  final List<File> opened = [];
+  Object? openError;
+  void Function() network = () {};
+
+  FakeDevice(this.dir);
+
+  @override
+  set onNetwork(void Function() handler) => network = handler;
+
+  @override
+  Future<File> newFile(String name) async => File('${dir.path}${Platform.pathSeparator}${safeFileName(name)}');
+
+  @override
+  Future<void> open(File file) async {
+    if (openError != null) throw openError!;
+    opened.add(file);
+  }
+}

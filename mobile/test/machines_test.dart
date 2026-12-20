@@ -4,7 +4,9 @@
 import 'dart:async';
 
 import 'package:compilot_mobile/api/models.dart';
+import 'package:compilot_mobile/core/agent_client.dart';
 import 'package:compilot_mobile/state/app_state.dart';
+import 'package:compilot_mobile/state/chat_store.dart';
 import 'package:compilot_mobile/state/settings.dart';
 import 'package:compilot_mobile/ui/chat/chat_view.dart';
 import 'package:compilot_mobile/ui/conversations.dart';
@@ -231,6 +233,190 @@ void main() {
     expect(turnMachineNotice(const TurnMachine(id: 'm', name: name, state: 'online', write: true), askedWrite: true),
         isNull);
     expect(turnMachineNotice(null, askedWrite: true), isNull);
+  });
+
+  group('o hub reiniciou a meio de um pedido que usava a máquina', () {
+    const off = {'connected': false, 'target': 'teste', 'reconnecting': true, 'attempts': 1};
+    const on = {'connected': true, 'target': 'teste'};
+
+    /// O primeiro envio começa com as ferramentas da ALS e a ligação cai; o
+    /// hub, reiniciado, já não o tem. A app volta antes da máquina.
+    Future<(FakeHub, AppState, Chat)> cut() async {
+      final hub = hubWith([als(), phoneSelf()]);
+      hub.on('hub.info', (p, _) => {
+            'version': 't',
+            'features': <String>['attach.watch', 'machines', 'turn.lookup']
+          });
+      var sends = 0;
+      hub.on('chat.send', (p, emit) async {
+        if (++sends == 1) {
+          emit({
+            'type': 'compilot_session',
+            'session_id': 's1',
+            'turn': 't1',
+            'machine': {'id': 'maq-als-0001', 'name': 'ALS EUPTFWW069', 'state': 'online', 'write': true}
+          });
+          emit(delta('a meio'));
+          hub.event('link.status', off);
+          throw AgentException('ligação fechada');
+        }
+        emit({'type': 'compilot_session', 'session_id': 's1', 'turn': 't2'});
+        return {'session_id': 's1', 'text': 'resto', 'is_error': false};
+      });
+      hub.on('chat.attach', (p, _) => {'state': 'none', 'last': 'interrupted', 'session': 's1'});
+      hub.on('session.history', (p, _) => [
+            {'role': 'user', 'text': 'arruma a casa'},
+            {'role': 'assistant', 'text': 'já arrumei a sala'},
+          ]);
+      final app = await openWithMachines(hub);
+      final chat = app.chats.newChat('p1');
+      app.chats.send(chat, 'arruma a casa');
+      await pump(20);
+      // O hub voltou, a ALS ainda não.
+      current[hub] = [als(online: false), phoneSelf()];
+      hub.event('link.status', on);
+      await pump(20);
+      return (hub, app, chat);
+    }
+
+    test('o «continua» automático espera pela máquina e só segue com ela de volta', () async {
+      final (hub, app, chat) = await cut();
+      expect(hub.sent('chat.send').length, 1, reason: 'sem a máquina corria sem os ficheiros dela');
+      expect(chat.busy, true);
+      expect(chat.msgs.last.note, noteWaitMachine('ALS EUPTFWW069'));
+      expect(chat.msgs[chat.msgs.length - 2].text, continuePrompt);
+
+      pushers[hub]!([als(), phoneSelf()]);
+      await pump(20);
+      final again = hub.sent('chat.send').last;
+      expect(hub.sent('chat.send').length, 2);
+      expect(again['prompt'], continuePrompt);
+      expect(again['machine'], 'maq-als-0001');
+      expect(chat.busy, false);
+      expect(chat.msgs.last.text, 'resto');
+      expect(chat.msgs.last.note, '');
+      await app.close();
+    });
+
+    test('parar durante a espera: o pedido fica interrompido, sem ir ao hub', () async {
+      final (hub, app, chat) = await cut();
+      await app.chats.cancel(chat);
+      await pump(10);
+      expect(chat.busy, false);
+      expect(chat.msgs.last.error, errInterrupted);
+      expect(hub.sent('chat.cancel'), isEmpty, reason: 'parar a espera não é um pedido ao hub');
+      expect(hub.sent('chat.send').length, 1);
+      await app.close();
+    });
+
+    test('o prazo da espera acaba: fica o erro que explica o que fazer', () async {
+      final hub = hubWith([als(), phoneSelf()]);
+      hub.on('hub.info', (p, _) => {
+            'version': 't',
+            'features': <String>['attach.watch', 'machines', 'turn.lookup']
+          });
+      hub.on('chat.send', (p, emit) async {
+        emit({
+          'type': 'compilot_session',
+          'session_id': 's1',
+          'turn': 't1',
+          'machine': {'id': 'maq-als-0001', 'name': 'ALS EUPTFWW069', 'state': 'online', 'write': true}
+        });
+        hub.event('link.status', off);
+        throw AgentException('ligação fechada');
+      });
+      hub.on('chat.attach', (p, _) => {'state': 'none', 'last': 'interrupted', 'session': 's1'});
+      hub.on('session.history', (p, _) => [
+            {'role': 'user', 'text': 'arruma a casa'},
+          ]);
+      final app = await openWithMachines(hub);
+      app.chats.machineWait = const Duration(milliseconds: 60);
+      final chat = app.chats.newChat('p1');
+      app.chats.send(chat, 'arruma a casa');
+      await pump(20);
+      current[hub] = [als(online: false), phoneSelf()];
+      hub.event('link.status', on);
+      await pump(20);
+      expect(chat.busy, true);
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+      await pump(10);
+      expect(chat.busy, false);
+      expect(chat.msgs.last.error, errMachineAway('ALS EUPTFWW069'));
+      expect(hub.sent('chat.send').length, 1);
+      await app.close();
+    });
+
+    test('o pedido já corria sem a máquina (estava offline): continua sem esperar por ela', () async {
+      final hub = hubWith([als(online: false), phoneSelf()]);
+      hub.on('hub.info', (p, _) => {
+            'version': 't',
+            'features': <String>['attach.watch', 'machines', 'turn.lookup']
+          });
+      var sends = 0;
+      hub.on('chat.send', (p, emit) async {
+        if (++sends == 1) {
+          emit({
+            'type': 'compilot_session',
+            'session_id': 's1',
+            'turn': 't1',
+            'machine': {'id': 'maq-als-0001', 'name': 'ALS EUPTFWW069', 'state': 'offline'}
+          });
+          hub.event('link.status', off);
+          throw AgentException('ligação fechada');
+        }
+        return {'session_id': 's1', 'text': 'resto', 'is_error': false};
+      });
+      hub.on('chat.attach', (p, _) => {'state': 'none', 'last': 'interrupted', 'session': 's1'});
+      hub.on('session.history', (p, _) => [
+            {'role': 'user', 'text': 'arruma a casa'},
+          ]);
+      final app = await openWithMachines(hub);
+      final chat = app.chats.newChat('p1');
+      app.chats.send(chat, 'arruma a casa');
+      await pump(20);
+      hub.event('link.status', on);
+      await pump(30);
+      expect(hub.sent('chat.send').length, 2);
+      expect(chat.busy, false);
+      expect(chat.msgs.last.text, 'resto');
+      await app.close();
+    });
+
+    test('a máquina já está de volta quando a app liga: continua logo', () async {
+      final hub = hubWith([als(), phoneSelf()]);
+      hub.on('hub.info', (p, _) => {
+            'version': 't',
+            'features': <String>['attach.watch', 'machines', 'turn.lookup']
+          });
+      var sends = 0;
+      hub.on('chat.send', (p, emit) async {
+        if (++sends == 1) {
+          emit({
+            'type': 'compilot_session',
+            'session_id': 's1',
+            'turn': 't1',
+            'machine': {'id': 'maq-als-0001', 'name': 'ALS EUPTFWW069', 'state': 'online', 'write': true}
+          });
+          hub.event('link.status', off);
+          throw AgentException('ligação fechada');
+        }
+        return {'session_id': 's1', 'text': 'resto', 'is_error': false};
+      });
+      hub.on('chat.attach', (p, _) => {'state': 'none', 'last': 'interrupted', 'session': 's1'});
+      hub.on('session.history', (p, _) => [
+            {'role': 'user', 'text': 'arruma a casa'},
+          ]);
+      final app = await openWithMachines(hub);
+      final chat = app.chats.newChat('p1');
+      app.chats.send(chat, 'arruma a casa');
+      await pump(20);
+      hub.event('link.status', on);
+      await pump(30);
+      expect(hub.sent('chat.send').length, 2);
+      expect(chat.busy, false);
+      expect(chat.msgs.last.text, 'resto');
+      await app.close();
+    });
   });
 
   test('escolher uma máquina de outra instância volta a ligar com a instância dela', () async {

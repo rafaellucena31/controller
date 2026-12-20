@@ -2,10 +2,12 @@
 // telemóvel: o hub lê-o onde ele está (nele próprio, ou na máquina da
 // conversa, que tem de estar ligada) e manda-o aos blocos. Só para ver.
 
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 
+import '../../api/file_fetch.dart';
 import '../../api/file_text.dart';
 import '../../api/models.dart';
 import '../common.dart';
@@ -87,10 +89,54 @@ class _FileViewPageState extends State<FileViewPage> {
     }
   }
 
+  /// Descarrega o ficheiro inteiro para o aparelho e entrega-o a outra app
+  /// (o leitor de PDF, o Excel, a galeria...).
+  Future<void> _openOutside() async {
+    final app = AppScope.read(context);
+    final api = app.api;
+    if (api == null) return showError(context, 'Sem ligação ao hub.');
+    final received = ValueNotifier<int>(0);
+    var cancelled = false;
+    var open = true; // o aviso de progresso está no ecrã
+    final nav = Navigator.of(context, rootNavigator: true);
+    unawaited(showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (c) => AlertDialog(
+        title: const Text('A descarregar'),
+        content: Row(children: [
+          const SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2.5)),
+          const SizedBox(width: 16),
+          Expanded(
+            child: ValueListenableBuilder<int>(
+              valueListenable: received,
+              builder: (_, n, child) => Text('${widget.file.name}\n${fmtBytes(n)}'),
+            ),
+          ),
+        ]),
+        actions: [TextButton(onPressed: () => cancelled = true, child: const Text('Cancelar'))],
+      ),
+    ).whenComplete(() => open = false));
+    Object? error;
+    try {
+      final file = await fetchSessionFile(api, app.device, widget.session, widget.file,
+          onProgress: (n) => received.value = n, cancelled: () => cancelled);
+      await app.device.open(file);
+    } on FetchCancelled {
+      // nada a dizer
+    } catch (e) {
+      error = e;
+    }
+    if (open) nav.pop();
+    received.dispose();
+    if (error != null && mounted) showError(context, error);
+  }
+
   @override
   Widget build(BuildContext context) {
     final p = Palette.of(context);
     final f = widget.file;
+    final outside = AppScope.of(context).hub.filesRaw && _kind != 'missing';
     final under = [if (widget.where.isNotEmpty) widget.where, if (f.dir.isNotEmpty) f.dir].join(' · ');
     final text = Theme.of(context).textTheme;
     return Scaffold(
@@ -117,6 +163,14 @@ class _FileViewPageState extends State<FileViewPage> {
               tooltip: 'Copiar o conteúdo',
               icon: const Icon(Icons.copy),
               onPressed: () => copyText(context, _text, _eof ? 'Conteúdo copiado.' : 'Copiada a parte carregada.'),
+            ),
+          // À vista e não no menu: um PDF feito só de texto abre aqui como
+          // texto, e o que se quer é o leitor de PDF.
+          if (outside)
+            IconButton(
+              tooltip: 'Abrir noutra app',
+              icon: const Icon(Icons.open_in_new),
+              onPressed: _openOutside,
             ),
           PopupMenuButton<String>(
             tooltip: 'Mais',
@@ -146,8 +200,20 @@ class _FileViewPageState extends State<FileViewPage> {
       case 'missing':
         return const EmptyState(icon: Icons.delete_outline, text: 'O ficheiro já não existe nessa máquina.');
       case 'binary':
-        return const EmptyState(
-            icon: Icons.insert_drive_file_outlined, text: 'Não é um ficheiro de texto: não se pode mostrar aqui.');
+        final outside = AppScope.of(context).hub.filesRaw;
+        return EmptyState(
+          icon: Icons.insert_drive_file_outlined,
+          text: outside
+              ? 'Não é um ficheiro de texto: não se pode mostrar aqui, mas podes abri-lo noutra app.'
+              : 'Não é um ficheiro de texto: não se pode mostrar aqui.',
+          action: outside
+              ? FilledButton.icon(
+                  onPressed: _openOutside,
+                  icon: const Icon(Icons.open_in_new, size: 18),
+                  label: const Text('Abrir noutra app'),
+                )
+              : null,
+        );
       case 'text':
         break;
       default:

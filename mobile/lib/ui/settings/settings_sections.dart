@@ -12,6 +12,7 @@ import '../../state/settings.dart';
 import '../common.dart';
 import '../memory/memory_auto_page.dart';
 import '../memory/memory_relay_page.dart';
+import 'link_log_page.dart';
 import '../theme.dart';
 import '../usage.dart';
 
@@ -155,6 +156,13 @@ class LinkSection extends StatelessWidget {
               onPressed: () => _change(context, app),
               child: const Text('Mudar de ligação'),
             ),
+            if (app.started)
+              OutlinedButton(
+                style: OutlinedButton.styleFrom(minimumSize: _buttonSize),
+                onPressed: () => Navigator.of(context, rootNavigator: true)
+                    .push(MaterialPageRoute<void>(builder: (_) => LinkLogPage(app: app))),
+                child: const Text('Registo da ligação'),
+              ),
           ]),
           const SizedBox(height: 6),
           SwitchListTile(
@@ -164,6 +172,17 @@ class LinkSection extends StatelessWidget {
             value: settings.autoConnect,
             onChanged: (v) {
               settings.autoConnect = v;
+              unawaited(settings.save());
+            },
+          ),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Continuar sozinho um pedido interrompido'),
+            subtitle: const Text('Se o hub parar a meio de um pedido feito aqui, a app pede para continuar '
+                'assim que a ligação voltar.'),
+            value: settings.autoContinue,
+            onChanged: (v) {
+              settings.autoContinue = v;
               unawaited(settings.save());
             },
           ),

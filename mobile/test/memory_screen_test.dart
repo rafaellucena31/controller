@@ -164,7 +164,7 @@ void main() {
     expect(hub.sent('memory.review.acceptAll'), isEmpty);
     await tapOn(tester, find.widgetWithText(FilledButton, 'Aceitar todas'));
     expect(hub.sent('memory.review.acceptAll').length, 1);
-    expect(find.text('2 aceite(s); 1 falharam: a nota não existe'), findsOneWidget);
+    expect(find.text('2 aceite(s). 1 falharam: a nota não existe'), findsOneWidget);
   });
 
   testWidgets('editar uma proposta nova pode mudar o âmbito', (tester) async {

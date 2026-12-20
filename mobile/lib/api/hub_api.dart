@@ -22,6 +22,13 @@ class HubApi {
 
   Future<LinkStatus> status() async => LinkStatus.fromJson(await _map('link.status'));
 
+  /// Confirma a ligação agora: com ela de pé faz um ping de prazo curto (e
+  /// religa já se falhar); a meio das tentativas, antecipa a seguinte.
+  Future<LinkStatus> checkLink() async => LinkStatus.fromJson(await _map('link.check'));
+
+  /// As últimas linhas do registo do núcleo (ligações, quedas, tentativas).
+  Future<List<String>> linkLog() async => strings((await _map('link.log'))['lines']);
+
   /// Prefixo do título das conversas novas feitas nesta app (até 40 caracteres).
   Future<void> setPrefix(String prefix) => rpc.call<dynamic>('ui.prefix', {'prefix': prefix});
 
@@ -94,13 +101,16 @@ class HubApi {
   /// Um bloco do conteúdo de um ficheiro dessa lista, a partir de [offset]
   /// (só em hubs com files.read). A máquina do ficheiro tem de estar ligada
   /// ao hub e aceitar pedidos de outros dispositivos.
-  Future<FileChunk> sessionFile(String session, ConversationFile file, {int offset = 0}) async =>
+  /// Com [raw] (hubs com files.raw) vêm os bytes tal como estão, seja o que
+  /// for o ficheiro, para o guardar e abrir noutra app.
+  Future<FileChunk> sessionFile(String session, ConversationFile file, {int offset = 0, bool raw = false}) async =>
       FileChunk.fromJson(asJson(await rpc.call<dynamic>('session.file', {
         'session': session,
         'path': file.path,
         'machine': file.machine,
         'host': file.host,
         'offset': offset,
+        if (raw) 'raw': true,
       })));
 
   // --- pedidos ---
@@ -109,6 +119,9 @@ class HubApi {
   /// evento (o primeiro é sempre compilot_session).
   Future<TurnResult> send(Json params, void Function(Json chunk) onChunk) async =>
       TurnResult.fromJson(asJson(await rpc.call<dynamic>('chat.send', params, (c) => onChunk(asJson(c)))));
+
+  /// O que o hub sabe de um pedido, pela chave que a app lhe deu no chat.send.
+  Future<TurnLookup> lookup(String key) async => TurnLookup.fromJson(await _map('chat.lookup', {'key': key}));
 
   /// Acompanha um pedido a correr. Com [watch] só recebe os eventos: não o
   /// tira a quem o fez (só em hubs com attach.watch).

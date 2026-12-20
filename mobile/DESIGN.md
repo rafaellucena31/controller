@@ -94,6 +94,12 @@ app ◄── {kind: text|binary|missing, data, eof, encoding, max, from} ──
   conteúdo não segue. A codificação decide-se na app: UTF-8 se for válido,
   senão um byte por letra; o hub só avisa da marca de UTF-16.
 - Hubs que o sabem fazer anunciam `files.read`.
+- **Abrir noutra app** (`files.raw`): o mesmo `session.file` com `raw: true`
+  dá os bytes como estão (`kind: raw`, até 100 MiB), com as mesmas regras de
+  quem pode ler o quê. A app junta os blocos num ficheiro da cache
+  (`lib/api/file_fetch.dart`) e o Android abre-o por um `FileProvider`
+  (`ACTION_VIEW`; sem app para o tipo, `ACTION_SEND`). O canal nativo é
+  `compilot/device` (`lib/core/device.dart`, `MainActivity.kt`).
 
 ### Duas máquinas ao mesmo tempo
 
@@ -120,10 +126,60 @@ machine.watch {all} ──► busy por máquina ──► desceu numa que não e
 
 ## Rede local primeiro, relay depois
 
-Um perfil em modo **Auto** tem as duas rotas. O núcleo tenta o hub diretamente
-durante 3 s e só depois vai pelo relay (`Target.Fallback` em `internal/agent`).
-Uma password recusada na rede local não é repetida pelo relay, para não contar
-duas vezes para o bloqueio do hub. `link.status.route` diz por onde ficou.
+Um perfil em modo **Auto** tem as duas rotas e o núcleo corre-as ao mesmo
+tempo (`dialBoth` em `internal/agent`):
+
+```
+0 ms      liga direto ao hub
+300 ms    ainda sem resposta? abre também o relay
+1200 ms   o relay está pronto e a direta não? fica o relay
+3 s       prazo da direta
+```
+
+A direta ganha sempre que responde a tempo, por isso em casa nada muda; fora
+de casa deixam de se perder 3 s em cada tentativa. Uma password recusada na
+rede local não é repetida pelo relay, para não contar duas vezes para o
+bloqueio do hub. `link.status.route` diz por onde ficou.
+
+## Quedas de ligação
+
+```
+núcleo: a ligação fecha ─► lost() ─► tentativas 0,5 s · 2 s · 5 s · 10 s · 20 s · 30 s…
+        morre sem aviso ─► ping de 20 em 20 s
+app:    onResume / a rede mudou (ConnectivityManager) ─► link.check ─► ping de 4 s; a meio das tentativas, antecipa a seguinte
+```
+
+Um pedido que a queda apanhou segue um destes caminhos (`chat_store.dart`):
+
+| O que a app sabe | O que faz | Resultado possível |
+|---|---|---|
+| o `turn` | `chat.attach` | retoma; ou `none` + `last` |
+| só a `key` (caiu antes do primeiro evento) | `chat.lookup {key}` | `running` → attach do princípio; `done` → relê; `none` → reenvia com a mesma chave (até 3 vezes) |
+| `last`/`state` = `interrupted` (o hub reiniciou) | relê a conversa e põe na fila «Continua de onde ficaste…» | se o pedido original nem chegou ao histórico, reenvia o original |
+
+- **A chave** (`Queued.key`, 24 letras ao acaso) vai em cada `chat.send`; o
+  hub recusa uma repetida, por isso reenviar depois de uma queda nunca corre
+  o mesmo pedido duas vezes.
+- **Continuar sozinho** só para pedidos desta app, nunca numa bifurcação, no
+  máximo `maxAutoContinue` (2) seguidas, e desliga-se nas Definições
+  (`Settings.autoContinue`).
+- **Esperar pela máquina** (`Queued.waitFor`, `_waitMachine`): depois de um
+  reinício do hub a app religa em 1 s e os computadores mais tarde. Se o
+  pedido interrompido tinha as ferramentas de uma máquina (`chat.via.online`),
+  o pedido automático só é enviado quando ela aparece online na lista
+  (`machine.watch`), até `machineWait` (2 min); sem isto corria «sem os
+  ficheiros dela».
+- **O registo do núcleo** fica num anel de 400 linhas do processo
+  (`agent.LogRing`, método `link.log`), porque no Android o stderr não se vê.
+
+## Memória: proposta sobre uma nota que mudou
+
+`memory.review.accept` falha com «a nota mudou desde que foi lida» quando a
+versão da nota já não é a que a proposta leu. A app relê a nota, mostra a
+diferença para a proposta e, se a pessoa aceitar, manda `over: <versão que
+viu>` (`Store.AcceptOver`): o hub aceita só se a nota ainda for essa versão,
+por isso uma segunda mudança entretanto volta a perguntar em vez de ser
+esmagada. Uma proposta de criação nunca usa `over`.
 
 ## Ser o segundo cliente da mesma instância
 

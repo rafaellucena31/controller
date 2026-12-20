@@ -218,6 +218,66 @@ void main() {
     expect(_stored(store)['notify'], false);
   });
 
+  testWidgets('«Continuar sozinho um pedido interrompido» vem ligado e a escolha fica guardada', (tester) async {
+    setSurface(tester, narrow);
+    final hub = FakeHub();
+    final (app, store) = await _app(tester, hub);
+    await tester.pumpWidget(harness(app, const SettingsScreen()));
+    expect(app.settings.autoContinue, true);
+    final tile = find.widgetWithText(SwitchListTile, 'Continuar sozinho um pedido interrompido');
+    await tapOn(tester, tile);
+    expect(app.settings.autoContinue, false);
+    expect(_stored(store)['autoContinue'], false);
+    expect(tester.widget<SwitchListTile>(tile).value, false);
+
+    // Lida de novo, a escolha mantém-se; sem nada guardado, vem ligada.
+    final again = AppSettings(prefs: store, secrets: MemoryStore());
+    await tester.runAsync(again.load);
+    expect(again.autoContinue, false);
+    final fresh = AppSettings(prefs: MemoryStore(), secrets: MemoryStore());
+    await tester.runAsync(fresh.load);
+    expect(fresh.autoContinue, true);
+    // Definições guardadas por uma versão anterior, sem esta opção: ligada.
+    final older = MemoryStore();
+    older.data['compilot.settings'] = jsonEncode(_stored(store)..remove('autoContinue'));
+    expect(_stored(older).containsKey('autoContinue'), false);
+    expect(_stored(older), isNotEmpty);
+    final upgraded = AppSettings(prefs: older, secrets: MemoryStore());
+    await tester.runAsync(upgraded.load);
+    expect(upgraded.autoContinue, true);
+  });
+
+  testWidgets('«Registo da ligação» mostra o que o núcleo escreveu, o mais recente em cima, e copia', (tester) async {
+    setSurface(tester, narrow);
+    final hub = FakeHub()
+      ..on('link.log', (p, _) => {
+            'lines': ['10:00:01 ligado ao hub por rede local', '10:05:00 ligação ao hub caiu: timeout']
+          });
+    final (app, _) = await _app(tester, hub);
+    await tester.pumpWidget(harness(app, const SettingsScreen()));
+    await tapOn(tester, find.widgetWithText(OutlinedButton, 'Registo da ligação'));
+    expect(find.text('Registo da ligação'), findsWidgets);
+    final first = tester.getTopLeft(find.text('10:05:00 ligação ao hub caiu: timeout')).dy;
+    final second = tester.getTopLeft(find.text('10:00:01 ligado ao hub por rede local')).dy;
+    expect(first, lessThan(second));
+
+    final copied = captureClipboard(tester);
+    await tester.tap(find.byTooltip('Copiar tudo'));
+    await tester.pumpAndSettle();
+    expect(copied.single, '10:00:01 ligado ao hub por rede local\n10:05:00 ligação ao hub caiu: timeout');
+
+    hub.on('link.log', (p, _) => {'lines': <String>[]});
+    await tester.tap(find.byTooltip('Atualizar'));
+    await tester.pumpAndSettle();
+    expect(find.text('Ainda não há nada no registo.'), findsOneWidget);
+    expect(find.byTooltip('Copiar tudo'), findsNothing);
+
+    hub.on('link.log', (p, _) => throw AgentException('método desconhecido: "link.log"'));
+    await tester.tap(find.byTooltip('Atualizar'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('método desconhecido'), findsOneWidget);
+  });
+
   for (final size in [narrow, wide]) {
     final at = '${size.width.toInt()}x${size.height.toInt()}';
 

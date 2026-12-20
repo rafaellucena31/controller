@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A única pasta de onde a app entrega ficheiros a outras apps: os que o
+     utilizador pediu para abrir (ver MainActivity e lib/core/device.dart). -->
+<paths>
+    <cache-path name="abrir" path="abrir/" />
+</paths>

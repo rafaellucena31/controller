@@ -162,6 +162,18 @@ func TestMachineListAndPresence(t *testing.T) {
 	if list[0].Share != ShareRead {
 		t.Fatalf("share = %q", list[0].Share)
 	}
+	// Sem nome fica o nome na rede; sem um nem outro, é recusada.
+	if err := call(t, als.lc, "hub.hello", map[string]any{"instance": a, "machine": Machine{ID: "maq-als-0001", Host: "EUPTFWW069", Share: ShareRead}}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	waitMachines(t, phone.lc, false, "EUPTFWW069+ Telemóvel+*")
+	if err := call(t, als.lc, "hub.hello", map[string]any{"instance": a, "machine": Machine{ID: "maq-als-0001", Name: " \t "}}, nil, nil); err == nil {
+		t.Fatal("aceitou uma máquina sem nome")
+	}
+	if err := call(t, als.lc, "hub.hello", map[string]any{"instance": a, "machine": Machine{ID: "maq-als-0001", Name: "ALS nova", Share: ShareRead}}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	waitMachines(t, phone.lc, false, "ALS nova+ Telemóvel+*")
 	// Mas não pode passar a ser outra máquina, nem outra instância.
 	if err := call(t, als.lc, "hub.hello", map[string]any{"instance": a, "machine": Machine{ID: "maq-outra-001", Name: "X"}}, nil, nil); err == nil {
 		t.Fatal("a ligação mudou de máquina")
@@ -418,6 +430,7 @@ func TestChatViaMachineOfflineOrDenied(t *testing.T) {
 	}
 
 	// Uma máquina de outra instância, um telemóvel ou uma desconhecida: recusado.
+	dialMachine(t, h, inst, Machine{ID: "maq-tel-0002", Name: "Outro telemóvel", Kind: KindMobile}, false)
 	for _, id := range []string{"maq-ws-00001", "maq-tel-0002", "maq-nao-existe"} {
 		if _, err := send(map[string]any{"project": p.ID, "prompt": "x", "machine": id}); err == nil || !strings.Contains(err.Error(), "máquina desconhecida") {
 			t.Fatalf("máquina %s: %v", id, err)

@@ -241,6 +241,9 @@ void main() {
     expect(configs.single['machine_id'], app.settings.deviceId);
     expect(configs.single['machine_name'], 'App móvel');
     final other = app.desktops.firstWhere((m) => m.instance == instB);
+    // Enquanto a app está na instância A, a WS não é uma máquina «daqui».
+    expect(app.machine('maq-als-0001'), isNotNull);
+    expect(app.machine('maq-ws-00001'), isNull);
 
     final seen = <bool>[];
     app.addListener(() => seen.add(app.switching));

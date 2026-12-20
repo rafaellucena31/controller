@@ -257,6 +257,7 @@ func (h *Hub) codexChat(ctx context.Context, lc *link.Conn, inst string, p Proje
 	// sobrevive à ligação (ver detach.go). Sem inbox: o Codex não recebe
 	// mensagens a meio do pedido (a interface guarda-as para o seguinte).
 	run := newTurnRun(id, inst, p.ID, EngineCodex, req.Prompt, req.Detach)
+	run.key = req.Key
 	run.by = req.by
 	if req.via != nil {
 		run.via = req.via.m.ID

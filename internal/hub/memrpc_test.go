@@ -132,6 +132,35 @@ func TestMemoryRPC(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Uma proposta sobre uma nota que entretanto mudou: aceitar dá conflito,
+	// e com "over" (a versão que quem aceita está a ver) substitui-a.
+	base, _ := f.mem.Read(memInstA, memory.Company(), "fuso")
+	stale := memory.Note{Name: "fuso", Description: "o hub usa UTC", Type: "project", Body: "proposta"}
+	sp, err := f.mem.Propose(memInstA, memory.Proposal{Scope: memory.Company(), Action: memory.ActUpdate, Note: stale, Base: base.Version, Origin: o})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now, err := f.mem.Update(memInstA, memory.Company(), memory.Note{Name: "fuso", Description: "o hub usa a hora local", Type: "project", Body: "entretanto"}, base.Version, memory.Origin{Author: "user"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := call(t, lc, "memory.review.accept", map[string]any{"id": sp.ID}, nil, nil); err == nil || !strings.Contains(err.Error(), "mudou desde que foi lida") {
+		t.Fatalf("aceitar sobre a nota mudada: %v", err)
+	}
+	if err := call(t, lc, "memory.review.accept", map[string]any{"id": sp.ID, "over": base.Version}, nil, nil); err == nil || !strings.Contains(err.Error(), "mudou desde que foi lida") {
+		t.Fatalf("over com a versão antiga: %v", err)
+	}
+	if err := call(t, ws, "memory.review.accept", map[string]any{"id": sp.ID, "over": now.Version}, nil, nil); err == nil {
+		t.Fatal("outra instância aceitou a proposta")
+	}
+	var over memory.Proposal
+	if err := call(t, lc, "memory.review.accept", map[string]any{"id": sp.ID, "over": now.Version}, &over, nil); err != nil || over.Status != memory.Accepted {
+		t.Fatalf("over com a versão atual: %+v %v", over, err)
+	}
+	if v, _ := f.mem.Read(memInstA, memory.Company(), "fuso"); v.Body != "proposta" {
+		t.Fatalf("a nota ficou %q", v.Body)
+	}
+
 	// Sem instância não há memória; sem --memory também não.
 	anon := dialHub(t, f.h, "")
 	if err := call(t, anon, "memory.list", nil, nil, nil); err == nil {

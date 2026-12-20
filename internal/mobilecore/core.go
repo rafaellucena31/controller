@@ -17,6 +17,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"os"
 	"sync"
@@ -95,7 +96,8 @@ func Start(cfg Config) (*Core, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &agent.Server{
 		Target:          t,
-		Log:             log.New(os.Stderr, "mobilecore ", log.LstdFlags),
+		Log:             log.New(io.MultiWriter(os.Stderr, logRing), "", log.LstdFlags),
+		Ring:            logRing,
 		DefaultExecutor: "claude",
 	}
 	if cfg.MachineID != "" {
@@ -120,6 +122,12 @@ func (c *Core) Stop() {
 		c.cancel = nil
 	}
 }
+
+// logRing guarda o registo também em memória: numa app móvel não há consola
+// onde o ler, e é ele que diz porque uma ligação caiu ou demorou a voltar. É
+// um só para o processo, para o que se passou antes de trocar de ligação (ou
+// de o núcleo recomeçar) continuar à vista.
+var logRing = &agent.LogRing{}
 
 // Abaixo: uma fachada de strings para a casca cgo. A app móvel chama apenas
 // StartJSON/StopJSON; há sempre no máximo um núcleo a correr.

@@ -184,8 +184,13 @@ func TestForkAtAndAccountUsage(t *testing.T) {
 	lc := dialHub(t, f.h, memInstA)
 	writeTranscript(t, home, f.gel.Dir, "s-gel", "a", "b", "c", "d")
 	var r TurnResult
-	if err := call(t, lc, "chat.send", ChatRequest{Project: f.gel.ID, Session: "s-gel", Fork: true, Prompt: "continua"}, &r, nil); err != nil || r.SessionID != "s-gel-fork" {
+	if err := call(t, lc, "chat.send", ChatRequest{Project: f.gel.ID, Session: "s-gel", Fork: true, Prompt: "continua", Key: "pedido-do-fork-01"}, &r, nil); err != nil || r.SessionID != "s-gel-fork" {
 		t.Fatalf("%+v %v", r, err)
+	}
+	// O diário dos pedidos fica com a conversa em que o pedido acabou (a nova).
+	var found LookupResult
+	if err := call(t, lc, "chat.lookup", map[string]string{"key": "pedido-do-fork-01"}, &found, nil); err != nil || found.State != TurnDone || found.Session != "s-gel-fork" {
+		t.Fatalf("diário depois do fork: %+v %v", found, err)
 	}
 	s, _, ok := f.st.SessionIn("s-gel-fork", memInstA)
 	if !ok || s.ForkOf != "s-gel" || s.ForkAt != 4 {

@@ -28,6 +28,9 @@ import (
 const (
 	// fileViewMax é quanto de um ficheiro se serve para ver.
 	fileViewMax = 4 << 20
+	// fileRawMax é quanto se serve de um ficheiro pedido inteiro ("raw"), para
+	// abrir noutra app: o mesmo que uma máquina deixa copiar.
+	fileRawMax = tools.MaxTransfer
 	// fileViewTimeout é quanto se espera pela máquina, por bloco.
 	fileViewTimeout = 30 * time.Second
 
@@ -36,7 +39,8 @@ const (
 
 // fileView é a resposta de session.file: um bloco do ficheiro.
 type fileView struct {
-	// Kind: "text", "binary" (sem dados) ou "missing" (já não existe).
+	// Kind: "text", "binary" (sem dados), "missing" (já não existe) ou, num
+	// pedido com raw, "raw" (os bytes tal como estão, seja o que for).
 	Kind string `json:"kind"`
 	// Encoding: vazio = UTF-8 (ou outro de um byte por letra); "utf-16le" ou
 	// "utf-16be" se o ficheiro começa com essa marca.
@@ -45,7 +49,7 @@ type fileView struct {
 	Offset   int64  `json:"offset"`
 	// EOF: o ficheiro acaba neste bloco.
 	EOF bool `json:"eof"`
-	// Max: até onde se pode pedir (fileViewMax).
+	// Max: até onde se pode pedir (fileViewMax, ou fileRawMax com raw).
 	Max int64 `json:"max"`
 	// From: o nome da máquina de onde veio.
 	From string `json:"from,omitempty"`
@@ -84,12 +88,22 @@ func (h *Hub) sessionFile(ctx context.Context, inst string, data []byte) ([]byte
 		Machine string `json:"machine"`
 		Host    string `json:"host"`
 		Offset  int64  `json:"offset"`
+		// Raw: os bytes tal como estão, sem decidir se é texto, para guardar
+		// o ficheiro e abri-lo noutra app (um PDF, uma folha de cálculo).
+		Raw bool `json:"raw"`
 	}
 	if err := decode(data, &req); err != nil {
 		return nil, err
 	}
-	if req.Offset < 0 || req.Offset >= fileViewMax {
+	limit := int64(fileViewMax)
+	if req.Raw {
+		limit = fileRawMax
+	}
+	switch {
+	case req.Offset < 0 || (req.Offset >= limit && !req.Raw):
 		return nil, fmt.Errorf("só se veem os primeiros %d MB de um ficheiro", fileViewMax>>20)
+	case req.Offset >= limit:
+		return nil, fmt.Errorf("o ficheiro é grande demais para descarregar (máximo %d MB)", fileRawMax>>20)
 	}
 	s, p, err := h.sessionPlace(req.Session, inst)
 	if err != nil {
@@ -112,7 +126,10 @@ func (h *Hub) sessionFile(ctx context.Context, inst string, data []byte) ([]byte
 	}
 	ctx, cancel := context.WithTimeout(ctx, fileViewTimeout)
 	defer cancel()
-	v := fileView{Kind: "text", Offset: req.Offset, Max: fileViewMax}
+	v := fileView{Kind: "text", Offset: req.Offset, Max: limit}
+	if req.Raw {
+		v.Kind = "raw"
+	}
 	var block []byte
 	if f.Machine == "hub" {
 		v.From, _ = os.Hostname()
@@ -131,6 +148,13 @@ func (h *Hub) sessionFile(ctx context.Context, inst string, data []byte) ([]byte
 		return nil, err
 	}
 	v.EOF = len(block) < tools.TransferBlock
+	if req.Raw {
+		if req.Offset == 0 {
+			h.cfg.Log.Printf("ficheiro descarregado para outro dispositivo: sessão=%s, em %s: %s", s.ID, v.From, f.Path)
+		}
+		v.Data = block
+		return reply(v)
+	}
 	if req.Offset == 0 {
 		h.cfg.Log.Printf("ficheiro visto de outro dispositivo: sessão=%s, em %s: %s", s.ID, v.From, f.Path)
 		var binary bool

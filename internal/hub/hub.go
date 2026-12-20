@@ -94,6 +94,7 @@ type Hub struct {
 	cowork      *cowork                 // links de coworking
 	machines    *machineSet             // as máquinas ligadas agora (machines.go)
 	fileScopes  map[fileScopeKey]string // bilhetes de leitura para ver ficheiros (fileview.go)
+	turns       *turnLog                // o diário dos pedidos (turnlog.go)
 	guestRAM    sync.Map                // marcas de convidado que não se conseguiram gravar (inst/sessão)
 
 	conversations  map[conversationKey]*conversationLock
@@ -145,6 +146,7 @@ func New(cfg Config) *Hub {
 	}
 	h := &Hub{cfg: cfg, running: map[string]runningTurn{}, finished: map[string]*turnRun{}, live: map[string]*liveSession{}, cowork: newCowork(), machines: newMachineSet(), arts: newArtifactCache(filepath.Join(cfg.Store.dir, "artifacts")), accounts: newAccounts(filepath.Join(cfg.Store.dir, "usage-accounts.json")), extract: &extractor{now: time.Now}, conns: newConnSyncer(), exts: newExtSyncer()}
 	h.conversations = make(map[conversationKey]*conversationLock)
+	h.turns = openTurnLog(filepath.Join(cfg.Store.dir, "turns.json"), cfg.Log.Printf)
 	h.reconcileConnectorMarks()
 	h.loadMemoryRelay()
 	h.sweepOrphanNotes()
@@ -323,6 +325,7 @@ func (h *Hub) ServeConn(c net.Conn) {
 	lc.Handle("chat.attach", func(ctx context.Context, data []byte, stream func([]byte) error) ([]byte, error) {
 		return h.chatAttach(ctx, lc, pr.Instance(), data, stream)
 	})
+	lc.Handle("chat.lookup", with(h.chatLookup))
 	lc.Handle("chat.cancel", with(h.chatCancel))
 	lc.Handle("chat.inject", with(h.chatInject))
 	lc.Handle("remote.set", func(_ context.Context, data []byte, _ func([]byte) error) ([]byte, error) {
@@ -387,8 +390,12 @@ type Info struct {
 // hubFeatures: "attach.watch" = chat.attach aceita watch (só acompanhar);
 // "machines" = o hub conhece as máquinas (machine.list, machine.watch) e
 // chat.send aceita "machine" (ver machines.go); "files.read" = session.file dá
-// o conteúdo de um ficheiro da lista da conversa (ver fileview.go).
-var hubFeatures = []string{"attach.watch", "machines", "files.read"}
+// o conteúdo de um ficheiro da lista da conversa (ver fileview.go) e
+// "files.raw" = também os bytes de um que não é de texto, para abrir noutra
+// app; "turn.lookup" = chat.send aceita "key", chat.lookup diz o que foi feito
+// de um pedido e chat.attach diz "last" (ver turnlog.go); "memory.over" =
+// memory.review.accept aceita "over" (a nota mudou depois da proposta).
+var hubFeatures = []string{"attach.watch", "machines", "files.read", "files.raw", "turn.lookup", "memory.over"}
 
 func (h *Hub) info(ctx context.Context, _ []byte, _ func([]byte) error) ([]byte, error) {
 	hn, _ := os.Hostname()
@@ -789,6 +796,9 @@ type ChatRequest struct {
 	// em tool.list e tool.invoke, e é o agent que decide o que ele permite
 	// (que pastas, e se há escrita). Vazio = as ferramentas de leitura normais.
 	Scope string `json:"scope,omitempty"`
+	// Key identifica o pedido para quem o fez: com ela, chat.lookup diz se o
+	// hub o recebeu e o que foi feito dele, e um pedido repetido é recusado.
+	Key string `json:"key,omitempty"`
 	// TitlePrefix vai à frente do título de uma conversa nova (escolhido nas
 	// definições do COMPILOT, para distinguir as conversas de cada máquina).
 	TitlePrefix string `json:"title_prefix,omitempty"`
@@ -964,6 +974,9 @@ func (h *Hub) chat(ctx context.Context, lc *link.Conn, inst string, req ChatRequ
 	if !ok {
 		return nil, errors.New("projeto desconhecido")
 	}
+	if err := h.checkTurnKey(inst, req.Key); err != nil {
+		return nil, err
+	}
 	// O motor: o da conversa, se ela já existe; senão o que o pedido escolhe.
 	var existing *Session
 	engine := req.Engine
@@ -1012,6 +1025,7 @@ func (h *Hub) chat(ctx context.Context, lc *link.Conn, inst string, req ChatRequ
 	// O pedido corre à parte de quem o fez. Com "detach" sobrevive à ligação;
 	// sem ele acaba com ela, como sempre.
 	run := newTurnRun(t.SessionID, inst, p.ID, "", req.Prompt, req.Detach)
+	run.key = req.Key
 	run.by = req.by
 	if req.via != nil {
 		run.via = req.via.m.ID

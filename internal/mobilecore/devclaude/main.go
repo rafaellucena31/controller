@@ -26,9 +26,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 func main() {
@@ -114,7 +116,7 @@ func answer(out *writer, log *os.File, session, model, prompt string, in <-chan 
 			words = append(words, fmt.Sprintf("passo-%d", i))
 		}
 		text, delay = strings.Join(words, " "), 250*time.Millisecond
-	case strings.Contains(low, "erro"):
+	case wantsError(low):
 		text = "Não consegui fazer o que pediste (erro de teste)."
 	}
 
@@ -178,7 +180,13 @@ func answer(out *writer, log *os.File, session, model, prompt string, in <-chan 
 		"content": []obj{{"type": "text", "text": final}}}
 	out.send(obj{"type": "assistant", "message": msg})
 	record(log, obj{"type": "assistant", "timestamp": now(), "sessionId": session, "message": msg})
-	return final, strings.Contains(low, "erro")
+	return final, wantsError(low)
+}
+
+// wantsError diz se o pedido tem a palavra «erro» (e não só as letras: o
+// «continua» automático da app diz «interrompido»).
+func wantsError(low string) bool {
+	return slices.Contains(strings.FieldsFunc(low, func(r rune) bool { return !unicode.IsLetter(r) }), "erro")
 }
 
 func stream(ev obj) obj { return obj{"type": "stream_event", "event": ev} }

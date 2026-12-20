@@ -209,3 +209,82 @@ func TestProposeValidation(t *testing.T) {
 		t.Fatalf("id inválido: %v", err)
 	}
 }
+
+// Uma proposta feita sobre uma versão antiga da nota não fica presa: quem
+// decide vê a versão de agora e aceita por cima dela.
+func TestAcceptOverChangedNote(t *testing.T) {
+	s := open(t)
+	n, _ := s.Create(instA, Company(), note("x"), me)
+	upd := note("x")
+	upd.Body = "proposta"
+	p, _ := s.Propose(instA, Proposal{Scope: Company(), Action: ActUpdate, Note: upd, Base: n.Version, Origin: bot})
+	mid := note("x")
+	mid.Body = "entretanto"
+	cur, _ := s.Update(instA, Company(), mid, n.Version, me)
+	if _, err := s.Accept(instA, p.ID); !errors.Is(err, ErrConflict) {
+		t.Fatalf("aceitar sobre nota mudada: %v", err)
+	}
+
+	// Sem dizer que versão se viu, ou com a que já não é a atual, nada muda.
+	if _, err := s.AcceptOver(instA, p.ID, ""); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("sem versão vista: %v", err)
+	}
+	if _, err := s.AcceptOver(instA, p.ID, n.Version); !errors.Is(err, ErrConflict) {
+		t.Fatalf("com a versão antiga: %v", err)
+	}
+	if got, _ := s.Read(instA, Company(), "x"); got.Body != "entretanto" {
+		t.Fatalf("uma recusa mudou a nota: %q", got.Body)
+	}
+	if pend, _ := s.Proposals(instA, Pending); len(pend) != 1 || pend[0].Base != n.Version {
+		t.Fatalf("a proposta devia continuar pendente e como estava: %+v", pend)
+	}
+
+	done, err := s.AcceptOver(instA, p.ID, cur.Version)
+	if err != nil || done.Status != Accepted || done.Base != cur.Version {
+		t.Fatalf("%+v %v", done, err)
+	}
+	got, _ := s.Read(instA, Company(), "x")
+	if got.Body != "proposta" || got.Version != done.Result {
+		t.Fatalf("a nota ficou %q (versão %s, resultado %s)", got.Body, got.Version, done.Result)
+	}
+	// O diário guarda o que lá estava, para se poder voltar atrás.
+	j, _ := s.Journal(instA, Filter{Name: "x"})
+	last := j[0]
+	for _, e := range j {
+		if e.Version == got.Version {
+			last = e
+		}
+	}
+	if last.Origin != bot || last.Prev == nil || last.Prev.Body != "entretanto" {
+		t.Fatalf("diário: %+v", last)
+	}
+	if _, err := s.AcceptOver(instA, p.ID, got.Version); !errors.Is(err, ErrDecided) {
+		t.Fatalf("aceitar outra vez: %v", err)
+	}
+
+	// Uma remoção também; uma nota nova não tem versão por cima da qual aceitar.
+	del, _ := s.Propose(instA, Proposal{Scope: Company(), Action: ActDelete, Note: Note{Name: "x"}, Base: n.Version, Origin: bot})
+	if _, err := s.AcceptOver(instA, del.ID, got.Version); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Read(instA, Company(), "x"); !errors.Is(err, ErrNotFound) {
+		t.Fatal("não apagou")
+	}
+	nw, _ := s.Propose(instA, Proposal{Scope: Company(), Action: ActCreate, Note: note("y"), Origin: bot})
+	if _, err := s.AcceptOver(instA, nw.ID, "qualquer"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("nota nova: %v", err)
+	}
+	// A nota foi apagada entretanto: a alteração já não tem onde assentar.
+	z, _ := s.Create(instA, Company(), note("z"), me)
+	zu := note("z")
+	zu.Body = "outra"
+	zp, _ := s.Propose(instA, Proposal{Scope: Company(), Action: ActUpdate, Note: zu, Base: z.Version, Origin: bot})
+	s.Delete(instA, Company(), "z", z.Version, me)
+	if _, err := s.AcceptOver(instA, zp.ID, z.Version); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("nota apagada: %v", err)
+	}
+	// Outra instância não aceita o que não é dela.
+	if _, err := s.AcceptOver(instB, zp.ID, z.Version); err == nil {
+		t.Fatal("outra instância aceitou")
+	}
+}

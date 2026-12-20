@@ -59,6 +59,7 @@ type turnRun struct {
 	memSet   bool
 	early    []guestMark
 	id       string // distingue este pedido do seguinte na mesma conversa
+	key      string // a chave que o cliente lhe deu (chat.send "key"), para o diário
 	session  string
 	instance string
 	project  string
@@ -230,6 +231,7 @@ func (h *Hub) startRun(r *turnRun, rt runningTurn) error {
 	rt.instance, rt.project, rt.run = r.instance, r.project, r
 	h.running[r.session] = rt
 	delete(h.finished, r.session) // o anterior já não pode ser retomado
+	h.turns.begin(r)
 	return nil
 }
 
@@ -251,6 +253,12 @@ func (h *Hub) endRun(r *turnRun, res []byte, err error) {
 		})
 	}
 	h.mu.Unlock()
+	// O diário fica com a conversa em que o pedido acabou (num fork é outra).
+	var out struct {
+		SessionID string `json:"session_id"`
+	}
+	json.Unmarshal(res, &out)
+	h.turns.end(r, out.SessionID, err)
 	r.finish(res, err)
 	h.cowork.bump()
 	h.machines.bump() // a máquina da conversa tem menos um pedido a correr
@@ -291,11 +299,15 @@ type AttachRequest struct {
 
 // AttachResult é a resposta de chat.attach. State: "done" (com o resultado do
 // chat.send), "failed" (com o erro dele), "replaced" (outra ligação passou a
-// acompanhar o pedido) ou "none" (o hub já não tem esse pedido).
+// acompanhar o pedido) ou "none" (o hub já não tem esse pedido). Com "none",
+// Last diz o que o diário sabe dele (ver turnlog.go): "done", "failed" (com
+// Error) ou "interrupted"; vazio = nada. Session é a conversa em que ficou.
 type AttachResult struct {
-	State  string          `json:"state"`
-	Result json.RawMessage `json:"result,omitempty"`
-	Error  string          `json:"error,omitempty"`
+	State   string          `json:"state"`
+	Result  json.RawMessage `json:"result,omitempty"`
+	Error   string          `json:"error,omitempty"`
+	Last    string          `json:"last,omitempty"`
+	Session string          `json:"session,omitempty"`
 }
 
 // chatAttach retoma um pedido feito com "detach": passa as ferramentas do
@@ -311,7 +323,11 @@ func (h *Hub) chatAttach(ctx context.Context, lc *link.Conn, inst string, data [
 	}
 	r := h.runOf(req.Session, inst, true)
 	if r == nil || (req.Turn != "" && req.Turn != r.id) {
-		return reply(AttachResult{State: "none"})
+		gone := AttachResult{State: "none"}
+		if e, ok := h.turns.find(inst, "", req.Turn); ok && e.State != TurnRunning {
+			gone.Last, gone.Error, gone.Session = e.State, e.Error, e.Session
+		}
+		return reply(gone)
 	}
 	var (
 		res []byte

@@ -66,6 +66,58 @@ func TestFileViewHub(t *testing.T) {
 	}
 }
 
+// Com raw o ficheiro vem tal como está, seja ou não de texto, para abrir
+// noutra app: em blocos, e até ao que uma máquina deixa copiar.
+func TestFileViewRaw(t *testing.T) {
+	h, p, id := filesFixture(t)
+	dir := t.TempDir()
+	pdf := filepath.Join(dir, "relatorio.pdf")
+	content := append([]byte("%PDF-1.7\x00\x01\x02"), bytes.Repeat([]byte{0, 0xFF, 7, 'a'}, tools.TransferBlock/4+100)...)
+	os.WriteFile(pdf, content, 0600)
+	h.trackFiles(p, id, EngineClaude, false).record(pdf, "created", "claude", "", false, time.Time{})
+	raw := func(path string, off int64) (fileView, error) {
+		e := hubEntry(path)
+		req, _ := json.Marshal(map[string]any{"session": id, "path": e.Path, "machine": e.Machine, "host": e.Host, "offset": off, "raw": true})
+		out, err := h.sessionFile(context.Background(), p.Instance, req)
+		var v fileView
+		if err == nil {
+			json.Unmarshal(out, &v)
+		}
+		return v, err
+	}
+
+	// Para ver, um binário não traz dados; com raw traz.
+	if v, err := viewFile(t, h, p.Instance, id, hubEntry(pdf), 0); err != nil || v.Kind != "binary" || len(v.Data) != 0 {
+		t.Fatalf("ver um binário: %+v, %v", v, err)
+	}
+	first, err := raw(pdf, 0)
+	if err != nil || first.Kind != "raw" || len(first.Data) != tools.TransferBlock || first.EOF || first.Max != fileRawMax || first.Encoding != "" {
+		t.Fatalf("primeiro bloco: kind=%q %d bytes eof=%v max=%d, %v", first.Kind, len(first.Data), first.EOF, first.Max, err)
+	}
+	rest, err := raw(pdf, int64(len(first.Data)))
+	if err != nil || rest.Kind != "raw" || !rest.EOF || !bytes.Equal(append(first.Data, rest.Data...), content) {
+		t.Fatalf("segundo bloco: kind=%q %d bytes eof=%v, %v", rest.Kind, len(rest.Data), rest.EOF, err)
+	}
+	// Passa do limite de ver (4 MB), mas não do de copiar.
+	if v, err := raw(pdf, fileViewMax); err != nil || len(v.Data) != 0 || !v.EOF {
+		t.Fatalf("depois dos 4 MB: %+v, %v", v, err)
+	}
+	if _, err := raw(pdf, fileRawMax); err == nil || !strings.Contains(err.Error(), "grande demais") {
+		t.Fatalf("no limite de copiar: %v", err)
+	}
+	if _, err := raw(pdf, -1); err == nil {
+		t.Fatal("offset negativo aceite")
+	}
+	// Continua a valer a lista da conversa, e um ficheiro apagado diz-se como tal.
+	if _, err := raw(filepath.Join(dir, "outro.pdf"), 0); err == nil || !strings.Contains(err.Error(), "não está na lista") {
+		t.Fatalf("fora da lista: %v", err)
+	}
+	os.Remove(pdf)
+	if v, err := raw(pdf, 0); err != nil || v.Kind != "missing" {
+		t.Fatalf("apagado: %+v, %v", v, err)
+	}
+}
+
 // Só se lê o que está na lista da conversa, e só na instância dela.
 func TestFileViewOnlyListed(t *testing.T) {
 	h, p, id := filesFixture(t)

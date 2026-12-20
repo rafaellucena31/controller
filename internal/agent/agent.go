@@ -62,8 +62,15 @@ type Target struct {
 	Grant func(data []byte) ([]byte, error)
 }
 
-// directWait é quanto se espera pela ligação direta antes de ir pelo relay.
-var directWait = 3 * time.Second
+// directWait é quanto se espera pela ligação direta quando o relay não chega
+// a responder. Com as duas rotas a direta sai primeiro e corre sozinha durante
+// directHead; depois o relay arranca em paralelo e, com ele pronto, a direta
+// só tem até directPrefer (contado do início) para ganhar.
+var (
+	directWait   = 3 * time.Second
+	directHead   = 300 * time.Millisecond
+	directPrefer = 1200 * time.Millisecond
+)
 
 // As rotas até ao hub.
 const (
@@ -141,6 +148,102 @@ func DialSecure(ctx context.Context, t Target) (*secure.Conn, error) {
 	return sc, err
 }
 
+// As duas maneiras de chegar ao hub (variáveis para os testes).
+var (
+	dialTCP = func(ctx context.Context, addr string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	}
+	dialRelay = relay.Dial
+)
+
+// dialBoth abre a ligação pela rede local ou pelo relay, a que servir primeiro:
+// a direta sai à frente e, se demorar, o relay arranca em paralelo (fora de
+// casa não se fica à espera de uma rede local que não existe). Só a rota
+// escolhida chega a falar com o hub: a outra fecha antes do primeiro byte.
+func dialBoth(ctx context.Context, t Target) (net.Conn, string, error) {
+	type got struct {
+		c   net.Conn
+		err error
+	}
+	start := time.Now()
+	dctx, dcancel := context.WithTimeout(ctx, directWait)
+	defer dcancel()
+	rctx, rcancel := context.WithCancel(ctx)
+	defer rcancel()
+	direct, viaRelay := make(chan got, 1), make(chan got, 1)
+	go func() {
+		c, err := dialTCP(dctx, t.HubAddr)
+		direct <- got{c, err}
+	}()
+	relayOn := false
+	startRelay := func() {
+		if relayOn {
+			return
+		}
+		relayOn = true
+		go func() {
+			var g got
+			if g.err = t.Relay.Validate(); g.err == nil {
+				g.c, g.err = dialRelay(rctx, t.Relay)
+			}
+			viaRelay <- g
+		}()
+	}
+	// drop fecha o que a rota que perdeu ainda vier a abrir.
+	drop := func(ch chan got) {
+		go func() {
+			if g := <-ch; g.c != nil {
+				g.c.Close()
+			}
+		}()
+	}
+	head := time.NewTimer(directHead)
+	defer head.Stop()
+	var prefer <-chan time.Time
+	var d, r *got
+	for {
+		select {
+		case g := <-direct:
+			if g.err == nil {
+				switch {
+				case r != nil && r.c != nil:
+					r.c.Close()
+				case relayOn && r == nil:
+					rcancel()
+					drop(viaRelay)
+				}
+				return g.c, RouteDirect, nil
+			}
+			if ctx.Err() != nil { // quem pediu desistiu: não se vai ao relay
+				if relayOn && r == nil {
+					drop(viaRelay)
+				}
+				return nil, "", g.err
+			}
+			d = &g
+			startRelay()
+		case <-head.C:
+			startRelay()
+		case g := <-viaRelay:
+			r = &g
+			if d == nil && g.err == nil {
+				// O relay está pronto e a direta ainda não respondeu.
+				prefer = time.After(directPrefer - time.Since(start))
+			}
+		case <-prefer:
+			dcancel()
+			drop(direct)
+			return r.c, RouteRelay, nil
+		}
+		if d != nil && r != nil {
+			if r.err != nil {
+				return nil, "", fmt.Errorf("nem direto (%v) nem pelo relay: %w", d.err, r.err)
+			}
+			return r.c, RouteRelay, nil
+		}
+	}
+}
+
 // dialRoute abre o canal cifrado e diz por que rota foi. Com Fallback só a
 // falta de alcance da ligação direta leva ao relay: uma password errada falha
 // logo, para não gastar no hub duas tentativas por cada uma.
@@ -156,15 +259,7 @@ func dialRoute(ctx context.Context, t Target) (*secure.Conn, string, error) {
 	}
 	switch {
 	case t.fallback():
-		dctx, cancel := context.WithTimeout(ctx, directWait)
-		c, err = (&net.Dialer{}).DialContext(dctx, "tcp", t.HubAddr)
-		cancel()
-		if err != nil && ctx.Err() == nil {
-			direct := err
-			if dialRelay(); err != nil {
-				err = fmt.Errorf("nem direto (%v) nem pelo relay: %w", direct, err)
-			}
-		}
+		c, route, err = dialBoth(ctx, t)
 	case t.HubAddr != "":
 		d := net.Dialer{}
 		c, err = d.DialContext(ctx, "tcp", t.HubAddr)
@@ -309,15 +404,26 @@ type Server struct {
 	// cair com want, retryLoop volta a tentar até retryCancel ser chamado.
 	want        bool
 	retryCancel context.CancelFunc
-	retryN      int    // tentativas falhadas desde a queda
-	retryErr    string // porque caiu, ou porque falhou a última tentativa
+	retryKick   chan struct{} // link.check: a tentativa seguinte é já
+	retryN      int           // tentativas falhadas desde a queda
+	retryErr    string        // porque caiu, ou porque falhou a última tentativa
+
+	// Ring, se existir, recebe o que Log escreve e mostra-o em link.log (numa
+	// app móvel não há outro sítio onde ler o registo do núcleo).
+	Ring *LogRing
 }
 
 var (
-	// retryDelays são as esperas antes de cada nova tentativa; a última repete-se.
-	retryDelays = []time.Duration{5 * time.Second, 10 * time.Second, 30 * time.Second, time.Minute}
-	// pingEvery é o intervalo (e o prazo) do ping que descobre uma ligação morta.
+	// retryDelays são as esperas antes de cada nova tentativa; a última
+	// repete-se. A primeira é curta: quase sempre a rede só mudou (outro
+	// Wi-Fi, dados móveis) e o hub está lá.
+	retryDelays = []time.Duration{500 * time.Millisecond, 2 * time.Second, 5 * time.Second, 10 * time.Second, 20 * time.Second, 30 * time.Second}
+	// pingEvery é o intervalo (e o prazo) do ping que descobre uma ligação
+	// morta sem aviso. Uma ligação que fecha é notada logo (ver watch).
 	pingEvery = 20 * time.Second
+	// checkWait é o prazo do ping de link.check, pedido pela interface quando
+	// desconfia da ligação: curto, porque há alguém à espera.
+	checkWait = 4 * time.Second
 )
 
 func (s *Server) titlePrefix() string {
@@ -564,29 +670,70 @@ func (s *Server) connect(ctx context.Context) error {
 	}
 	s.broadcastStatus()
 
-	// Vigia a ligação: se cair sem ser pedido, volta a tentar.
-	go func() {
-		for {
-			time.Sleep(pingEvery)
-			s.mu.Lock()
-			cur := s.lc
-			s.mu.Unlock()
-			if cur != lc {
-				return
-			}
-			pctx, c := context.WithTimeout(context.Background(), pingEvery)
-			_, err := lc.Call(pctx, "hub.ping", nil, nil)
-			c()
-			if err != nil {
-				s.Log.Printf("ligação ao hub caiu: %v", err)
-				if s.drop(lc) {
-					s.startRetry(err)
-				}
-				return
-			}
-		}
-	}()
+	go s.watch(lc)
 	return nil
+}
+
+// watch vigia a ligação: se cair sem ser pedido, volta a tentar. Uma ligação
+// que fecha (a rede mudou, o hub reiniciou) nota-se logo; uma que morre sem
+// aviso, no ping seguinte.
+func (s *Server) watch(lc *link.Conn) {
+	t := time.NewTicker(pingEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-lc.Done():
+			s.lost(lc, errors.New("a ligação ao hub fechou"))
+			return
+		case <-t.C:
+		}
+		s.mu.Lock()
+		cur := s.lc
+		s.mu.Unlock()
+		if cur != lc {
+			return
+		}
+		if err := ping(lc, pingEvery); err != nil {
+			s.lost(lc, err)
+			return
+		}
+	}
+}
+
+func ping(lc *link.Conn, wait time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), wait)
+	defer cancel()
+	_, err := lc.Call(ctx, "hub.ping", nil, nil)
+	return err
+}
+
+// lost trata uma ligação que caiu sem ser pedido: larga-a e volta a tentar.
+func (s *Server) lost(lc *link.Conn, err error) {
+	if s.drop(lc) {
+		s.Log.Printf("ligação ao hub caiu: %v", err)
+		s.startRetry(err)
+	}
+}
+
+// check confirma a ligação agora, a pedido da interface (a app voltou a
+// primeiro plano, a rede mudou): com ligação faz um ping de prazo curto e, se
+// falhar, religa já; a meio das tentativas, antecipa a seguinte.
+func (s *Server) check() Status {
+	s.mu.Lock()
+	lc, kick := s.lc, s.retryKick
+	s.mu.Unlock()
+	switch {
+	case lc != nil:
+		if err := ping(lc, checkWait); err != nil {
+			s.lost(lc, err)
+		}
+	case kick != nil:
+		select {
+		case kick <- struct{}{}:
+		default:
+		}
+	}
+	return s.status()
 }
 
 // startRetry começa a voltar a ligar, se o utilizador quer estar ligado e
@@ -598,11 +745,12 @@ func (s *Server) startRetry(reason error) {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	s.retryCancel, s.retryN, s.retryErr = cancel, 0, reason.Error()
+	kick := make(chan struct{}, 1)
+	s.retryCancel, s.retryKick, s.retryN, s.retryErr = cancel, kick, 0, reason.Error()
 	s.mu.Unlock()
 	s.Log.Printf("a voltar a ligar ao hub dentro de %s", retryDelays[0])
 	s.broadcastStatus()
-	go s.retryLoop(ctx)
+	go s.retryLoop(ctx, kick)
 }
 
 // stopRetryLocked acaba com as tentativas (ligou, ou o utilizador desligou).
@@ -612,15 +760,20 @@ func (s *Server) stopRetryLocked() {
 		s.retryCancel()
 		s.retryCancel = nil
 	}
+	s.retryKick = nil
 	s.retryN, s.retryErr = 0, ""
 }
 
-func (s *Server) retryLoop(ctx context.Context) {
+func (s *Server) retryLoop(ctx context.Context, kick <-chan struct{}) {
 	for i := 0; ; i++ {
+		wait := time.NewTimer(retryDelays[min(i, len(retryDelays)-1)])
 		select {
 		case <-ctx.Done():
+			wait.Stop()
 			return
-		case <-time.After(retryDelays[min(i, len(retryDelays)-1)]):
+		case <-kick:
+			wait.Stop()
+		case <-wait.C:
 		}
 		err := s.connect(ctx)
 		if ctx.Err() != nil {
@@ -713,6 +866,12 @@ func (s *Server) handle(u *uiConn, m uiMsg) {
 	case "link.disconnect":
 		s.disconnect()
 		ok(s.status())
+		return
+	case "link.check":
+		ok(s.check())
+		return
+	case "link.log":
+		ok(map[string][]string{"lines": s.Ring.Lines()})
 		return
 	case "admin.status":
 		ok(s.adminStatus())

@@ -408,6 +408,9 @@ func (h *Hub) memReviewEdit(inst string, data []byte) ([]byte, error) {
 func (h *Hub) memReviewAccept(inst string, data []byte) ([]byte, error) {
 	var req struct {
 		ID string `json:"id"`
+		// Over: a nota mudou depois da proposta e quem aceita viu a versão
+		// atual (esta): a proposta substitui-a.
+		Over string `json:"over"`
 	}
 	if err := decode(data, &req); err != nil {
 		return nil, err
@@ -415,7 +418,13 @@ func (h *Hub) memReviewAccept(inst string, data []byte) ([]byte, error) {
 	if _, err := h.memScope(inst, ""); err != nil {
 		return nil, err
 	}
-	p, err := h.cfg.Memory.Accept(inst, req.ID)
+	var p memory.Proposal
+	var err error
+	if req.Over != "" {
+		p, err = h.cfg.Memory.AcceptOver(inst, req.ID, req.Over)
+	} else {
+		p, err = h.cfg.Memory.Accept(inst, req.ID)
+	}
 	if err != nil {
 		return nil, err
 	}

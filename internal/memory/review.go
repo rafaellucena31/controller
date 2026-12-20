@@ -250,6 +250,37 @@ func (s *Store) Accept(inst, id string) (Proposal, error) {
 	return s.acceptLocked(key, id, "")
 }
 
+// AcceptOver aceita uma alteração ou remoção cuja nota mudou depois de a
+// proposta ser feita. seen é a versão atual da nota, que quem decide acabou de
+// ver: a proposta passa a assentar nela e substitui-a. Se a nota voltou a
+// mudar entretanto dá ErrConflict (e a proposta fica pendente, como antes).
+func (s *Store) AcceptOver(inst, id, seen string) (Proposal, error) {
+	key, unlock, err := s.lock(inst)
+	if err != nil {
+		return Proposal{}, err
+	}
+	defer unlock()
+	p, err := s.pendingLocked(key, id)
+	if err != nil {
+		return p, err
+	}
+	if p.Action == ActCreate || seen == "" {
+		return p, fmt.Errorf("%w: só uma alteração ou uma remoção se aceita por cima de outra versão", ErrInvalid)
+	}
+	cur, err := s.readLocked(key, p.Scope, p.Note.Name)
+	if err != nil {
+		return p, err
+	}
+	if cur.Version != seen {
+		return p, ErrConflict
+	}
+	p.Base = seen
+	if err := s.saveProposal(key, p); err != nil {
+		return p, err
+	}
+	return s.acceptLocked(key, id, "")
+}
+
 func (s *Store) acceptLocked(key, id, auto string) (Proposal, error) {
 	p, err := s.pendingLocked(key, id)
 	if err != nil {

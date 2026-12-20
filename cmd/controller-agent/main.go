@@ -38,6 +38,7 @@ func main() {
 	relayTokenFile := flag.String("relay-token-file", "", "ficheiro com o token do relay (alternativa a "+relay.EnvToken+")")
 	relayPin := flag.String("relay-pin", os.Getenv(relay.EnvPin), "SHA-256 do certificado do relay, só com certificado autoassinado")
 
+	connect := flag.Bool("connect", false, "com --serve: liga logo ao hub, sem esperar pela interface (uma máquina sem o COMPILOT aberto)")
 	machineID := flag.String("machine-id", "", "com --serve e --instance: apresenta esta máquina ao hub com este id (8 a 64 letras, dígitos ou hífenes); a interface pode mudá-lo")
 	machineName := flag.String("machine-name", "", "com --machine-id: o nome da máquina (omissão: o nome na rede)")
 	machineShare := flag.String("machine-share", "", "com --machine-id: o que aceita de pedidos feitos noutros dispositivos: read, write ou nada")
@@ -175,6 +176,9 @@ func main() {
 		// Uma linha de JSON no stdout: é assim que a interface descobre a porta e o token.
 		out, _ := json.Marshal(map[string]string{"url": "ws://" + addr + "/ui", "token": token, "version": protocol.Version})
 		fmt.Println(string(out))
+		if *connect {
+			s.Connect(ctx)
+		}
 		<-ctx.Done()
 		return
 	}

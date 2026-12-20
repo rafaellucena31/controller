@@ -101,6 +101,12 @@ func (s *Server) grantMachine(data []byte) ([]byte, error) {
 		root = s.defRoot
 	}
 	s.mu.Unlock()
+	if root == "" {
+		// Sem interface a dizer as pastas: a primeira das autorizadas.
+		if roots := s.roots(); len(roots) > 0 {
+			root = roots[0]
+		}
+	}
 	if share == "" {
 		return nil, errNoSharing
 	}
@@ -142,4 +148,16 @@ func (s *Server) grantMachine(data []byte) ([]byte, error) {
 	}
 	s.Log.Printf("bilhete para um pedido de outro dispositivo: projeto=%s escrita=%v", ask.Project, g.Write)
 	return json.Marshal(g)
+}
+
+// Connect liga ao hub sem esperar pela interface e, se não conseguir, fica a
+// tentar como depois de uma queda. Serve a uma máquina sem interface aberta.
+func (s *Server) Connect(ctx context.Context) {
+	if err := s.connect(ctx); err != nil {
+		s.Log.Printf("não ligou ao hub: %v", err)
+		s.mu.Lock()
+		s.want = true
+		s.mu.Unlock()
+		s.startRetry(err)
+	}
 }

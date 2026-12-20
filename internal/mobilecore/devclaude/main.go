@@ -7,7 +7,9 @@
 //
 //	(nada)        eco do pedido, palavra a palavra
 //	"markdown"    resposta com títulos, lista, código e tabela
-//	"ferramenta"  duas chamadas de ferramentas antes do texto
+//	"ferramenta"  duas chamadas de ferramentas antes do texto (de faz-de-conta)
+//	"ficheiros"   lista a pasta do projeto com as ferramentas verdadeiras da máquina
+//	"escreve"     escreve um ficheiro na máquina e lista a pasta (ver remote.go)
 //	"lento"       resposta longa e devagar (para cancelar, escrever a meio, retomar)
 //	"erro"        o pedido acaba com erro
 //
@@ -118,6 +120,21 @@ func answer(out *writer, log *os.File, session, model, prompt string, in <-chan 
 
 	msgID := "msg_" + randHex(8)
 	out.send(stream(obj{"type": "message_start", "message": obj{"id": msgID}}))
+
+	if write := strings.Contains(low, "escreve"); write || strings.Contains(low, "ficheiros") {
+		n := 0
+		text = machineScript(write, func(name string, input obj) {
+			id := fmt.Sprintf("toolu_%s_%d", randHex(4), n)
+			out.send(stream(obj{"type": "content_block_start", "index": n,
+				"content_block": obj{"type": "tool_use", "id": id, "name": name}}))
+			out.send(obj{"type": "assistant", "message": obj{"id": msgID, "role": "assistant",
+				"content": []obj{{"type": "tool_use", "id": id, "name": name, "input": input}}}})
+			n++
+		})
+		if n > 0 {
+			out.send(stream(obj{"type": "message_start", "message": obj{"id": msgID + "b"}}))
+		}
+	}
 
 	if strings.Contains(low, "ferramenta") {
 		for i, t := range []struct{ name, key, val string }{

@@ -352,11 +352,17 @@ type Info struct {
 	Hostname string `json:"hostname"`
 	Claude   string `json:"claude"`          // versão do Claude Code, ou o erro ao obtê-la
 	Codex    string `json:"codex,omitempty"` // versão do Codex CLI; vazio = desligado
+	// Features são capacidades que um cliente tem de confirmar antes de usar,
+	// porque um hub anterior ignora o campo e faz outra coisa.
+	Features []string `json:"features,omitempty"`
 }
+
+// hubFeatures: "attach.watch" = chat.attach aceita watch (só acompanhar).
+var hubFeatures = []string{"attach.watch"}
 
 func (h *Hub) info(ctx context.Context, _ []byte, _ func([]byte) error) ([]byte, error) {
 	hn, _ := os.Hostname()
-	inf := Info{Version: protocol.Version, Hostname: hn, Claude: "desconhecido"}
+	inf := Info{Version: protocol.Version, Hostname: hn, Claude: "desconhecido", Features: hubFeatures}
 	if cli, ok := h.cfg.Backend.(ClaudeCLI); ok {
 		bin := cli.Bin
 		if bin == "" {

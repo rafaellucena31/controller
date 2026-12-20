@@ -278,6 +278,11 @@ type AttachRequest struct {
 	// Scope é o bilhete novo das ferramentas do agent (o do chat.send acabou
 	// com a ligação antiga).
 	Scope string `json:"scope,omitempty"`
+	// Watch: só acompanha. Não substitui quem já acompanha o pedido nem lhe
+	// muda as ferramentas: é para um segundo cliente da mesma instância (o
+	// telemóvel) ver um pedido que corre com as ferramentas de outro. Os hubs
+	// com isto anunciam "attach.watch" em hub.info.
+	Watch bool `json:"watch,omitempty"`
 }
 
 // AttachResult é a resposta de chat.attach. State: "done" (com o resultado do
@@ -291,6 +296,7 @@ type AttachResult struct {
 
 // chatAttach retoma um pedido feito com "detach": passa as ferramentas do
 // agent para esta ligação, envia os eventos em falta e fica até ao resultado.
+// Com Watch só envia os eventos: as ferramentas e quem acompanha ficam.
 func (h *Hub) chatAttach(ctx context.Context, lc *link.Conn, inst string, data []byte, stream func([]byte) error) ([]byte, error) {
 	var req AttachRequest
 	if err := decode(data, &req); err != nil {
@@ -303,15 +309,25 @@ func (h *Hub) chatAttach(ctx context.Context, lc *link.Conn, inst string, data [
 	if r == nil || (req.Turn != "" && req.Turn != r.id) {
 		return reply(AttachResult{State: "none"})
 	}
-	select {
-	case <-r.done:
-	default:
-		if r.tools != nil {
-			r.tools.retarget(lc, req.Scope)
+	var (
+		res []byte
+		err error
+	)
+	if req.Watch {
+		// Cada ligação é o seu próprio lugar: várias podem ver ao mesmo tempo,
+		// ao lado de quem acompanha com as ferramentas.
+		res, err = r.followAs(ctx, lc, req.From, stream)
+	} else {
+		select {
+		case <-r.done:
+		default:
+			if r.tools != nil {
+				r.tools.retarget(lc, req.Scope)
+			}
+			h.cfg.Log.Printf("pedido retomado: sessão=%s a partir do evento %d", r.session, req.From)
 		}
-		h.cfg.Log.Printf("pedido retomado: sessão=%s a partir do evento %d", r.session, req.From)
+		res, err = r.follow(ctx, req.From, stream)
 	}
-	res, err := r.follow(ctx, req.From, stream)
 	switch {
 	case ctx.Err() != nil:
 		return nil, ctx.Err()

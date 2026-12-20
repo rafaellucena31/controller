@@ -423,3 +423,112 @@ func TestToolsWaitForReconnect(t *testing.T) {
 		t.Fatalf("sem paciência = %q, %v", text, isErr)
 	}
 }
+
+// Um segundo cliente da mesma instância (o telemóvel) acompanha com "watch":
+// vê os eventos todos sem tirar o pedido a quem o fez nem lhe mexer nas
+// ferramentas.
+func TestAttachWatchDoesNotTakeOver(t *testing.T) {
+	st, _ := OpenStore(t.TempDir())
+	be := &stepBackend{step: make(chan string), dead: make(chan struct{})}
+	h := New(Config{PSK: testPSK, Store: st, Backend: be})
+	const inst = "instancia-a-0001"
+	a := dialHub(t, h, inst)
+	var p Project
+	if err := call(t, a, "project.create", map[string]string{"name": "P"}, &p, nil); err != nil {
+		t.Fatal(err)
+	}
+	var inf Info
+	if err := call(t, a, "hub.info", nil, &inf, nil); err != nil || !contains(inf.Features, "attach.watch") {
+		t.Fatalf("hub.info devia anunciar attach.watch: %+v, %v", inf, err)
+	}
+
+	owner := newTexts()
+	sent := make(chan error, 1)
+	var res TurnResult
+	go func() {
+		sent <- call(t, a, "chat.send", ChatRequest{Project: p.ID, Prompt: "do PC", Detach: true}, &res, owner.see)
+	}()
+	be.step <- "um"
+	owner.waitFor(t, "um")
+	_, _, turn, sid := owner.snapshot()
+
+	// As ferramentas do pedido: um alvo que o watch não pode mudar.
+	h.mu.Lock()
+	run := h.running[sid].run
+	h.mu.Unlock()
+	mark := &mcpSession{scope: "bilhete-do-pc"}
+	run.tools = mark
+
+	watch := func(lc *link.Conn, x *texts) chan AttachResult {
+		out := make(chan AttachResult, 1)
+		go func() {
+			var r AttachResult
+			if err := call(t, lc, "chat.attach", AttachRequest{Session: sid, Turn: turn, Watch: true}, &r, x.see); err != nil {
+				r.State = "erro: " + err.Error()
+			}
+			out <- r
+		}()
+		return out
+	}
+	b, c := dialHub(t, h, inst), dialHub(t, h, inst)
+	seenB, seenC := newTexts(), newTexts()
+	doneB, doneC := watch(b, seenB), watch(c, seenC)
+	seenB.waitFor(t, "um")
+	seenC.waitFor(t, "um")
+
+	be.step <- "dois"
+	owner.waitFor(t, "um dois") // quem fez o pedido continua a recebê-lo
+	seenB.waitFor(t, "um dois")
+	seenC.waitFor(t, "um dois")
+	select {
+	case err := <-sent:
+		t.Fatalf("o chat.send de quem fez o pedido acabou com o watch: %v", err)
+	default:
+	}
+	if lc, scope := mark.target(); lc != nil || scope != "bilhete-do-pc" {
+		t.Fatalf("o watch mexeu nas ferramentas: %v %q", lc, scope)
+	}
+
+	// Um watcher que sai não afeta os outros.
+	c.Close()
+	<-doneC
+	be.step <- "três"
+	owner.waitFor(t, "um dois três")
+	seenB.waitFor(t, "um dois três")
+
+	close(be.step)
+	if err := <-sent; err != nil || res.Text != "feito: do PC" {
+		t.Fatalf("resultado de quem fez o pedido: %+v, %v", res, err)
+	}
+	r := <-doneB
+	var got TurnResult
+	json.Unmarshal(r.Result, &got)
+	if r.State != "done" || got.Text != "feito: do PC" {
+		t.Fatalf("resultado do watch = %+v (%+v)", r, got)
+	}
+
+	// Sem watch, o segundo cliente toma o pedido: é o comportamento antigo.
+	be2 := make(chan string)
+	be.step = be2
+	owner2 := newTexts()
+	sent2 := make(chan error, 1)
+	go func() {
+		sent2 <- call(t, a, "chat.send", ChatRequest{Project: p.ID, Session: sid, Prompt: "outra vez", Detach: true}, nil, owner2.see)
+	}()
+	be2 <- "x"
+	owner2.waitFor(t, "x")
+	_, _, turn2, _ := owner2.snapshot()
+	taken := make(chan AttachResult, 1)
+	go func() {
+		var r AttachResult
+		call(t, b, "chat.attach", AttachRequest{Session: sid, Turn: turn2}, &r, nil)
+		taken <- r
+	}()
+	if err := <-sent2; err == nil || !strings.Contains(err.Error(), "acompanhado por outra ligação") {
+		t.Fatalf("sem watch o chat.send devia ser substituído: %v", err)
+	}
+	close(be2)
+	if r := <-taken; r.State != "done" {
+		t.Fatalf("retoma sem watch = %+v", r)
+	}
+}

@@ -86,14 +86,15 @@ type Hub struct {
 	live        map[string]*liveSession // sessão -> processo vivo (controlo remoto)
 	arts        *artifactCache
 	usage       usageCache
-	accounts    *accounts   // o último uso visto das contas do Claude e do Codex
-	extract     *extractor  // a memória automática (memsched.go)
-	conns       *connSyncer // a publicação dos conectores (memsync.go)
-	exts        *extSyncer  // o espelho das memórias externas (memext.go)
-	secrets     secretBook  // os achados do assessment de segredos (memsecrets.go)
-	cowork      *cowork     // links de coworking
-	machines    *machineSet // as máquinas ligadas agora (machines.go)
-	guestRAM    sync.Map    // marcas de convidado que não se conseguiram gravar (inst/sessão)
+	accounts    *accounts               // o último uso visto das contas do Claude e do Codex
+	extract     *extractor              // a memória automática (memsched.go)
+	conns       *connSyncer             // a publicação dos conectores (memsync.go)
+	exts        *extSyncer              // o espelho das memórias externas (memext.go)
+	secrets     secretBook              // os achados do assessment de segredos (memsecrets.go)
+	cowork      *cowork                 // links de coworking
+	machines    *machineSet             // as máquinas ligadas agora (machines.go)
+	fileScopes  map[fileScopeKey]string // bilhetes de leitura para ver ficheiros (fileview.go)
+	guestRAM    sync.Map                // marcas de convidado que não se conseguiram gravar (inst/sessão)
 
 	conversations  map[conversationKey]*conversationLock
 	projectChanges sync.Mutex // não mover conversas enquanto se apaga o projeto
@@ -303,6 +304,9 @@ func (h *Hub) ServeConn(c net.Conn) {
 	lc.Handle("session.list", with(h.sessionList))
 	lc.Handle("session.history", with(h.sessionHistory))
 	lc.Handle("session.files", with(h.sessionFiles))
+	lc.Handle("session.file", func(ctx context.Context, data []byte, _ func([]byte) error) ([]byte, error) {
+		return h.sessionFile(ctx, pr.Instance(), data)
+	})
 	lc.Handle("session.usage", with(h.sessionUsage))
 	lc.Handle("session.delete", with(h.sessionDelete))
 	lc.Handle("session.rename", with(h.sessionRename))
@@ -382,8 +386,9 @@ type Info struct {
 
 // hubFeatures: "attach.watch" = chat.attach aceita watch (só acompanhar);
 // "machines" = o hub conhece as máquinas (machine.list, machine.watch) e
-// chat.send aceita "machine" (ver machines.go).
-var hubFeatures = []string{"attach.watch", "machines"}
+// chat.send aceita "machine" (ver machines.go); "files.read" = session.file dá
+// o conteúdo de um ficheiro da lista da conversa (ver fileview.go).
+var hubFeatures = []string{"attach.watch", "machines", "files.read"}
 
 func (h *Hub) info(ctx context.Context, _ []byte, _ func([]byte) error) ([]byte, error) {
 	hn, _ := os.Hostname()

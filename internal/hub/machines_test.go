@@ -24,6 +24,8 @@ type desk struct {
 	calls  []ToolCall
 	deny   string // se não for vazio, machine.grant falha com isto
 	share  string
+	// invoke, se existir, responde às ferramentas em vez da resposta fixa.
+	invoke func(ToolCall) ToolResult
 }
 
 func (d *desk) granted() []map[string]any {
@@ -61,7 +63,11 @@ func dialMachine(t *testing.T, h *Hub, inst string, m Machine, tools bool) *desk
 			json.Unmarshal(data, &c)
 			d.mu.Lock()
 			d.calls = append(d.calls, c)
+			invoke := d.invoke
 			d.mu.Unlock()
+			if invoke != nil {
+				return json.Marshal(invoke(c))
+			}
 			return json.Marshal(ToolResult{Text: m.Name + ":" + c.Name + ":" + c.Scope})
 		})
 		d.lc.Handle("machine.grant", func(_ context.Context, data []byte, _ func([]byte) error) ([]byte, error) {

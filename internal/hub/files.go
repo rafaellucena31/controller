@@ -65,17 +65,9 @@ func (h *Hub) sessionFiles(inst string, data []byte) ([]byte, error) {
 	if err := decode(data, &req); err != nil {
 		return nil, err
 	}
-	s, ok := h.cfg.Store.Session(req.Session)
-	if !ok {
-		run := h.runOf(req.Session, inst, false)
-		if run == nil {
-			return nil, errors.New("sessão desconhecida")
-		}
-		s = Session{ID: req.Session, Project: run.project, Engine: run.engine}
-	}
-	p, ok := h.cfg.Store.Project(s.Project, inst)
-	if !ok {
-		return nil, errors.New("sessão desconhecida")
+	s, p, err := h.sessionPlace(req.Session, inst)
+	if err != nil {
+		return nil, err
 	}
 	l, err := h.readFiles(p, s)
 	if err != nil {

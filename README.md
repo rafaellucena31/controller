@@ -359,6 +359,10 @@ npm run package            # app\dist\COMPILOT-win32-x64\COMPILOT.exe
 - **Atividade** mostra cada ferramenta que o Claude usou nesta máquina.
 - Num terminal lançado pelo VS Code, apague `ELECTRON_RUN_AS_NODE` antes de `npm start`.
 
+### A app móvel (Flutter)
+
+O COMPILOT no telemóvel e no tablet está em [mobile/](mobile/): fala com o mesmo hub (rede local primeiro, relay se não chegar), mostra as máquinas ligadas e faz pedidos que correm na máquina da conversa. O que faz, como se compila e como se instala num Android está no [mobile/README.md](mobile/README.md); o desenho, no [mobile/DESIGN.md](mobile/DESIGN.md).
+
 ## Instalar como serviço (SYSTEM) no Windows
 
 [deploy/relocate-and-harden.ps1](deploy/relocate-and-harden.ps1) instala o servidor em `C:\Program Files\controller`, a correr como SYSTEM no arranque (elevado, sem tray), move a password para uma pasta só de administradores e regista a tarefa de atualização. Corre-se uma vez, na máquina do servidor, com o `controller-server.new.exe` ao lado. Pede a elevação sozinho.

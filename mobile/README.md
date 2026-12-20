@@ -109,6 +109,51 @@ flutter run                        # com um emulador ou um dispositivo ligado
 O alvo Windows (`flutter run -d windows`) pede o **Modo de programador** do
 Windows ligado, por causa dos plugins. Os testes não precisam dele.
 
+## Instalar num telemóvel ou tablet Android
+
+```powershell
+powershell -File ..\scripts\build-mobile-core.ps1 android
+flutter build apk --release --split-per-abi      # três .apk em build\app\outputs\flutter-apk
+adb install -r build\app\outputs\flutter-apk\app-arm64-v8a-release.apk
+```
+
+| Ficheiro | Para |
+|---|---|
+| `app-arm64-v8a-release.apk` | quase todos os telemóveis e tablets |
+| `app-armeabi-v7a-release.apk` | aparelhos antigos, de 32 bits |
+| `app-x86_64-release.apk` | emuladores e alguns Chromebooks |
+
+Precisa de Android 7.0 ou mais recente (`minSdk` 24).
+
+- **Sem `adb`:** copiar o `.apk` para o aparelho, abri-lo na app «Ficheiros» e
+  permitir «Instalar apps desconhecidas». O Play Protect pode avisar que não
+  conhece o programador.
+- **Com `adb`:** ligar a «Depuração USB» nas «Opções de programador». Se o PC
+  não vir o aparelho por cabo, a «Depuração sem fios» serve: `adb pair
+  IP:porta` com o código de 6 dígitos, e depois `adb connect IP:porta` com a
+  porta do ecrã principal, que é outra e muda de cada vez.
+- **Atualizar:** instalar o `.apk` novo por cima; as ligações guardadas ficam.
+- **Assinatura:** o `release` é assinado com a chave de depuração do PC que
+  compila (`android/app/build.gradle.kts`). Um `.apk` feito noutro PC não
+  instala por cima: é preciso desinstalar primeiro, e perdem-se as ligações.
+
+Antes de usar a app, o hub e o COMPILOT de cada máquina têm de conhecer as
+máquinas (hub do commit `a2a2bae` ou posterior, COMPILOT do `eaeffde` ou
+posterior). Em cada máquina, no COMPILOT:
+Definições → «Esta máquina» → o nome e o que aceita em «Pedidos feitos noutros
+dispositivos».
+
+Primeira ligação, em «Nova ligação»:
+
+| Campo | O que pôr |
+|---|---|
+| Modo | Auto: rede local primeiro, relay se não chegar |
+| Hub na rede local | o nome mDNS do hub e a porta, por exemplo `localhost.local:5600` |
+| Relay | o endereço do relay do hub, com a porta (`wss://...:8443`) |
+| Token do relay | o do hub |
+| Instância | vazio; só é precisa se a máquina não aparecer na lista |
+| Password do link | a mesma dos COMPILOT |
+
 ## Testar sem gastar a conta
 
 ```powershell

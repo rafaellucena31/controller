@@ -71,7 +71,7 @@ class _CompilotAppState extends State<CompilotApp> with WidgetsBindingObserver {
             _ => ThemeMode.system,
           },
           // A chave muda com o perfil: ao trocar de ligação a navegação recomeça.
-          home: app.started ? Shell(key: ValueKey(app.profile?.id)) : const ConnectScreen(),
+          home: app.started || app.switching ? Shell(key: ValueKey(app.shellKey)) : const ConnectScreen(),
         ),
       ),
     );

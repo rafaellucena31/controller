@@ -119,10 +119,22 @@ class LinkSection extends StatelessWidget {
             const _Hint('Sem ligação escolhida.')
           else ...[
             InfoRow('Ligação', profile.label),
-            InfoRow('Modo', profile.isRelay ? 'relay' : 'direto'),
-            InfoRow(profile.isRelay ? 'Relay' : 'Hub', profile.target),
-            if (profile.isRelay && profile.relayRoom.trim().isNotEmpty) InfoRow('Sala', profile.relayRoom.trim()),
-            InfoRow('Instância', profile.instance.trim().isEmpty ? 'a do hub (sem código)' : profile.instance.trim()),
+            InfoRow(
+                'Modo',
+                switch (profile.mode) {
+                  'direct' => 'rede local',
+                  'auto' => 'rede local, senão relay',
+                  _ => 'relay',
+                }),
+            if (link.connected && link.routeLabel.isNotEmpty) InfoRow('Ligado por', link.routeLabel),
+            if (profile.usesDirect) InfoRow('Hub', profile.hubAddr),
+            if (profile.usesRelay) InfoRow('Relay', profile.relayUrl),
+            if (profile.usesRelay && profile.relayRoom.trim().isNotEmpty) InfoRow('Sala', profile.relayRoom.trim()),
+            InfoRow('Instância', app.instance.isEmpty ? 'a do hub (sem código)' : app.instance),
+            if (app.hub.machines) ...[
+              InfoRow('Máquina', app.currentMachine?.name ?? 'Hub (conversas sem máquina)'),
+              _DeviceNameRow(app: app),
+            ],
           ],
           const SizedBox(height: 10),
           Wrap(spacing: 8, runSpacing: 8, children: [
@@ -461,5 +473,36 @@ class AboutSection extends StatelessWidget {
           ]),
         ),
     ]);
+  }
+}
+
+/// O nome com que este dispositivo aparece na lista das máquinas do hub.
+class _DeviceNameRow extends StatelessWidget {
+  final AppState app;
+  const _DeviceNameRow({required this.app});
+
+  Future<void> _rename(BuildContext context) async {
+    final s = app.settings;
+    final name = await promptText(context,
+        title: 'Nome deste dispositivo', label: 'Nome', initial: s.deviceLabel, ok: 'Guardar', maxLength: 60);
+    if (name == null || !context.mounted) return;
+    await guard(context, () async {
+      s.deviceName = name.replaceAll(RegExp(r'\s+'), ' ').trim();
+      await s.save();
+      // O núcleo volta a apresentar-se ao hub com o nome novo.
+      await app.api?.rpc.call<dynamic>('ui.machine', {'id': s.deviceId, 'name': s.deviceLabel, 'kind': 'mobile'});
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = Palette.of(context);
+    return InkWell(
+      onTap: () => _rename(context),
+      child: Row(children: [
+        Expanded(child: InfoRow('Este dispositivo', app.settings.deviceLabel)),
+        Icon(Icons.edit_outlined, size: 16, color: p.muted),
+      ]),
+    );
   }
 }

@@ -9,6 +9,7 @@ import '../state/app_state.dart';
 import '../state/chat_store.dart';
 import 'common.dart';
 import 'cowork/cowork_screen.dart';
+import 'machines.dart';
 import 'shell.dart';
 import 'theme.dart';
 
@@ -64,11 +65,20 @@ class _ConversationListState extends State<ConversationList> {
     final project = app.project(app.currentProject);
     final q = _search.text.trim().toLowerCase();
     final sessions = app.currentSessions.where((s) => q.isEmpty || s.title.toLowerCase().contains(q)).toList();
-    final local = app.chats.unlisted(app.currentProject).where((c) => q.isEmpty || c.title.toLowerCase().contains(q)).toList();
+    final local = app.chats
+        .unlisted(app.currentProject)
+        .where((c) => !app.byMachine || c.machine == app.machineId)
+        .where((c) => q.isEmpty || c.title.toLowerCase().contains(q))
+        .toList();
+    final here = app.currentMachine;
+    // Há máquinas de outras instâncias a que se pode chegar a partir daqui.
+    final elsewhere = app.desktops.any((m) => m.instance != app.instance);
 
     return Material(
       color: p.panel,
       child: Column(children: [
+        // De que máquina são as conversas à vista.
+        const MachineBar(),
         // Cabeçalho: o projeto e as ações.
         Padding(
           padding: const EdgeInsets.fromLTRB(8, 8, 4, 4),
@@ -124,9 +134,18 @@ class _ConversationListState extends State<ConversationList> {
               : project == null
                   ? EmptyState(
                       icon: Icons.folder_open_outlined,
-                      text: 'Ainda não há projetos nesta instância.',
-                      action: FilledButton.icon(
-                          onPressed: _newProject, icon: const Icon(Icons.add), label: const Text('Novo projeto')),
+                      text: elsewhere && here == null
+                          ? 'Ainda não há projetos aqui. Escolhe uma máquina para ver os dela, ou cria um projeto só no hub.'
+                          : 'Ainda não há projetos nesta instância.',
+                      action: Wrap(spacing: 8, runSpacing: 8, alignment: WrapAlignment.center, children: [
+                        if (elsewhere && here == null)
+                          FilledButton.icon(
+                              onPressed: () => showMachineSheet(context),
+                              icon: const Icon(Icons.computer),
+                              label: const Text('Escolher máquina')),
+                        FilledButton.tonalIcon(
+                            onPressed: _newProject, icon: const Icon(Icons.add), label: const Text('Novo projeto')),
+                      ]),
                     )
                   : RefreshIndicator(
                       onRefresh: () => guard(context, () => app.refreshSessions(project.id)),
@@ -136,7 +155,13 @@ class _ConversationListState extends State<ConversationList> {
                                 height: 320,
                                 child: EmptyState(
                                   icon: Icons.chat_bubble_outline,
-                                  text: q.isEmpty ? 'Ainda não há conversas neste projeto.' : 'Nada encontrado.',
+                                  text: q.isNotEmpty
+                                      ? 'Nada encontrado.'
+                                      : !app.byMachine
+                                          ? 'Ainda não há conversas neste projeto.'
+                                          : here != null
+                                              ? 'Ainda não há conversas de «${here.name}» neste projeto.'
+                                              : 'Ainda não há conversas só do hub neste projeto.',
                                   action: q.isEmpty
                                       ? FilledButton.icon(
                                           onPressed: _newChat,
@@ -316,7 +341,7 @@ class _ProjectSheet extends StatelessWidget {
                 leading: Icon(x.id == app.currentProject ? Icons.folder : Icons.folder_outlined,
                     color: x.id == app.currentProject ? p.accent : p.muted),
                 title: Text(x.name, maxLines: 1, overflow: TextOverflow.ellipsis),
-                subtitle: Text('${(app.sessions[x.id] ?? const []).length} conversas',
+                subtitle: Text('${app.sessionsOf(x.id).length} conversas',
                     style: TextStyle(color: p.muted, fontSize: 12)),
                 trailing: PopupMenuButton<String>(
                   tooltip: 'Opções',

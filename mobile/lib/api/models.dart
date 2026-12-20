@@ -33,13 +33,20 @@ class LinkStatus {
   final int attempts;
   final String lastError;
 
+  /// Por onde a ligação foi feita: 'direct' (rede local) ou 'relay'.
+  final String route;
+
   const LinkStatus({
     this.connected = false,
     this.target = '',
     this.reconnecting = false,
     this.attempts = 0,
     this.lastError = '',
+    this.route = '',
   });
+
+  /// A rota por extenso, ou '' se o núcleo não a disser.
+  String get routeLabel => switch (route) { 'direct' => 'rede local', 'relay' => 'relay', _ => '' };
 
   factory LinkStatus.fromJson(Json j) => LinkStatus(
         connected: j['connected'] == true,
@@ -47,6 +54,7 @@ class LinkStatus {
         reconnecting: j['reconnecting'] == true,
         attempts: intOf(j['attempts']),
         lastError: str(j['last_error']),
+        route: str(j['route']),
       );
 }
 
@@ -69,6 +77,85 @@ class HubInfo {
 
   /// O hub aceita chat.attach com watch (acompanhar sem tomar o pedido).
   bool get attachWatch => features.contains('attach.watch');
+
+  /// O hub conhece as máquinas ligadas e aceita pedidos «a partir de» uma.
+  bool get machines => features.contains('machines');
+}
+
+/// Marca, em [Session.machine], uma conversa que é só do hub.
+const hubMachine = 'hub';
+
+/// Uma máquina que já se apresentou ao hub: um COMPILOT num computador
+/// (desktop) ou uma app móvel (mobile).
+class Machine {
+  final String id;
+  final String name;
+  final String host;
+
+  /// desktop | mobile
+  final String kind;
+
+  /// O que aceita de pedidos feitos noutros dispositivos: '' | read | write.
+  final String share;
+  final String instance;
+  final bool online;
+
+  /// É este dispositivo.
+  final bool self;
+
+  /// A última vez que esteve ligada (null enquanto está ligada).
+  final DateTime? seen;
+
+  const Machine({
+    required this.id,
+    required this.name,
+    this.host = '',
+    this.kind = 'desktop',
+    this.share = '',
+    this.instance = '',
+    this.online = false,
+    this.self = false,
+    this.seen,
+  });
+
+  bool get isDesktop => kind != 'mobile';
+  bool get shares => share == 'read' || share == 'write';
+  bool get canWrite => share == 'write';
+
+  factory Machine.fromJson(Json j) {
+    final seen = parseTime(j['seen']);
+    return Machine(
+      id: str(j['id']),
+      name: str(j['name']),
+      host: str(j['host']),
+      kind: str(j['kind']) == 'mobile' ? 'mobile' : 'desktop',
+      share: str(j['share']),
+      instance: str(j['instance']),
+      online: j['online'] == true,
+      self: j['self'] == true,
+      seen: seen != null && seen.year > 2000 ? seen : null,
+    );
+  }
+}
+
+/// O que o hub diz, no início de um pedido feito «a partir de» uma máquina,
+/// sobre as ferramentas dela.
+class TurnMachine {
+  final String id;
+  final String name;
+
+  /// online | offline | denied
+  final String state;
+
+  /// O pedido tem escrita e comandos nessa máquina.
+  final bool write;
+
+  const TurnMachine({required this.id, required this.name, required this.state, this.write = false});
+
+  bool get online => state == 'online';
+
+  factory TurnMachine.fromJson(Json j) =>
+      TurnMachine(id: str(j['id']), name: str(j['name']), state: str(j['state']), write: j['write'] == true);
 }
 
 class Project {
@@ -142,6 +229,10 @@ class Session {
   /// null = segue o projeto; lista (mesmo vazia) = escolha desta conversa.
   final List<String>? memoryFrom;
 
+  /// A máquina da conversa (o id), [hubMachine] se é só do hub, ou '' numa
+  /// conversa anterior às máquinas.
+  final String machine;
+
   const Session({
     required this.id,
     required this.project,
@@ -153,6 +244,7 @@ class Session {
     this.remote,
     this.running,
     this.memoryFrom,
+    this.machine = '',
   });
 
   bool get isCodex => engine == 'codex';
@@ -168,6 +260,7 @@ class Session {
         remote: j['remote'] is Map ? RemoteConf.fromJson(asJson(j['remote'])) : null,
         running: j['running'] is Map ? RunInfo.fromJson(asJson(j['running'])) : null,
         memoryFrom: j['memory_from'] is List ? strings(j['memory_from']) : null,
+        machine: str(j['machine']),
       );
 
   Session copyWith({String? title, String? project}) => Session(
@@ -181,6 +274,7 @@ class Session {
         remote: remote,
         running: running,
         memoryFrom: memoryFrom,
+        machine: machine,
       );
 }
 

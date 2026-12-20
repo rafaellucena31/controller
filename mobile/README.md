@@ -12,7 +12,8 @@ Flutter (Dart)  ──ws local──►  núcleo Go (dentro da app)  ──Noise
 
 | Módulo | O que tem |
 |---|---|
-| Ligação | Vários perfis (relay ou rede local), password só no cofre do sistema e só se pedires, religar sozinha |
+| Ligação | Vários perfis; modo **Auto** (tenta o hub na rede local e, se não o alcançar, vai pelo relay), só rede local ou só relay; password só no cofre do sistema e só se pedires; religar sozinha |
+| Máquinas | Os computadores ligados ao hub, com nome e estado; as conversas aparecem separadas por máquina; os pedidos usam os ficheiros dela enquanto estiver online |
 | Conversas | Projetos, conversas, resposta a transmitir, ferramentas e agentes, anexos, fila, mensagens a meio do pedido, parar, bifurcar |
 | Opções | Modo (bypass, só leitura, plan), motor (Claude ou Codex), modelo e esforço |
 | Uso | Limites das contas e tamanho da conversa |
@@ -21,9 +22,37 @@ Flutter (Dart)  ──ws local──►  núcleo Go (dentro da app)  ──Noise
 | Coworking | Criar e revogar links, ver quem está ligado |
 | Artefactos | `/copia <link>`: ver os ficheiros da cópia guardada no hub |
 
-O que **não** faz, e fica na app de secretária: dar ao modelo as ferramentas da
-máquina (ler ficheiros, correr comandos), Planos, o modo administrador, e
-aplicar no computador o resultado de uma avaliação.
+O que **não** faz, e fica na app de secretária: Planos, o modo administrador, e
+aplicar no computador o resultado de uma avaliação. O telemóvel não tem
+ferramentas próprias: o modelo lê ficheiros e corre comandos no computador da
+conversa, se ele estiver ligado ao hub.
+
+## Máquinas
+
+```
+┌ ● ALS EUPTFWW069  online        Máquinas ▾ ┐   a barra por cima das conversas
+│ GEL ▾                                       │
+│ [ALS] Corrigir o build                      │   só as conversas desta máquina
+└─────────────────────────────────────────────┘
+```
+
+- Cada computador com o COMPILOT aparece com o nome escolhido nas Definições
+  dele (por omissão, o prefixo das conversas mais o nome na rede).
+- Escolher uma máquina mostra os projetos e as conversas dela. Se for de outra
+  instância do mesmo hub, a app volta a ligar com a instância dela.
+- **Hub** são as conversas que não são de máquina nenhuma: correm só no hub.
+  Um projeto novo criado aí fica no hub, sem ficheiros de um computador.
+- Na conversa, a linha por baixo do título diz a máquina e o estado:
+
+| Estado | O que acontece a um pedido |
+|---|---|
+| online | usa os ficheiros da máquina, como se fosse escrito lá |
+| online · só leitura | lê, mas não altera ficheiros nem corre comandos |
+| online · não aceita pedidos daqui | corre sem os ficheiros dela |
+| offline | corre na mesma, sem os ficheiros dela; o modelo é avisado |
+
+O que a máquina aceita escolhe-se nela: Definições → Conversas → «Esta
+máquina» (nada, só leitura, ou leitura e escrita). A omissão é só leitura.
 
 ## Montar o ambiente (Windows)
 
@@ -63,10 +92,28 @@ Windows ligado, por causa dos plugins. Os testes não precisam dele.
 powershell -File ..\scripts\mobile-dev-hub.ps1
 ```
 
-Na app: ligação **direta**, hub `10.0.2.2:5611` (no emulador Android) ou
-`127.0.0.1:5611`, instância `dev-instancia-0001`, password `compilot-dev`.
+Na app: modo **Local**, hub `10.0.2.2:5611` (no emulador Android) ou
+`127.0.0.1:5611`, password `compilot-dev`. A instância é opcional.
 O Claude de faz-de-conta responde «Eco: …»; as palavras `markdown`,
 `ferramenta`, `lento` e `erro` no pedido mudam a resposta.
+
+Para ter máquinas por onde escolher, liga agentes de faz-de-conta ao hub de
+desenvolvimento (um terminal cada):
+
+```powershell
+$d = "$env:TEMP\compilot-devhub"
+& "$d\bin\controller-agent.exe" --serve --connect --hub 127.0.0.1:5611 --password-file "$d\password.txt" `
+    --instance dev-instancia-0001 --machine-id maq-dev-0001 --machine-name "PC de teste" `
+    --machine-share write --root C:\uma\pasta --unrestricted
+```
+
+Numa conversa dessa máquina, `ficheiros` lista a pasta e `escreve` grava lá o
+`nota-da-app.txt`, pelas ferramentas da máquina (ou explica porque não pôde).
+
+Com `-Relay` o script arranca também um relay de teste em `127.0.0.1:5612` e
+mostra o token e o pin. Serve para ver o modo **Auto** a cair para o relay: na
+app, um hub que não responde (`10.0.2.2:5999`), relay `wss://10.0.2.2:5612`,
+o token, e o pin em «Avançado». Em Definições fica «Ligado por: relay».
 
 ```powershell
 flutter test                                  # motor e ecrãs, com um hub simulado

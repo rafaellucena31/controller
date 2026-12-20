@@ -20,17 +20,17 @@ class _ConnectScreenState extends State<ConnectScreen> {
   Profile? _editing;
   String _busy = ''; // id do perfil a ligar
   String _error = '';
-  bool _autoTried = false;
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    if (_autoTried) return;
-    _autoTried = true;
+    final app = AppScope.read(context);
+    if (app.autoConnectTried) return;
+    app.autoConnectTried = true;
     WidgetsBinding.instance.addPostFrameCallback((_) => _autoConnect());
   }
 
-  /// Ao abrir: liga sozinho ao último perfil, se tiver a password guardada.
+  /// Ao abrir a app: liga sozinho ao último perfil, se tiver a password guardada.
   Future<void> _autoConnect() async {
     final s = AppScope.read(context).settings;
     if (!s.autoConnect) return;
@@ -127,11 +127,21 @@ class _ConnectScreenState extends State<ConnectScreen> {
                         child: ListTile(
                           dense: false,
                           contentPadding: const EdgeInsets.fromLTRB(16, 6, 6, 6),
-                          leading: Icon(prof.isRelay ? Icons.cloud_outlined : Icons.lan_outlined, color: p.accent),
+                          leading: Icon(
+                              switch (prof.mode) {
+                                'direct' => Icons.lan_outlined,
+                                'auto' => Icons.swap_horiz,
+                                _ => Icons.cloud_outlined,
+                              },
+                              color: p.accent),
                           title: Text(prof.label, maxLines: 1, overflow: TextOverflow.ellipsis),
                           subtitle: Text(
                             [
-                              prof.isRelay ? 'relay' : 'direto',
+                              switch (prof.mode) {
+                                'direct' => 'rede local',
+                                'auto' => 'rede local, senão relay',
+                                _ => 'relay',
+                              },
                               if (prof.name.trim().isNotEmpty) prof.target,
                               if (prof.instance.isNotEmpty) 'instância ${prof.instance}',
                             ].join(' · '),
@@ -215,9 +225,10 @@ class _ProfileFormState extends State<_ProfileForm> {
 
   String? _validate() {
     final relay = _relay.text.trim();
-    if (_mode == 'relay') {
-      if (!RegExp(r'^wss?://[^\s/]+').hasMatch(relay)) return 'O relay tem de ser um endereço wss://…';
-    } else if (!RegExp(r'^[^\s:]+:\d{1,5}$').hasMatch(_hub.text.trim())) {
+    if (_mode != 'direct' && !RegExp(r'^wss?://[^\s/]+').hasMatch(relay)) {
+      return 'O relay tem de ser um endereço wss://…';
+    }
+    if (_mode != 'relay' && !RegExp(r'^[^\s:]+:\d{1,5}$').hasMatch(_hub.text.trim())) {
       return 'O hub tem de ser host:porta (por exemplo 192.168.1.20:5600).';
     }
     final inst = _instance.text.trim();
@@ -265,15 +276,37 @@ class _ProfileFormState extends State<_ProfileForm> {
           ),
           gap,
           SegmentedButton<String>(
+            showSelectedIcon: false,
             segments: const [
-              ButtonSegment(value: 'relay', label: Text('Pelo relay'), icon: Icon(Icons.cloud_outlined)),
-              ButtonSegment(value: 'direct', label: Text('Rede local'), icon: Icon(Icons.lan_outlined)),
+              ButtonSegment(value: 'auto', label: Text('Auto'), icon: Icon(Icons.swap_horiz)),
+              ButtonSegment(value: 'direct', label: Text('Local'), icon: Icon(Icons.lan_outlined)),
+              ButtonSegment(value: 'relay', label: Text('Relay'), icon: Icon(Icons.cloud_outlined)),
             ],
             selected: {_mode},
             onSelectionChanged: (s) => setState(() => _mode = s.first),
           ),
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: Text(
+                switch (_mode) {
+                  'auto' => 'Automático: tenta primeiro o hub na rede local; se não o alcançar, vai pelo relay.',
+                  'direct' => 'Só pela rede local (ou VPN), diretamente ao hub.',
+                  _ => 'Só pelo relay, de qualquer rede.',
+                },
+                style: TextStyle(color: p.muted, fontSize: 12)),
+          ),
           gap,
-          if (_mode == 'relay') ...[
+          if (_mode != 'relay') ...[
+            TextField(
+              controller: _hub,
+              decoration: const InputDecoration(labelText: 'Hub na rede local', hintText: '192.168.1.20:5600'),
+              keyboardType: TextInputType.url,
+              autocorrect: false,
+              textInputAction: TextInputAction.next,
+            ),
+            if (_mode == 'auto') gap,
+          ],
+          if (_mode != 'direct') ...[
             TextField(
               controller: _relay,
               decoration: const InputDecoration(labelText: 'Relay', hintText: 'wss://relay.exemplo:8443'),
@@ -293,19 +326,15 @@ class _ProfileFormState extends State<_ProfileForm> {
               enableSuggestions: false,
               textInputAction: TextInputAction.next,
             ),
-          ] else
-            TextField(
-              controller: _hub,
-              decoration: const InputDecoration(labelText: 'Hub', hintText: '192.168.1.20:5600'),
-              keyboardType: TextInputType.url,
-              autocorrect: false,
-              textInputAction: TextInputAction.next,
-            ),
+          ],
           gap,
           TextField(
             controller: _instance,
             decoration: const InputDecoration(
-                labelText: 'Instância', hintText: 'o código da empresa, igual ao do COMPILOT do computador'),
+                labelText: 'Instância (opcional)',
+                hintText: 'só é precisa se a máquina não aparecer na lista',
+                helperText: 'Depois de ligar escolhes a máquina; a app usa a instância dela.',
+                helperMaxLines: 2),
             autocorrect: false,
             enableSuggestions: false,
             textInputAction: TextInputAction.next,
@@ -330,7 +359,7 @@ class _ProfileFormState extends State<_ProfileForm> {
             subtitle: Text('No cofre do sistema. Sem isto, é pedida de cada vez.',
                 style: TextStyle(color: p.muted, fontSize: 12)),
           ),
-          if (_mode == 'relay') ...[
+          if (_mode != 'direct') ...[
             Align(
               alignment: Alignment.centerLeft,
               child: TextButton.icon(

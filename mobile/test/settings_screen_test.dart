@@ -98,7 +98,7 @@ void main() {
       await tester.pumpWidget(harness(app, const SettingsScreen()));
 
       // O perfil em uso (o do openApp: direto a h:1, sem código de instância).
-      expect(find.text('direto'), findsOneWidget);
+      expect(find.text('rede local'), findsOneWidget);
       expect(find.text('h:1'), findsWidgets);
       expect(find.text('a do hub (sem código)'), findsOneWidget);
 

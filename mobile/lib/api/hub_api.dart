@@ -31,6 +31,21 @@ class HubApi {
 
   Future<CodexInfo> codexInfo() async => CodexInfo.fromJson(await _map('codex.info'));
 
+  // --- máquinas ---
+
+  /// As máquinas que o hub conhece. Com [all], também as de outras instâncias
+  /// que se declararam visíveis.
+  Future<List<Machine>> machines({bool all = true}) async =>
+      listOf(await rpc.call<dynamic>('machine.list', {'all': all}), Machine.fromJson);
+
+  /// Acompanha a lista das máquinas: [onList] recebe-a agora e de cada vez que
+  /// muda. Só volta quando a ligação cai.
+  Future<void> watchMachines(void Function(List<Machine> list) onList, {bool all = true}) =>
+      rpc.call<dynamic>('machine.watch', {'all': all}, (c) => onList(listOf(c, Machine.fromJson)));
+
+  /// Tira da lista uma máquina desligada.
+  Future<void> forgetMachine(String id) => rpc.call<dynamic>('machine.forget', {'machine': id});
+
   // --- projetos ---
 
   Future<List<Project>> projects() async => listOf(await rpc.call<dynamic>('project.list'), Project.fromJson);

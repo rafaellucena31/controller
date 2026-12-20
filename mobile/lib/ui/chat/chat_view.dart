@@ -10,6 +10,7 @@ import '../../api/models.dart';
 import '../../state/app_state.dart';
 import '../../state/chat_store.dart';
 import '../common.dart';
+import '../machines.dart';
 import '../cowork/cowork_screen.dart';
 import '../memory/memory_links.dart';
 import '../theme.dart';
@@ -181,6 +182,11 @@ class _ChatViewState extends State<ChatView> {
             canFork: _fork != null,
             onRename: s == null ? null : _rename,
           ),
+          MachineLine(machineId: chat.machine),
+          if (turnMachineNotice(chat.via,
+                  askedWrite: chat.askedWrite, online: app.machine(chat.machine)?.online ?? false)
+              case final String note)
+            _Notice(icon: Icons.desktop_access_disabled_outlined, text: note, color: p.warn),
           if (chat.forkOf.isNotEmpty && chat.isNew)
             const _Notice(icon: Icons.call_split, text: 'O próximo pedido cria a cópia; a conversa original fica como está.'),
           if (codex)

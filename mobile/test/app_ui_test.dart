@@ -49,14 +49,26 @@ void main() {
     expect(find.textContaining('wss://'), findsWidgets);
     expect(app.started, false);
 
+    // Uma ligação nova é «Automático»: pede o hub da rede local e o relay.
     await tester.enterText(find.widgetWithText(TextField, 'Relay'), 'wss://relay.exemplo:8443');
     await tester.enterText(find.widgetWithText(TextField, 'Password do link'), 'segredo');
+    await tester.ensureVisible(find.text('Guardar e ligar'));
+    await tester.tap(find.text('Guardar e ligar'));
+    await settle(tester);
+    expect(find.textContaining('host:porta'), findsWidgets);
+    expect(app.started, false);
+    await tester.enterText(find.widgetWithText(TextField, 'Hub na rede local'), '192.168.1.20:5600');
     await tester.ensureVisible(find.text('Guardar e ligar'));
     await tester.tap(find.text('Guardar e ligar'));
     await settle(tester);
     expect(app.started, true);
     expect(app.connected, true);
     expect(settings.profiles.single.relayUrl, 'wss://relay.exemplo:8443');
+    expect(settings.profiles.single.mode, 'auto');
+    // O núcleo recebe as duas rotas: tenta a rede local e depois o relay.
+    final cfg = settings.profiles.single.coreConfig(password: 'x');
+    expect(cfg['hub'], '192.168.1.20:5600');
+    expect(cfg['relay'], 'wss://relay.exemplo:8443');
     // Sem «guardar», a password não fica no dispositivo.
     expect((settings.secrets as MemoryStore).data, isEmpty);
     await app.close(); // para o temporizador das conversas, que o teste não deixa pendente
@@ -79,6 +91,28 @@ void main() {
     expect(find.textContaining('autenticação no hub falhou'), findsOneWidget);
     expect(app.started, false);
     expect(hub.closed, true, reason: 'o núcleo parou em vez de ficar a tentar');
+  });
+
+  testWidgets('liga sozinho ao abrir, mas não ao voltar ao ecrã de ligação', (tester) async {
+    setSurface(tester, phone);
+    final settings = AppSettings(prefs: MemoryStore(), secrets: MemoryStore());
+    final p = Profile.create()
+      ..mode = 'direct'
+      ..hubAddr = '192.168.1.20:5600'
+      ..remember = true;
+    await settings.putProfile(p, password: 'segredo');
+    settings.lastProfile = p.id;
+    final app = AppState(settings: settings, startCore: (_) async => FakeHub());
+    await tester.pumpWidget(host(app, const ConnectScreen(key: ValueKey('a'))));
+    await settle(tester);
+    expect(app.started, true);
+
+    // «Mudar de ligação» fecha o núcleo e o ecrã de ligação é montado de novo.
+    await app.close();
+    await tester.pumpWidget(host(app, const ConnectScreen(key: ValueKey('b'))));
+    await settle(tester);
+    expect(app.started, false);
+    expect(find.text('192.168.1.20:5600'), findsWidgets);
   });
 
   testWidgets('telemóvel: lista de conversas com os estados, e abre a conversa', (tester) async {

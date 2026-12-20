@@ -50,18 +50,24 @@ class SecureStore implements KeyValueStore {
   Future<void> delete(String key) => _s.delete(key: key);
 }
 
-/// Uma ligação guardada: um hub e uma instância (empresa).
+/// Uma ligação guardada: um hub, por onde se chega a ele, e a máquina em que
+/// se ficou da última vez.
 class Profile {
   final String id;
   String name;
 
-  /// relay | direct
+  /// relay | direct | auto (tenta a rede local e, se não der, vai pelo relay)
   String mode;
   String hubAddr;
   String relayUrl;
   String relayRoom;
   String relayPin;
   String instance;
+
+  /// A máquina escolhida da última vez ('' = nenhuma, 'hub' = só o hub) e a
+  /// instância dela, para abrir logo aí.
+  String lastMachine;
+  String lastInstance;
 
   /// Guardar a password e o token no cofre do dispositivo.
   bool remember;
@@ -75,10 +81,13 @@ class Profile {
     this.relayRoom = '',
     this.relayPin = '',
     this.instance = '',
+    this.lastMachine = '',
+    this.lastInstance = '',
     this.remember = false,
   });
 
-  factory Profile.create() => Profile(id: _newId());
+  /// Uma ligação nova: tenta a rede local e, se não der, vai pelo relay.
+  factory Profile.create() => Profile(id: _newId(), mode: 'auto');
 
   static String _newId() {
     final r = Random.secure();
@@ -88,12 +97,14 @@ class Profile {
   factory Profile.fromJson(Json j) => Profile(
         id: str(j['id']).isEmpty ? _newId() : str(j['id']),
         name: str(j['name']),
-        mode: str(j['mode']) == 'direct' ? 'direct' : 'relay',
+        mode: const ['direct', 'auto'].contains(j['mode']) ? j['mode'] as String : 'relay',
         hubAddr: str(j['hub']),
         relayUrl: str(j['relay']),
         relayRoom: str(j['relay_room']),
         relayPin: str(j['relay_pin']),
         instance: str(j['instance']),
+        lastMachine: str(j['last_machine']),
+        lastInstance: str(j['last_instance']),
         remember: j['remember'] == true,
       );
 
@@ -106,25 +117,52 @@ class Profile {
         'relay_room': relayRoom,
         'relay_pin': relayPin,
         'instance': instance,
+        'last_machine': lastMachine,
+        'last_instance': lastInstance,
         'remember': remember,
       };
 
-  bool get isRelay => mode == 'relay';
+  /// Usa o relay (sozinho, ou como recurso da rede local).
+  bool get usesRelay => mode != 'direct';
+
+  /// Usa a ligação direta (sozinha, ou antes do relay).
+  bool get usesDirect => mode != 'relay';
 
   /// Nome a mostrar: o que o utilizador deu, ou o destino.
-  String get label => name.trim().isNotEmpty ? name.trim() : (isRelay ? relayUrl : hubAddr);
+  String get label => name.trim().isNotEmpty ? name.trim() : target;
 
-  String get target => isRelay ? relayUrl : hubAddr;
-
-  /// A configuração que o núcleo recebe no arranque (mobilecore.Config).
-  Map<String, String> coreConfig({required String password, String relayToken = ''}) => {
-        if (isRelay) 'relay': relayUrl.trim() else 'hub': hubAddr.trim(),
-        if (isRelay && relayRoom.trim().isNotEmpty) 'relay_room': relayRoom.trim(),
-        if (isRelay && relayToken.isNotEmpty) 'relay_token': relayToken,
-        if (isRelay && relayPin.trim().isNotEmpty) 'relay_pin': relayPin.trim(),
-        'password': password,
-        if (instance.trim().isNotEmpty) 'instance': instance.trim(),
+  String get target => switch (mode) {
+        'direct' => hubAddr,
+        'auto' => '$hubAddr, senão $relayUrl',
+        _ => relayUrl,
       };
+
+  /// A instância com que a ligação se apresenta: a da máquina em que se ficou
+  /// ou, sem ela, a do perfil.
+  String get startInstance => lastInstance.trim().isNotEmpty ? lastInstance.trim() : instance.trim();
+
+  /// A configuração que o núcleo recebe no arranque (mobilecore.Config). Com
+  /// o hub e o relay, o núcleo tenta primeiro o hub (a rede local).
+  Map<String, String> coreConfig({
+    required String password,
+    String relayToken = '',
+    String? instance,
+    String deviceId = '',
+    String deviceName = '',
+  }) {
+    final inst = (instance ?? startInstance).trim();
+    return {
+      if (usesDirect) 'hub': hubAddr.trim(),
+      if (usesRelay) 'relay': relayUrl.trim(),
+      if (usesRelay && relayRoom.trim().isNotEmpty) 'relay_room': relayRoom.trim(),
+      if (usesRelay && relayToken.isNotEmpty) 'relay_token': relayToken,
+      if (usesRelay && relayPin.trim().isNotEmpty) 'relay_pin': relayPin.trim(),
+      'password': password,
+      if (inst.isNotEmpty) 'instance': inst,
+      if (inst.isNotEmpty && deviceId.isNotEmpty) 'machine_id': deviceId,
+      if (inst.isNotEmpty && deviceId.isNotEmpty && deviceName.trim().isNotEmpty) 'machine_name': deviceName.trim(),
+    };
+  }
 }
 
 /// As escolhas do compositor: '' é sempre «omissão».
@@ -189,6 +227,14 @@ class AppSettings extends ChangeNotifier {
   /// Ligar sozinho ao abrir, se o último perfil tiver a password guardada.
   bool autoConnect = true;
 
+  /// O id com que este dispositivo se apresenta ao hub (gerado uma vez) e o
+  /// nome com que aparece na lista das máquinas.
+  String deviceId = '';
+  String deviceName = '';
+
+  /// O nome a apresentar: o escolhido, ou um por omissão.
+  String get deviceLabel => deviceName.trim().isNotEmpty ? deviceName.trim() : 'App móvel';
+
   /// Prefixo do título das conversas feitas nesta app (até 40 caracteres).
   String sessionPrefix = '';
   String defaultModel = '';
@@ -211,6 +257,8 @@ class AppSettings extends ChangeNotifier {
         lastProfile = str(j['lastProfile']);
         autoConnect = j['autoConnect'] != false;
         sessionPrefix = str(j['sessionPrefix']);
+        deviceId = str(j['deviceId']);
+        deviceName = str(j['deviceName']);
         defaultModel = str(j['defaultModel']);
         defaultEffort = str(j['defaultEffort']);
         theme = const ['system', 'light', 'dark'].contains(j['theme']) ? j['theme'] as String : 'system';
@@ -218,6 +266,17 @@ class AppSettings extends ChangeNotifier {
         options = ChatOptions.fromJson(asJson(j['options']));
       } catch (_) {
         // Preferências ilegíveis: começa de novo em vez de não abrir.
+      }
+    }
+    if (!RegExp(r'^[A-Za-z0-9-]{8,64}$').hasMatch(deviceId)) {
+      // O id nasce com a instalação e não muda: é por ele que o hub distingue
+      // este dispositivo, mesmo que o nome mude.
+      final r = Random.secure();
+      deviceId = 'app-${List.generate(12, (_) => r.nextInt(256).toRadixString(16).padLeft(2, '0')).join()}';
+      try {
+        await save();
+      } catch (_) {
+        // sem onde gravar: o id vale só para esta execução
       }
     }
     notifyListeners();
@@ -231,6 +290,8 @@ class AppSettings extends ChangeNotifier {
           'lastProfile': lastProfile,
           'autoConnect': autoConnect,
           'sessionPrefix': sessionPrefix,
+          'deviceId': deviceId,
+          'deviceName': deviceName,
           'defaultModel': defaultModel,
           'defaultEffort': defaultEffort,
           'theme': theme,

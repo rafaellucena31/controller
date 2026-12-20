@@ -29,6 +29,10 @@ class AppState extends ChangeNotifier {
   /// O perfil em uso; null = no ecrã de ligação.
   Profile? profile;
 
+  /// O último perfil aberto: a chave da moldura, que assim não recomeça
+  /// quando a ligação troca de instância.
+  String shellKey = '';
+
   LinkStatus link = const LinkStatus();
 
   /// Um link.connect está em curso.
@@ -59,6 +63,28 @@ class AppState extends ChangeNotifier {
   /// Os links de coworking da instância; null = o hub não tem coworking.
   ShareList? cowork;
 
+  /// As máquinas que o hub conhece (as desta instância e as visíveis das
+  /// outras); null = o hub não conhece máquinas, ou ainda não respondeu.
+  List<Machine>? machines;
+
+  /// A máquina cujas conversas se estão a ver: um id, [hubMachine] (as
+  /// conversas só do hub) ou '' enquanto não se escolheu.
+  String machineId = '';
+
+  /// A trocar de instância para chegar a uma máquina: a moldura fica.
+  bool switching = false;
+
+  /// O ecrã de ligação já tentou ligar sozinho. É uma vez por arranque da app:
+  /// quem volta a esse ecrã («Mudar de ligação») quer escolher, não ser religado.
+  bool autoConnectTried = false;
+
+  String _password = '';
+  String _relayToken = '';
+  String _instance = '';
+
+  /// A instância com que a ligação atual se apresentou.
+  String get instance => _instance;
+
   bool get started => _core != null;
   bool get connected => _core != null && link.connected;
 
@@ -78,7 +104,106 @@ class AppState extends ChangeNotifier {
     return null;
   }
 
-  List<Session> get currentSessions => sessions[currentProject] ?? const [];
+  /// As conversas do projeto atual que são da máquina escolhida.
+  List<Session> get currentSessions => sessionsOf(currentProject);
+
+  /// As conversas de um projeto que são da máquina escolhida (todas, num hub
+  /// que não conhece máquinas).
+  List<Session> sessionsOf(String projectId) {
+    final list = sessions[projectId] ?? const <Session>[];
+    if (!byMachine) return list;
+    return list.where((s) => machineOf(s) == machineId).toList();
+  }
+
+  // --- máquinas ---
+
+  /// As conversas aparecem separadas por máquina.
+  bool get byMachine => hub.machines && machines != null && machineId.isNotEmpty;
+
+  /// Os computadores com COMPILOT: os desta instância primeiro.
+  List<Machine> get desktops {
+    final list = (machines ?? const <Machine>[]).where((m) => m.isDesktop).toList();
+    final own = list.where((m) => m.instance == _instance).toList();
+    return [...own, ...list.where((m) => m.instance != _instance)];
+  }
+
+  List<Machine> get _ownDesktops => desktops.where((m) => m.instance == _instance).toList();
+
+  /// Uma máquina desta instância pelo id.
+  Machine? machine(String id) {
+    for (final m in machines ?? const <Machine>[]) {
+      if (m.id == id && m.instance == _instance) return m;
+    }
+    return null;
+  }
+
+  /// A máquina escolhida; null = nenhuma, ou só o hub.
+  Machine? get currentMachine => machine(machineId);
+
+  /// De que máquina é uma conversa: a dela ou, numa conversa anterior às
+  /// máquinas, a única máquina da instância (se só houver uma). [hubMachine]
+  /// = não é de máquina nenhuma.
+  String machineOf(Session s) {
+    if (s.machine.isNotEmpty) return s.machine;
+    final own = _ownDesktops;
+    return own.length == 1 ? own.first.id : hubMachine;
+  }
+
+  void _setMachines(List<Machine> list) {
+    machines = list;
+    // Sem escolha (ou com uma máquina que já não existe): a única máquina da
+    // instância, ou a primeira ligada; sem nenhuma, as conversas do hub.
+    if (machineId.isEmpty || (machineId != hubMachine && machine(machineId) == null)) {
+      final own = _ownDesktops;
+      final pick = own.length == 1
+          ? own.first
+          : own.where((m) => m.online).firstOrNull ?? own.firstOrNull;
+      machineId = pick?.id ?? hubMachine;
+    }
+    notifyListeners();
+  }
+
+  /// Passa a ver as conversas de uma máquina (null = as que são só do hub). Se
+  /// ela for de outra instância, a ligação volta a apresentar-se com essa.
+  Future<void> selectMachine(Machine? m) async {
+    final p = profile;
+    if (p == null) return;
+    final id = m?.id ?? hubMachine;
+    final inst = m?.instance ?? p.instance.trim();
+    p
+      ..lastMachine = id
+      ..lastInstance = inst;
+    unawaited(settings.save());
+    if (inst == _instance) {
+      machineId = id;
+      notifyListeners();
+      return;
+    }
+    switching = true;
+    notifyListeners();
+    try {
+      await open(p, password: _password, relayToken: _relayToken);
+    } finally {
+      switching = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> forgetMachine(Machine m) async {
+    await api!.forgetMachine(m.id);
+    if (machineId == m.id) machineId = '';
+  }
+
+  Future<void> _watchMachines(HubApi a, int epoch) async {
+    try {
+      await a.watchMachines((list) {
+        if (api != a || linkEpoch != epoch) return;
+        _setMachines(list);
+      });
+    } catch (_) {
+      // A ligação caiu: a lista volta com a próxima.
+    }
+  }
 
   // --- arranque e ligação ---
 
@@ -90,10 +215,16 @@ class AppState extends ChangeNotifier {
   /// de a app ficar a tentar para sempre.
   Future<void> open(Profile p, {required String password, String relayToken = '', bool keep = true}) async {
     await close();
-    final core = await _startCore(p.coreConfig(password: password, relayToken: relayToken));
+    final core = await _startCore(p.coreConfig(
+        password: password, relayToken: relayToken, deviceId: settings.deviceId, deviceName: settings.deviceLabel));
     _core = core;
     api = HubApi(core.rpc);
     profile = p;
+    _password = password;
+    _relayToken = relayToken;
+    _instance = p.startInstance;
+    machineId = p.lastMachine;
+    shellKey = p.id;
     core.onEvent = _onEvent;
     core.onClose = _onCoreClosed;
     settings.lastProfile = p.id;
@@ -149,6 +280,7 @@ class AppState extends ChangeNotifier {
     _core = null;
     api = null;
     profile = null;
+    _password = _relayToken = '';
     core.close();
     link = const LinkStatus();
     _reset();
@@ -170,6 +302,9 @@ class AppState extends ChangeNotifier {
     sessions.clear();
     currentProject = '';
     cowork = null;
+    machines = null;
+    machineId = '';
+    _instance = '';
     chats.reset();
   }
 
@@ -198,6 +333,15 @@ class AppState extends ChangeNotifier {
     if (!s.connected && was) {
       _pollTimer?.cancel();
       cowork = null;
+      // Sem ligação não se sabe quem está ligado: as máquinas ficam como
+      // desligadas até a lista voltar.
+      final known = machines;
+      if (known != null) {
+        machines = [
+          for (final m in known)
+            Machine(id: m.id, name: m.name, host: m.host, kind: m.kind, share: m.share, instance: m.instance, self: m.self, seen: m.seen)
+        ];
+      }
     }
     for (final w in List.of(_linkWaiters)) {
       if (s.connected && !w.isCompleted) w.complete();
@@ -245,6 +389,7 @@ class AppState extends ChangeNotifier {
       if (stale()) return;
       hub = v;
       notifyListeners();
+      if (v.machines) unawaited(_watchMachines(a, epoch));
     }).catchError((_) {}).whenComplete(ready.complete));
     unawaited(a.codexInfo().then((v) {
       if (stale()) return;

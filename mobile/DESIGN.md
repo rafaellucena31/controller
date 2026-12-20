@@ -39,7 +39,41 @@ Protocolo do WebSocket local, igual ao do Electron (`app/src/renderer/agent.ts`)
 - Evento: `{event, data}` (na prática só `link.status`)
 
 O hub não empurra eventos. Tudo o que chega «sozinho» são pedaços de chamadas
-que ficam abertas: `chat.send`, `chat.attach`, `remote.watch`, `cowork.watch`.
+que ficam abertas: `chat.send`, `chat.attach`, `remote.watch`, `cowork.watch`,
+`machine.watch`.
+
+## Máquinas: continuar «a partir do» computador
+
+Uma conversa nascida num computador precisa dos ficheiros dele. A app não os
+tem, por isso pede ao hub que o pedido corra com as ferramentas dessa máquina:
+
+```
+app ── chat.send {machine: id, machine_write} ──► hub
+                                                  hub ── machine.grant ──► agent do PC   (bilhete para este pedido)
+                                                  hub ── tool.list / tool.invoke ──► agent do PC
+app ◄── 1.º evento: machine {state: online|offline|denied, write} ── hub
+```
+
+- **A máquina identifica-se** no `hub.hello` (`id`, nome, `desktop`/`mobile`,
+  o que partilha). A app também: aparece em «Outros dispositivos».
+- **A conversa guarda a máquina** onde nasceu (`Session.machine`). `hub` é a
+  conversa só do hub. As conversas antigas, sem máquina, são da única máquina
+  da instância; havendo mais do que uma, ficam em «Hub» até um computador as usar.
+- **Quem decide é o computador**: sem partilha, o bilhete é recusado; com «só
+  leitura», o pedido não leva `write_file`, `edit_file` nem `run_command`. A
+  app só pede escrita no modo Bypass.
+- **Offline não bloqueia**: o pedido corre sem ferramentas e o modelo é avisado
+  no prompt, para não inventar o que não pode ver.
+- **Instâncias**: a lista traz também as máquinas de outras instâncias do mesmo
+  hub que aceitaram ser vistas. Escolher uma reabre o núcleo com a instância
+  dela (a moldura da app fica; só a lista recomeça).
+
+## Rede local primeiro, relay depois
+
+Um perfil em modo **Auto** tem as duas rotas. O núcleo tenta o hub diretamente
+durante 3 s e só depois vai pelo relay (`Target.Fallback` em `internal/agent`).
+Uma password recusada na rede local não é repetida pelo relay, para não contar
+duas vezes para o bloqueio do hub. `link.status.route` diz por onde ficou.
 
 ## Ser o segundo cliente da mesma instância
 
@@ -65,7 +99,8 @@ volta a ligar-se a ele pelo `turn` e continua de onde ia (`from`).
 O núcleo corre sem ferramentas (`tools.New(nil, nil)`), como o `--serve` sem
 `--root`. Por isso ficam de fora, e a app não mostra:
 
-- ferramentas da máquina para o modelo (ler ficheiros, correr comandos);
+- ferramentas do próprio telemóvel (as do computador da conversa usam-se, ver
+  «Máquinas»);
 - Planos (`orch.*`) e o modo administrador (`admin.*`);
 - aplicar no computador o resultado de uma avaliação, e as variáveis de ambiente.
 
@@ -77,11 +112,13 @@ O núcleo corre sem ferramentas (`tools.New(nil, nil)`), como o `--serve` sem
 | `internal/mobilecore/devclaude/` | Um Claude Code de faz-de-conta, para o hub de desenvolvimento. |
 | `cmd/controller-mobile/` | A casca cgo: `CoreStart`, `CoreStop`, `CoreFree`. Só entra com `android`, `ios` ou a etiqueta `corelib`. |
 | `scripts/build-mobile-core.ps1` | Compila a biblioteca: `.so` por ABI (NDK) e a DLL do Windows (llvm-mingw). |
-| `scripts/mobile-dev-hub.ps1` | Arranca um hub isolado em `127.0.0.1:5611` com o Claude de faz-de-conta. |
+| `scripts/mobile-dev-hub.ps1` | Arranca um hub isolado em `127.0.0.1:5611` com o Claude de faz-de-conta; com `-Relay`, também um relay de teste. |
+| `internal/hub/machines.go` | As máquinas no hub: presença, lista, bilhetes e as ferramentas de um pedido «a partir de» uma máquina. |
+| `internal/agent/machine.go` | O lado do computador: o que partilha e os bilhetes que dá. |
 | `mobile/lib/core/` | `native.dart` (FFI), `agent_client.dart` (protocolo), `core_session.dart`. |
 | `mobile/lib/api/` | `hub_api.dart` e `memory_api.dart`: os métodos do hub com tipos. |
 | `mobile/lib/state/` | `app_state.dart` (ligação, projetos, conversas), `chat_store.dart` (pedidos, fila, retoma), `settings.dart`. |
-| `mobile/lib/ui/` | Os ecrãs. |
+| `mobile/lib/ui/` | Os ecrãs. `machines.dart` tem a barra, a folha e a linha da máquina. |
 
 ## Segredos
 

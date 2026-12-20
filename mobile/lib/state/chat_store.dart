@@ -78,6 +78,16 @@ class Chat extends ChangeNotifier {
   bool loadingHistory = false;
   String historyError = '';
 
+  /// A máquina da conversa: um id, 'hub' (só do hub) ou '' num hub que não
+  /// conhece máquinas. Os pedidos feitos aqui correm «a partir de» ela.
+  String machine = '';
+
+  /// O que o hub disse da máquina no início do último pedido feito aqui.
+  TurnMachine? via;
+
+  /// O último pedido pediu escrita na máquina.
+  bool askedWrite = false;
+
   /// A acompanhar um pedido que não começou aqui.
   bool watching = false;
   final AgentBook agents = AgentBook();
@@ -154,6 +164,7 @@ class ChatStore {
       c.project = s.project;
     }
     if (s.engine.isNotEmpty || !c.busy) c.engine = s.isCodex ? 'codex' : 'claude';
+    if (app.byMachine) c.machine = app.machineOf(s);
     return c;
   }
 
@@ -161,10 +172,12 @@ class ChatStore {
   /// primeiro pedido cria a cópia.
   Chat newChat(String project, {Session? forkOf}) {
     final c = Chat('~${++_temp}', project);
+    if (app.byMachine) c.machine = app.machineId;
     if (forkOf != null) {
       c.forkOf = forkOf.id;
       c.title = 'Fork de «${forkOf.title}»';
       c.engine = 'claude';
+      if (app.byMachine) c.machine = app.machineOf(forkOf);
     }
     _chats[c.key] = c;
     return c;
@@ -367,6 +380,7 @@ class ChatStore {
     track.seen++;
     switch (type) {
       case 'compilot_session':
+        if (ev['machine'] is Map) chat.via = TurnMachine.fromJson(asJson(ev['machine']));
         if (found) break; // o pedido já era conhecido pela lista
         track.sid = str(ev['session_id']);
         track.turn = str(ev['turn']);
@@ -403,6 +417,13 @@ class ChatStore {
     final fresh = chat.isNew && !fork;
     final model = engine == 'codex' ? o.codexModel : (o.model.isNotEmpty ? o.model : s.defaultModel);
     final effort = engine == 'codex' ? o.codexEffort : (o.effort.isNotEmpty ? o.effort : s.defaultEffort);
+    // O pedido corre «a partir da» máquina da conversa: com as ferramentas
+    // dela, se estiver ligada. Em «Só leitura» e «Plan mode» não pede escrita.
+    final via = app.hub.machines ? chat.machine : '';
+    final write = via.isNotEmpty && via != hubMachine && o.mode == 'bypassPermissions';
+    chat
+      ..via = null
+      ..askedWrite = write;
     return {
       'project': chat.project,
       if (origin.isNotEmpty) 'session': origin,
@@ -417,6 +438,8 @@ class ChatStore {
       if (effort.isNotEmpty) 'effort': effort,
       if (q.atts.isNotEmpty) 'attachments': q.atts.map((a) => a.toJson()).toList(),
       if (fresh && chat.memoryFrom != null) 'memory_from': chat.memoryFrom,
+      if (via.isNotEmpty) 'machine': via,
+      if (write) 'machine_write': true,
     };
   }
 

@@ -40,6 +40,12 @@ class FakeHub implements Rpc, CoreSession {
 
   void on(String method, Handler h) => handlers[method] = h;
 
+  /// Como [on], mas os pedaços são enviados tal e qual (uma lista, por
+  /// exemplo), como faz o hub em machine.watch.
+  void onRaw(String method, FutureOr<dynamic> Function(Json params, void Function(dynamic chunk) emit) h) =>
+      rawHandlers[method] = h;
+  final Map<String, FutureOr<dynamic> Function(Json params, void Function(dynamic chunk) emit)> rawHandlers = {};
+
   /// Os pedidos feitos a um método, por ordem.
   List<Json> sent(String method) => [for (final c in calls) if (c.$1 == method) c.$2];
 
@@ -49,6 +55,8 @@ class FakeHub implements Rpc, CoreSession {
   Future<T> call<T>(String method, [dynamic params, void Function(dynamic chunk)? onChunk]) async {
     final p = asJson(params);
     calls.add((method, p));
+    final raw = rawHandlers[method];
+    if (raw != null) return await raw(p, (c) => onChunk?.call(c)) as T;
     final h = handlers[method];
     if (h == null) throw AgentException('método desconhecido: "$method"');
     return await h(p, (c) => onChunk?.call(c)) as T;

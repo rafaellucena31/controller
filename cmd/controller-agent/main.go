@@ -59,6 +59,7 @@ func main() {
 	serve := flag.Bool("serve", false, "abre o WebSocket local para a interface e fica a correr")
 	info := flag.Bool("info", false, "mostra a versão do hub e do Claude")
 	projects := flag.Bool("projects", false, "lista os projetos")
+	machines := flag.Bool("machines", false, "lista as máquinas que o hub conhece (as desta instância e as visíveis das outras)")
 	newProject := flag.String("new-project", "", "cria um projeto com este nome")
 	sessions := flag.String("sessions", "", "lista as conversas do projeto (id ou nome)")
 	history := flag.String("history", "", "mostra as mensagens da conversa com este id")
@@ -220,6 +221,20 @@ func main() {
 		var inf hub.Info
 		call(ctx, lc, "hub.info", nil, &inf, nil)
 		fmt.Printf("hub %s em %s\nClaude Code: %s\n", inf.Version, inf.Hostname, inf.Claude)
+	case *machines:
+		var ms []hub.Machine
+		call(ctx, lc, "machine.list", map[string]bool{"all": true}, &ms, nil)
+		for _, m := range ms {
+			state := "offline"
+			if m.Online {
+				state = "online"
+			}
+			share := m.Share
+			if share == "" {
+				share = "-"
+			}
+			fmt.Printf("%-7s  %-7s  %-5s  %s  (%s, instância %.8s…)\n", state, m.Kind, share, m.Name, m.ID, m.Instance)
+		}
 	case *projects:
 		var ps []hub.Project
 		call(ctx, lc, "project.list", nil, &ps, nil)

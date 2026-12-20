@@ -246,7 +246,7 @@ telemóvel ── chat.send {machine: "<id do PC>"} ──► hub ── machine
 - Cada conversa fica com a máquina onde nasceu (`machine` em `session.list`); `hub` quer dizer «só no hub, sem ficheiros de computador nenhum». As conversas anteriores ganham a máquina no primeiro pedido feito de um computador.
 - Um `chat.send` com `machine` corre com as ferramentas dessa máquina, se ela estiver ligada e deixar. O primeiro evento diz como ficou: `machine: {id, name, state: online|offline|denied, write}`. Offline ou recusado, o pedido corre na mesma, sem ferramentas, e o modelo é avisado. Se a máquina voltar a meio, o pedido passa a usá-la.
 - Quem manda é a máquina: `--machine-share` (vazio = não aceita, `read` = só leitura, `write` = também alterar ficheiros e correr comandos, quando o pedido o pede com `machine_write`). No COMPILOT escolhe-se em Definições → Conversas → «Esta máquina»; a omissão é só leitura.
-- `--machine-id` e `--machine-name` identificam a máquina num agent de linha de comandos; `--connect` (com `--serve`) liga logo ao hub, sem esperar pela interface.
+- `controller-agent --machines` lista as máquinas (estado, tipo, o que partilham). `--machine-id` e `--machine-name` identificam a máquina num agent de linha de comandos; `--connect` (com `--serve`) liga logo ao hub, sem esperar pela interface.
 - É da mesma natureza das instâncias: organização, não controlo de acesso. Quem tem a password do link pode pedir o que a máquina aceitar dar.
 
 **Rede local primeiro, relay depois.** Com `--hub` e `--relay` ao mesmo tempo, o agent tenta o hub diretamente durante 3 s e só depois vai pelo relay; `link.status` diz por onde ficou (`route`: `direct` ou `relay`). Uma password recusada na rede local não é repetida pelo relay.

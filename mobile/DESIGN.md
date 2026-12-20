@@ -1,98 +1,101 @@
-# App móvel do COMPILOT (Flutter) — desenho
+# App móvel do COMPILOT (Flutter): desenho
 
-Cliente do COMPILOT para telemóvel e tablet, a falar com o **mesmo hub** e a
-reaproveitar todo o backend Go (cifra, link, métodos). Sem reescrever o hub.
+O COMPILOT para telemóvel e tablet, a falar com o **mesmo hub** e a reaproveitar
+o backend Go (cifra, link, métodos). Como compilar e correr: [README.md](README.md).
 
-Branch: `nova-app`.
+## Decisões
 
-## Decisões (porquê assim)
-
-- **Novo cliente, mesmo backend.** O Flutter substitui só a interface Electron;
-  o hub/relay/orquestrador ficam intactos.
-- **Reutilizar o núcleo Go por FFI.** A ligação ao hub é um canal cifrado
-  (Noise: Curve25519 + ChaCha20-Poly1305 + BLAKE2s, chave por Argon2id —
-  `internal/secure`). Em vez de reimplementar essa cifra em Dart (sensível e
-  demorado), **corremos o próprio `controller-agent` dentro da app** como
-  biblioteca nativa. Ele abre um WebSocket local em `127.0.0.1/ui` e o Flutter
-  liga-se a esse WebSocket tal como o renderer Electron, com o protocolo JSON
-  simples. Assim a cifra e o multiplexador são reaproveitados tal como estão.
+- **Novo cliente, mesmo backend.** O Flutter substitui só a interface Electron.
+  O hub, o relay e o orquestrador ficam como estão.
+- **O núcleo Go corre dentro da app.** A ligação ao hub é um canal cifrado
+  (Noise, chave por Argon2id, em `internal/secure`). Em vez de reescrever essa
+  cifra em Dart, a app carrega o próprio `agent.Server` como biblioteca nativa.
+  Ele abre um WebSocket em `127.0.0.1` e o Flutter fala com ele tal como o
+  renderer Electron fala com o `controller-agent`.
+- **Uma só base de código para telemóvel e tablet.** Abaixo de 720 px: barra em
+  baixo e ecrãs empilhados. Acima: calha à esquerda, lista e conversa lado a lado.
+- **Estado com `ChangeNotifier`**, sem bibliotecas de estado. `Rpc` e
+  `CoreSession` são as duas interfaces que os testes trocam por um hub simulado.
 
 ## Arquitetura
 
 ```
-Flutter (Dart)                         núcleo Go (nativo, na mesma app)        hub
-┌───────────────────────┐  ws JSON    ┌──────────────────────────────┐  Noise  ┌──────┐
-│ AgentClient (porta do │ ─ 127.0.0.1 │ agent.Server (--serve)        │ ─ relay │ hub  │
-│ agent.ts)             │   /ui?token │   WebSocket local + link ao   │  wss:// │      │
-│ UI: ligar, conversas, │ ──────────► │   hub (internal/agent/secure) │ ──────► │      │
-│ chat em streaming     │             └──────────────────────────────┘         └──────┘
-└───────────────────────┘
-        │ dart:ffi (CoreStart/CoreStop)
+Flutter (Dart)                        núcleo Go (nativo, na mesma app)        hub
+┌──────────────────────┐  ws JSON    ┌──────────────────────────────┐  Noise  ┌──────┐
+│ ui/      ecrãs       │ ─127.0.0.1─►│ agent.Server                 │ ─relay─►│ hub  │
+│ state/   estado      │   /ui?token │   WebSocket local + link ao  │ ou LAN  │      │
+│ api/     métodos     │             │   hub (internal/agent)       │         │      │
+│ core/    AgentClient │             └──────────────────────────────┘         └──────┘
+└──────────────────────┘
+        │ dart:ffi (CoreStart / CoreStop)
         ▼
-  libcontrollermobile (cmd/controller-mobile)
+  libcontrollermobile (cmd/controller-mobile → internal/mobilecore)
 ```
 
-Protocolo do WebSocket local (igual ao Electron, ver `app/src/renderer/agent.ts`):
+Protocolo do WebSocket local, igual ao do Electron (`app/src/renderer/agent.ts`):
 
 - Pedido: `{id, method, params}`
 - Resposta: `{id, chunk}*` e depois `{id, result|error, done:true}`
-- Evento: `{event, data}`
+- Evento: `{event, data}` (na prática só `link.status`)
 
-O endereço do hub/relay e a password ficam fixos no arranque (como as flags do
-`--serve`); a interface só manda `link.connect` para ligar de facto. Métodos
-como `project.list`, `session.list`, `session.history`, `chat.send` são
-reencaminhados para o hub pelo `agent.Server`.
+O hub não empurra eventos. Tudo o que chega «sozinho» são pedaços de chamadas
+que ficam abertas: `chat.send`, `chat.attach`, `remote.watch`, `cowork.watch`.
+
+## Ser o segundo cliente da mesma instância
+
+A app liga-se à mesma instância que o computador. Três chamadas do hub foram
+feitas para um só cliente, e a app não as pode fazer às cegas:
+
+| Chamada | O que faria ao computador | O que a app faz |
+|---|---|---|
+| `chat.attach` | Tira-lhe o pedido em curso e aponta as ferramentas da máquina para o telemóvel (que não as tem) | Usa `chat.attach {watch:true}`: só acompanha |
+| `cowork.attach` | Fica com os pedidos dos convidados (ganha o último a chamar) | Nunca chama; só `cowork.watch` |
+| `remote.set {enabled:true}` numa conversa já ligada | Relança o processo e muda as ferramentas de sítio | Só liga o que está desligado; o resto é `remote.watch` |
+
+O `watch` é novo no hub (`internal/hub/detach.go`) e o hub anuncia-o em
+`hub.info` como `features: ["attach.watch"]`. Num hub que ainda não o tem, a
+app não se liga ao pedido: pergunta a `session.list` de 3 em 3 s e relê a
+conversa quando ele acaba.
+
+Um pedido começado no telemóvel é do telemóvel. Se a ligação cair a meio, a app
+volta a ligar-se a ele pelo `turn` e continua de onde ia (`from`).
+
+## O que o núcleo móvel não tem
+
+O núcleo corre sem ferramentas (`tools.New(nil, nil)`), como o `--serve` sem
+`--root`. Por isso ficam de fora, e a app não mostra:
+
+- ferramentas da máquina para o modelo (ler ficheiros, correr comandos);
+- Planos (`orch.*`) e o modo administrador (`admin.*`);
+- aplicar no computador o resultado de uma avaliação, e as variáveis de ambiente.
 
 ## Peças no repositório
 
 | Caminho | O que é |
 |---|---|
-| `internal/mobilecore/core.go` | Núcleo em Go puro: `Start(Config)` abre o WebSocket local; `StartJSON/StopJSON` para o cgo. Tem testes que correm no host. |
-| `cmd/controller-mobile/` | Casca cgo (`//go:build android \|\| ios`) que expõe `CoreStart`/`CoreStop`/`CoreFree` em C. Fora de android/ios é um stub, para `go build ./...` continuar verde. |
-| `mobile/` | App Flutter. `lib/core/agent_client.dart` (porta do agent.ts), `lib/core/native.dart` (FFI), `lib/controller.dart`, `lib/models.dart`, `lib/ui/*`. |
+| `internal/mobilecore/core.go` | O núcleo em Go puro: `Start(Config)` abre o WebSocket local. Testado no host. |
+| `internal/mobilecore/devclaude/` | Um Claude Code de faz-de-conta, para o hub de desenvolvimento. |
+| `cmd/controller-mobile/` | A casca cgo: `CoreStart`, `CoreStop`, `CoreFree`. Só entra com `android`, `ios` ou a etiqueta `corelib`. |
+| `scripts/build-mobile-core.ps1` | Compila a biblioteca: `.so` por ABI (NDK) e a DLL do Windows (llvm-mingw). |
+| `scripts/mobile-dev-hub.ps1` | Arranca um hub isolado em `127.0.0.1:5611` com o Claude de faz-de-conta. |
+| `mobile/lib/core/` | `native.dart` (FFI), `agent_client.dart` (protocolo), `core_session.dart`. |
+| `mobile/lib/api/` | `hub_api.dart` e `memory_api.dart`: os métodos do hub com tipos. |
+| `mobile/lib/state/` | `app_state.dart` (ligação, projetos, conversas), `chat_store.dart` (pedidos, fila, retoma), `settings.dart`. |
+| `mobile/lib/ui/` | Os ecrãs. |
 
-## Como compilar a biblioteca nativa
+## Segredos
 
-Pré-requisitos: Go, Flutter SDK, e por plataforma o Android NDK ou o Xcode.
+- A password do link e o token do relay só ficam no dispositivo se o perfil
+  tiver «guardar» ligado, e nesse caso vão para o cofre do sistema
+  (`flutter_secure_storage`: Keystore no Android, Keychain no iOS).
+- O resto do perfil (endereços, instância) fica nas preferências.
+- O WebSocket local só escuta em `127.0.0.1` e pede um token aleatório por arranque.
 
-**Android** (um `.so` por ABI, para `mobile/android/app/src/main/jniLibs/<abi>/`):
+## Por fazer
 
-```bash
-# exemplo para arm64; repetir para armeabi-v7a, x86_64
-export CGO_ENABLED=1
-export GOOS=android GOARCH=arm64
-export CC=$NDK/toolchains/llvm/prebuilt/<host>/bin/aarch64-linux-android21-clang
-go build -buildmode=c-shared -o libcontrollermobile.so ./cmd/controller-mobile
-```
-
-**iOS** (arquivo estático ligado ao binário; `DynamicLibrary.process()` no Dart):
-
-```bash
-CGO_ENABLED=1 GOOS=ios GOARCH=arm64 \
-  go build -buildmode=c-archive -o libcontrollermobile.a ./cmd/controller-mobile
-# juntar ao projeto Xcode gerado por `flutter create`.
-```
-
-Um script por plataforma deve entrar em `scripts/` quando o toolchain estiver
-montado (ainda não há).
-
-## Estado e passos
-
-- [x] **Passo 1 — fundação.** Núcleo Go (`internal/mobilecore`, com testes),
-  casca cgo, app Flutter com: ecrã de ligação (relay/sala/token/password/
-  instância, password nunca guardada), estado da ligação, lista de projetos e
-  conversas, e conversa com resposta em streaming. Responsivo (telemóvel vs
-  tablet com lista + conversa lado a lado).
-- [ ] **Passo 2 — plataforma e build.** `flutter create` para gerar `android/`
-  e `ios/`; scripts de build do `.so`/`.a`; correr em emulador e confirmar um
-  pedido ponta a ponta.
-- [ ] **Passo 3 — memória.** Ecrãs de `memory.*` (notas, diário, «Por rever»,
-  memória externa), espelhando o módulo Memória do Electron.
-- [ ] **Passo 4 — coworking e convidados** (`cowork.*`, `guest.*`).
-- [ ] **Passo 5 — artefactos, Codex, uso das contas, definições.**
-- [ ] **Passo 6 — controlo remoto e notificações.**
-
-## Fora do âmbito do cliente móvel (fica no lado do hub)
-
-Ler ficheiros, correr testes e escrever código: o telemóvel não oferece
-ferramentas (`tools.New(nil,nil)`), tal como o `--serve` sem `--root`.
+- **iOS**: falta compilar o núcleo como `.a` e ligá-lo no Xcode (precisa de um Mac).
+- **Avisos com a app fechada**: o sistema suspende a app em segundo plano; para
+  avisar do fim de um pedido nesse caso é preciso um serviço em primeiro plano
+  ou *push* a partir do hub.
+- **Artefactos como página**: a app mostra os ficheiros da cópia; correr a
+  página sem rede, como na secretária, pede uma WebView isolada.

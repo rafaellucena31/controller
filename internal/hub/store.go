@@ -59,6 +59,11 @@ type Session struct {
 	// Running só existe em session.list (nunca no índice): a conversa tem um
 	// pedido a correr no hub que pode ser retomado com chat.attach.
 	Running *RunInfo `json:"running,omitempty"`
+	// Machine é a máquina da conversa (o id de Machine): o COMPILOT onde ela
+	// começou, ou a que foi escolhida ao criá-la noutro dispositivo. É a
+	// máquina cujas ferramentas os pedidos feitos de fora (a app móvel) usam.
+	// Vazio = uma conversa só do hub, ou anterior às máquinas.
+	Machine string `json:"machine,omitempty"`
 }
 
 // RemoteConf é o controlo remoto de uma conversa: o link do claude.ai e as
@@ -77,6 +82,8 @@ type RemoteConf struct {
 type storeData struct {
 	Projects []Project `json:"projects"`
 	Sessions []Session `json:"sessions"`
+	// Machines são as máquinas que já se apresentaram ao hub (machines.go).
+	Machines []Machine `json:"machines,omitempty"`
 }
 
 // Store guarda o índice de projetos e sessões num ficheiro JSON.

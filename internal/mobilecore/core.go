@@ -29,7 +29,9 @@ import (
 )
 
 // Config são os dados que a app passa para arrancar o núcleo. Pelo menos um de
-// HubAddr ou RelayURL tem de estar preenchido, e a Password é obrigatória.
+// HubAddr ou RelayURL tem de estar preenchido, e a Password é obrigatória. Com
+// os dois, o núcleo tenta primeiro a ligação direta (a rede local) e, se o hub
+// não estiver ao alcance, vai pelo relay.
 type Config struct {
 	HubAddr  string `json:"hub"`   // host:porta, ligação direta (LAN)
 	RelayURL string `json:"relay"` // wss://... , ligação pelo relay
@@ -40,6 +42,11 @@ type Config struct {
 
 	Password string `json:"password"` // password do link (deriva a PSK)
 	Instance string `json:"instance"` // código da instância (opcional)
+
+	// MachineID e MachineName apresentam este dispositivo ao hub, como
+	// máquina sem ferramentas (precisa de Instance). Vazio = não se apresenta.
+	MachineID   string `json:"machine_id"`
+	MachineName string `json:"machine_name"`
 }
 
 // Core é um núcleo a correr: o WebSocket local e a ligação ao hub.
@@ -67,11 +74,15 @@ func Start(cfg Config) (*Core, error) {
 	if err != nil {
 		return nil, err
 	}
+	if cfg.MachineID != "" && !hub.ValidInstance(cfg.MachineID) {
+		return nil, errors.New("id do dispositivo inválido: 8 a 64 letras, dígitos ou hífenes")
+	}
 	t := agent.Target{
 		HubAddr:  cfg.HubAddr,
 		PSK:      secure.DeriveKey(cfg.Password),
 		Instance: cfg.Instance,
 		Tools:    ts,
+		Fallback: true, // só conta com o hub e o relay preenchidos
 	}
 	if cfg.RelayURL != "" {
 		room := cfg.RelayRoom
@@ -86,6 +97,13 @@ func Start(cfg Config) (*Core, error) {
 		Target:          t,
 		Log:             log.New(os.Stderr, "mobilecore ", log.LstdFlags),
 		DefaultExecutor: "claude",
+	}
+	if cfg.MachineID != "" {
+		name := cfg.MachineName
+		if name == "" {
+			name = "Dispositivo móvel"
+		}
+		s.Machine = &hub.Machine{ID: cfg.MachineID, Name: name, Kind: hub.KindMobile}
 	}
 	addr, token, err := s.Listen(ctx)
 	if err != nil {

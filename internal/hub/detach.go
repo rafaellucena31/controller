@@ -69,6 +69,7 @@ type turnRun struct {
 	keep     bool // sobrevive à ligação e pode ser retomado
 	write    bool
 	by       string // dispositivo que o fez por um link de coworking (vazio = o COMPILOT)
+	via      string // a máquina cujas ferramentas usa, num pedido feito noutro dispositivo
 	// base: quantas mensagens a conversa tinha antes deste pedido (-1 = não se
 	// sabe). session.history corta aí enquanto ele corre: o resto vem pelos eventos.
 	base  int

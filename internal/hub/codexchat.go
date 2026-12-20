@@ -258,6 +258,9 @@ func (h *Hub) codexChat(ctx context.Context, lc *link.Conn, inst string, p Proje
 	// mensagens a meio do pedido (a interface guarda-as para o seguinte).
 	run := newTurnRun(id, inst, p.ID, EngineCodex, req.Prompt, req.Detach)
 	run.by = req.by
+	if req.via != nil {
+		run.via = req.via.m.ID
+	}
 	tctx, cancel := h.turnContext(ctx, req.Detach)
 	if err := h.startRun(run, runningTurn{cancel: cancel}); err != nil {
 		cancel()
@@ -286,6 +289,9 @@ func (h *Hub) codexChat(ctx context.Context, lc *link.Conn, inst string, p Proje
 		run.tools, run.write = sess, hasName(n, "write_file")
 	}
 	x.Instructions = codexInstructions(x.Open, x.Remote)
+	if away := req.via.away(); away != "" && x.Remote == nil {
+		x.Instructions += " " + away
+	}
 	var initial *[]string
 	if s == nil {
 		initial = req.MemoryFrom
@@ -306,6 +312,9 @@ func (h *Hub) codexChat(ctx context.Context, lc *link.Conn, inst string, p Proje
 	first := map[string]any{"type": "compilot_session", "session_id": id, "remote_tools": len(names), "engine": EngineCodex}
 	if run.keep {
 		first["turn"] = run.id
+	}
+	if req.via != nil {
+		first["machine"] = req.via.info()
 	}
 	ev, _ := json.Marshal(first)
 	run.emit(ev)
@@ -342,6 +351,7 @@ func (h *Hub) codexTurn(tctx context.Context, cli *CodexCLI, run *turnRun, p Pro
 		if err := h.cfg.Store.TouchCodexSession(id, p.ID, req.Prompt, req.TitlePrefix, th); err != nil {
 			h.cfg.Log.Printf("gravar índice: %v", err)
 		}
+		h.tagMachine(id, req.home)
 		msgs := []Message{{Role: "user", Text: req.Prompt, Time: start}}
 		if said != "" {
 			msgs = append(msgs, Message{Role: "assistant", Text: said, Time: time.Now()})

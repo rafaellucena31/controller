@@ -51,7 +51,25 @@ type Target struct {
 	// Scopes guarda os bilhetes que dão a um pedido ferramentas diferentes das
 	// normais (outra pasta, ou escrita). nil = só as ferramentas de Tools.
 	Scopes *Scopes
+	// Fallback, com HubAddr e o relay preenchidos: tenta primeiro a ligação
+	// direta (a rede local) e, se o hub não estiver ao alcance, vai pelo relay.
+	Fallback bool
+	// Machine apresenta esta máquina ao hub (nil = não se apresenta). Precisa
+	// de Instance.
+	Machine *hub.Machine
+	// Grant responde a machine.grant: o hub pede um bilhete das ferramentas
+	// desta máquina para um pedido feito noutro dispositivo. nil = recusa.
+	Grant func(data []byte) ([]byte, error)
 }
+
+// directWait é quanto se espera pela ligação direta antes de ir pelo relay.
+var directWait = 3 * time.Second
+
+// As rotas até ao hub.
+const (
+	RouteDirect = "direct"
+	RouteRelay  = "relay"
+)
 
 // scopeGrace é quanto tempo o bilhete de um pedido sobrevive à interface que
 // o fez (o pedido continua a correr no hub e ela pode voltar para o retomar).
@@ -101,8 +119,16 @@ func (t Target) toolSet(scope string) *tools.Set {
 	return t.Scopes.lookup(scope)
 }
 
+// fallback diz se o destino tem as duas rotas e as tenta por ordem.
+func (t Target) fallback() bool {
+	return t.Fallback && t.HubAddr != "" && t.Relay.Enabled()
+}
+
 // Describe devolve o destino sem segredos, para mostrar na interface.
 func (t Target) Describe() string {
+	if t.fallback() {
+		return fmt.Sprintf("direto %s, senão relay %s (sala %s)", t.HubAddr, t.Relay.URL, t.Relay.Room)
+	}
 	if t.HubAddr != "" {
 		return "direto " + t.HubAddr
 	}
@@ -111,37 +137,66 @@ func (t Target) Describe() string {
 
 // DialSecure abre só o canal cifrado até ao hub (direto ou pelo relay).
 func DialSecure(ctx context.Context, t Target) (*secure.Conn, error) {
+	sc, _, err := dialRoute(ctx, t)
+	return sc, err
+}
+
+// dialRoute abre o canal cifrado e diz por que rota foi. Com Fallback só a
+// falta de alcance da ligação direta leva ao relay: uma password errada falha
+// logo, para não gastar no hub duas tentativas por cada uma.
+func dialRoute(ctx context.Context, t Target) (*secure.Conn, string, error) {
 	var c net.Conn
 	var err error
+	route := RouteDirect
+	dialRelay := func() {
+		route = RouteRelay
+		if err = t.Relay.Validate(); err == nil {
+			c, err = relay.Dial(ctx, t.Relay)
+		}
+	}
 	switch {
+	case t.fallback():
+		dctx, cancel := context.WithTimeout(ctx, directWait)
+		c, err = (&net.Dialer{}).DialContext(dctx, "tcp", t.HubAddr)
+		cancel()
+		if err != nil && ctx.Err() == nil {
+			direct := err
+			if dialRelay(); err != nil {
+				err = fmt.Errorf("nem direto (%v) nem pelo relay: %w", direct, err)
+			}
+		}
 	case t.HubAddr != "":
 		d := net.Dialer{}
 		c, err = d.DialContext(ctx, "tcp", t.HubAddr)
 	case t.Relay.Enabled():
-		if err = t.Relay.Validate(); err == nil {
-			c, err = relay.Dial(ctx, t.Relay)
-		}
+		dialRelay()
 	default:
 		err = errors.New("sem destino: configure o endereço do hub ou o relay")
 	}
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	c.SetDeadline(time.Now().Add(15 * time.Second))
 	sc, err := secure.Client(c, t.PSK)
 	if err != nil {
 		c.Close()
-		return nil, fmt.Errorf("autenticação no hub falhou: %w", err)
+		return nil, "", fmt.Errorf("autenticação no hub falhou: %w", err)
 	}
 	c.SetDeadline(time.Time{})
-	return sc, nil
+	return sc, route, nil
 }
 
 // Dial abre o canal cifrado até ao hub e devolve a ligação de RPC, já a servir.
 func Dial(ctx context.Context, t Target) (*link.Conn, error) {
-	sc, err := DialSecure(ctx, t)
+	lc, _, err := DialRoute(ctx, t)
+	return lc, err
+}
+
+// DialRoute é Dial, e diz também por que rota a ligação foi feita.
+func DialRoute(ctx context.Context, t Target) (*link.Conn, string, error) {
+	sc, route, err := dialRoute(ctx, t)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	lc := link.New(sc)
 	t.registerTools(lc)
@@ -151,17 +206,35 @@ func Dial(ctx context.Context, t Target) (*link.Conn, error) {
 		// como sem instância e mostrava os projetos errados.
 		hctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
-		ask, _ := json.Marshal(map[string]string{"instance": t.Instance})
-		if _, err := lc.Call(hctx, "hub.hello", ask, nil); err != nil {
+		if err := Hello(hctx, lc, t.Instance, t.Machine); err != nil {
 			lc.Close()
-			return nil, fmt.Errorf("o hub não aceitou a instância (hub desatualizado?): %w", err)
+			return nil, "", fmt.Errorf("o hub não aceitou a instância (hub desatualizado?): %w", err)
 		}
 	}
-	return lc, nil
+	return lc, route, nil
+}
+
+// Hello apresenta a ligação ao hub: a instância e, se houver, a máquina. Pode
+// repetir-se para atualizar o que a máquina diz de si. Um hub anterior às
+// máquinas ignora-a.
+func Hello(ctx context.Context, lc *link.Conn, instance string, m *hub.Machine) error {
+	hello := map[string]any{"instance": instance}
+	if m != nil && m.ID != "" {
+		hello["machine"] = m
+	}
+	ask, _ := json.Marshal(hello)
+	_, err := lc.Call(ctx, "hub.hello", ask, nil)
+	return err
 }
 
 // registerTools deixa o hub listar e chamar as ferramentas locais.
 func (t Target) registerTools(lc *link.Conn) {
+	lc.Handle("machine.grant", func(_ context.Context, data []byte, _ func([]byte) error) ([]byte, error) {
+		if t.Grant == nil {
+			return nil, errNoSharing
+		}
+		return t.Grant(data)
+	})
 	lc.Handle("tool.list", func(_ context.Context, data []byte, _ func([]byte) error) ([]byte, error) {
 		var ask struct {
 			Scope string `json:"scope"`
@@ -225,6 +298,13 @@ type Server struct {
 	remote map[string]func() // conversa em controlo remoto -> liberta o bilhete das ferramentas
 	// prefix vai à frente do título das conversas novas (definições do COMPILOT).
 	prefix string
+	// Machine é esta máquina tal como se apresenta ao hub (machine.go). A
+	// interface pode mudá-la com ui.machine; nil = não se apresenta.
+	Machine *hub.Machine
+	folders map[string]string // projeto -> pasta principal nesta máquina
+	defRoot string            // a pasta dos projetos sem pasta própria
+	via     []func()          // bilhetes dados a pedidos de outros dispositivos
+	route   string            // por onde foi a ligação atual (RouteDirect ou RouteRelay)
 	// want: o utilizador quer estar ligado (ligou e não desligou). Se a ligação
 	// cair com want, retryLoop volta a tentar até retryCancel ser chamado.
 	want        bool
@@ -301,6 +381,8 @@ func (u *uiConn) send(o uiOut) {
 type Status struct {
 	Connected bool   `json:"connected"`
 	Target    string `json:"target"`
+	// Route: por onde a ligação foi feita, "direct" ou "relay".
+	Route string `json:"route,omitempty"`
 	// Reconnecting: a ligação caiu e o agent está a tentar de novo.
 	Reconnecting bool   `json:"reconnecting,omitempty"`
 	Attempts     int    `json:"attempts,omitempty"`
@@ -421,6 +503,9 @@ func (s *Server) status() Status {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st := Status{Connected: s.lc != nil, Target: s.Target.Describe()}
+	if s.lc != nil {
+		st.Route = s.route
+	}
 	if s.retryCancel != nil {
 		st.Reconnecting, st.Attempts, st.LastError = true, s.retryN, s.retryErr
 	}
@@ -441,7 +526,16 @@ func (s *Server) connect(ctx context.Context) error {
 
 	dctx, cancel := context.WithTimeout(ctx, 40*time.Second)
 	defer cancel()
-	lc, err := Dial(dctx, s.Target)
+	t := s.Target
+	t.Grant = s.grantMachine
+	s.mu.Lock()
+	said := s.Machine
+	if said != nil {
+		m := *said
+		t.Machine = &m
+	}
+	s.mu.Unlock()
+	lc, route, err := DialRoute(dctx, t)
 	if err != nil {
 		return err
 	}
@@ -456,10 +550,18 @@ func (s *Server) connect(ctx context.Context) error {
 		lc.Close()
 		return err
 	}
-	s.lc = lc
+	s.lc, s.route = lc, route
 	s.want = true
+	changed := s.Machine != said // a interface mudou a máquina enquanto ligava
 	s.mu.Unlock()
-	s.Log.Printf("ligado ao hub: %s", s.Target.Describe())
+	if t.fallback() {
+		s.Log.Printf("ligado ao hub (%s): %s", route, s.Target.Describe())
+	} else {
+		s.Log.Printf("ligado ao hub: %s", s.Target.Describe())
+	}
+	if changed {
+		s.helloMachine()
+	}
 	s.broadcastStatus()
 
 	// Vigia a ligação: se cair sem ser pedido, volta a tentar.
@@ -632,6 +734,15 @@ func (s *Server) handle(u *uiConn, m uiMsg) {
 		return
 	case "tool.roots":
 		ok(s.roots())
+		return
+	case "ui.machine":
+		// A máquina (nome, o que aceita de outros dispositivos) e as pastas
+		// dos projetos: a interface manda-as ao ligar e quando mudam.
+		if err := s.setMachine(m.Params); err != nil {
+			fail(err)
+			return
+		}
+		ok(map[string]bool{"ok": true})
 		return
 	case "ui.prefix":
 		// O prefixo dos títulos: a interface manda-o ao ligar e quando muda.

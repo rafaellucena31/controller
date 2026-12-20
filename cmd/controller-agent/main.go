@@ -38,6 +38,9 @@ func main() {
 	relayTokenFile := flag.String("relay-token-file", "", "ficheiro com o token do relay (alternativa a "+relay.EnvToken+")")
 	relayPin := flag.String("relay-pin", os.Getenv(relay.EnvPin), "SHA-256 do certificado do relay, só com certificado autoassinado")
 
+	machineID := flag.String("machine-id", "", "com --serve e --instance: apresenta esta máquina ao hub com este id (8 a 64 letras, dígitos ou hífenes); a interface pode mudá-lo")
+	machineName := flag.String("machine-name", "", "com --machine-id: o nome da máquina (omissão: o nome na rede)")
+	machineShare := flag.String("machine-share", "", "com --machine-id: o que aceita de pedidos feitos noutros dispositivos: read, write ou nada")
 	instance := flag.String("instance", os.Getenv("CONTROLLER_INSTANCE"), "código da instância: só vê os projetos e conversas criados com o mesmo código (ou CONTROLLER_INSTANCE)")
 
 	var roots, checks multi
@@ -146,6 +149,20 @@ func main() {
 			fail("--executor tem de ser claude ou copilot")
 		}
 		s := &agent.Server{Target: t, Log: log.New(os.Stderr, "", log.LstdFlags), DefaultExecutor: *executor, CopilotCmd: strings.Fields(*copilotCmd), Unrestricted: *unrestricted}
+		if *machineID != "" {
+			if !hub.ValidInstance(*machineID) {
+				fail("--machine-id inválido: 8 a 64 letras, dígitos ou hífenes")
+			}
+			if *machineShare != "" && *machineShare != hub.ShareRead && *machineShare != hub.ShareWrite {
+				fail("--machine-share tem de ser read, write ou nada")
+			}
+			host, _ := os.Hostname()
+			name := *machineName
+			if name == "" {
+				name = host
+			}
+			s.Machine = &hub.Machine{ID: *machineID, Name: name, Host: host, Kind: hub.KindDesktop, Share: *machineShare, Visible: true}
+		}
 		if t.Relay.Enabled() {
 			s.AdminRelay = t.Relay
 			s.AdminRelay.Room = *adminRoom

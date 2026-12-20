@@ -92,6 +92,7 @@ type Hub struct {
 	exts        *extSyncer  // o espelho das memórias externas (memext.go)
 	secrets     secretBook  // os achados do assessment de segredos (memsecrets.go)
 	cowork      *cowork     // links de coworking
+	machines    *machineSet // as máquinas ligadas agora (machines.go)
 	guestRAM    sync.Map    // marcas de convidado que não se conseguiram gravar (inst/sessão)
 
 	conversations  map[conversationKey]*conversationLock
@@ -120,6 +121,8 @@ type peer struct {
 	mu       sync.Mutex
 	instance string
 	said     bool
+	machine  string // o id da máquina desta ligação (machines.go); vazio = não disse
+	kind     string
 }
 
 func (p *peer) Instance() string {
@@ -139,7 +142,7 @@ func New(cfg Config) *Hub {
 	if cfg.Lockout <= 0 {
 		cfg.Lockout = 10 * time.Minute
 	}
-	h := &Hub{cfg: cfg, running: map[string]runningTurn{}, finished: map[string]*turnRun{}, live: map[string]*liveSession{}, cowork: newCowork(), arts: newArtifactCache(filepath.Join(cfg.Store.dir, "artifacts")), accounts: newAccounts(filepath.Join(cfg.Store.dir, "usage-accounts.json")), extract: &extractor{now: time.Now}, conns: newConnSyncer(), exts: newExtSyncer()}
+	h := &Hub{cfg: cfg, running: map[string]runningTurn{}, finished: map[string]*turnRun{}, live: map[string]*liveSession{}, cowork: newCowork(), machines: newMachineSet(), arts: newArtifactCache(filepath.Join(cfg.Store.dir, "artifacts")), accounts: newAccounts(filepath.Join(cfg.Store.dir, "usage-accounts.json")), extract: &extractor{now: time.Now}, conns: newConnSyncer(), exts: newExtSyncer()}
 	h.conversations = make(map[conversationKey]*conversationLock)
 	h.reconcileConnectorMarks()
 	h.loadMemoryRelay()
@@ -251,9 +254,13 @@ func (h *Hub) ServeConn(c net.Conn) {
 	lc.Handle("hub.ping", func(context.Context, []byte, func([]byte) error) ([]byte, error) { return []byte("{}"), nil })
 	lc.Handle("hub.info", h.info)
 	pr := &peer{}
+	defer h.machineGone(lc, pr)
 	lc.Handle("hub.hello", func(_ context.Context, data []byte, _ func([]byte) error) ([]byte, error) {
 		var req struct {
 			Instance string `json:"instance"`
+			// Machine: a máquina desta ligação. Pode repetir-se, com a mesma
+			// instância e o mesmo id, para atualizar o nome e o que aceita.
+			Machine *Machine `json:"machine"`
 		}
 		if err := decode(data, &req); err != nil {
 			return nil, err
@@ -262,13 +269,28 @@ func (h *Hub) ServeConn(c net.Conn) {
 			return nil, errors.New("código de instância inválido (8 a 64 letras, dígitos ou hífenes)")
 		}
 		pr.mu.Lock()
-		defer pr.mu.Unlock()
 		if pr.said && pr.instance != req.Instance {
+			pr.mu.Unlock()
 			return nil, errors.New("esta ligação já se apresentou com outra instância")
 		}
+		first := !pr.said
 		pr.instance, pr.said = req.Instance, true
-		lg.Printf("agent %s: instância %s", from, shortInstance(req.Instance))
+		pr.mu.Unlock()
+		if first {
+			lg.Printf("agent %s: instância %s", from, shortInstance(req.Instance))
+		}
+		if req.Machine != nil {
+			if err := h.machineHello(lc, pr, req.Instance, *req.Machine); err != nil {
+				return nil, err
+			}
+		}
 		return []byte("{}"), nil
+	})
+	lc.Handle("machine.list", func(_ context.Context, data []byte, _ func([]byte) error) ([]byte, error) {
+		return h.machineList(pr, data)
+	})
+	lc.Handle("machine.watch", func(ctx context.Context, data []byte, stream func([]byte) error) ([]byte, error) {
+		return h.machineWatch(ctx, pr, data, stream)
 	})
 	// with dá a cada pedido a instância da ligação.
 	with := func(fn func(string, []byte) ([]byte, error)) link.Handler {
@@ -289,9 +311,10 @@ func (h *Hub) ServeConn(c net.Conn) {
 	lc.Handle("project.delete", with(h.projectDelete))
 	lc.Handle("project.setMemory", with(h.projectSetMemory))
 	lc.Handle("session.setMemory", with(h.sessionSetMemory))
+	lc.Handle("machine.forget", with(h.machineForget))
 	h.registerMemory(lc, with)
 	lc.Handle("chat.send", func(ctx context.Context, data []byte, stream func([]byte) error) ([]byte, error) {
-		return h.chatSend(ctx, lc, pr.Instance(), data, stream)
+		return h.chatSend(ctx, lc, pr, data, stream)
 	})
 	lc.Handle("chat.attach", func(ctx context.Context, data []byte, stream func([]byte) error) ([]byte, error) {
 		return h.chatAttach(ctx, lc, pr.Instance(), data, stream)
@@ -357,8 +380,10 @@ type Info struct {
 	Features []string `json:"features,omitempty"`
 }
 
-// hubFeatures: "attach.watch" = chat.attach aceita watch (só acompanhar).
-var hubFeatures = []string{"attach.watch"}
+// hubFeatures: "attach.watch" = chat.attach aceita watch (só acompanhar);
+// "machines" = o hub conhece as máquinas (machine.list, machine.watch) e
+// chat.send aceita "machine" (ver machines.go).
+var hubFeatures = []string{"attach.watch", "machines"}
 
 func (h *Hub) info(ctx context.Context, _ []byte, _ func([]byte) error) ([]byte, error) {
 	hn, _ := os.Hostname()
@@ -776,6 +801,18 @@ type ChatRequest struct {
 	// MemoryFrom, numa conversa nova, são os projetos cuja memória ela lê
 	// (substitui a lista do projeto). nil = segue o projeto.
 	MemoryFrom *[]string `json:"memory_from,omitempty"`
+	// Machine: o pedido é feito noutro dispositivo (a app móvel) «a partir de»
+	// esta máquina da instância: usa as ferramentas dela, se estiver ligada e
+	// o aceitar, e sem elas se não. MachineWrite pede escrita e comandos (a
+	// máquina decide se os dá). "hub" = uma conversa só do hub, que não é de
+	// máquina nenhuma. Ver machines.go.
+	Machine      string `json:"machine,omitempty"`
+	MachineWrite bool   `json:"machine_write,omitempty"`
+
+	// via e home só o hub os preenche: a máquina de Machine, e a máquina que
+	// fica na conversa (a de Machine ou a do COMPILOT que fez o pedido).
+	via  *viaMachine
+	home string
 
 	// Só o hub os preenche, nos pedidos feitos por um link de coworking: o
 	// dispositivo que o fez e quanto as ferramentas esperam pela máquina.
@@ -889,10 +926,24 @@ func (h *Hub) turnArgs(ctx context.Context, lc *link.Conn, scope, projectDir str
 	return args, cleanup, tt.names, nil
 }
 
-func (h *Hub) chatSend(ctx context.Context, lc *link.Conn, inst string, data []byte, stream func([]byte) error) ([]byte, error) {
+func (h *Hub) chatSend(ctx context.Context, lc *link.Conn, pr *peer, data []byte, stream func([]byte) error) ([]byte, error) {
 	var req ChatRequest
 	if err := decode(data, &req); err != nil {
 		return nil, err
+	}
+	inst := pr.Instance()
+	self, kind := pr.Machine()
+	switch {
+	case req.Machine == MachineHub:
+		req.home = MachineHub
+	case req.Machine != "" && req.Machine != self:
+		m, ok := h.cfg.Store.Machine(req.Machine, inst)
+		if !ok || m.Kind != KindDesktop {
+			return nil, errors.New("máquina desconhecida nesta instância")
+		}
+		req.via, req.home = &viaMachine{m: m, write: req.MachineWrite}, m.ID
+	case kind == KindDesktop:
+		req.home = self
 	}
 	return h.chat(ctx, lc, inst, req, stream)
 }
@@ -921,13 +972,22 @@ func (h *Hub) chat(ctx context.Context, lc *link.Conn, inst string, req ChatRequ
 	switch engine {
 	case "", "claude":
 	case EngineCodex:
-		return h.codexChat(ctx, lc, inst, p, existing, req, stream)
+		if existing != nil {
+			h.tagMachine(existing.ID, req.home)
+		}
+		return h.codexChat(ctx, h.toolsLink(ctx, lc, inst, p.ID, &req), inst, p, existing, req, stream)
 	default:
 		return nil, errors.New("motor inválido: use claude ou codex")
 	}
 	t := Turn{Dir: p.Dir, Prompt: req.Prompt}
 	if err := req.options(&t); err != nil {
 		return nil, err
+	}
+	if existing != nil {
+		h.tagMachine(existing.ID, req.home)
+		if req.Fork && req.home == "" {
+			req.home = existing.Machine // o fork fica na máquina da original
+		}
 	}
 	if existing == nil {
 		t.SessionID = NewSessionID()
@@ -940,11 +1000,17 @@ func (h *Hub) chat(ctx context.Context, lc *link.Conn, inst string, req ChatRequ
 			return h.liveChat(ctx, lc, inst, lv, req, stream)
 		}
 	}
+	// A partir daqui lc é a ligação das ferramentas: a de quem pede ou a da
+	// máquina escolhida no pedido.
+	lc = h.toolsLink(ctx, lc, inst, p.ID, &req)
 
 	// O pedido corre à parte de quem o fez. Com "detach" sobrevive à ligação;
 	// sem ele acaba com ela, como sempre.
 	run := newTurnRun(t.SessionID, inst, p.ID, "", req.Prompt, req.Detach)
 	run.by = req.by
+	if req.via != nil {
+		run.via = req.via.m.ID
+	}
 	tctx, cancel := h.turnContext(ctx, req.Detach)
 	t.Inbox = &Inbox{}
 	if err := h.startRun(run, runningTurn{cancel: cancel, inbox: t.Inbox, fork: req.Fork}); err != nil {
@@ -956,7 +1022,7 @@ func (h *Hub) chat(ctx context.Context, lc *link.Conn, inst string, req ChatRequ
 			run.base = len(before)
 		}
 	}
-	sess := &mcpSession{patient: req.Detach, wait: req.wait}
+	sess := &mcpSession{patient: req.Detach, wait: req.wait, away: req.via.away()}
 	// A memória do turno. Um fork só sabe o seu id no fim: até lá usa um
 	// provisório, que depois fica ligado ao definitivo no diário.
 	newSession := existing == nil || req.Fork
@@ -1001,6 +1067,9 @@ func (h *Hub) chat(ctx context.Context, lc *link.Conn, inst string, req ChatRequ
 	first := map[string]any{"type": "compilot_session", "session_id": t.SessionID, "remote_tools": len(names)}
 	if run.keep {
 		first["turn"] = run.id
+	}
+	if req.via != nil {
+		first["machine"] = req.via.info()
 	}
 	ev, _ := json.Marshal(first)
 	run.emit(ev)
@@ -1047,6 +1116,7 @@ func (h *Hub) chat(ctx context.Context, lc *link.Conn, inst string, req ChatRequ
 		} else if newSession && memID != res.SessionID {
 			h.forgetConnector(inst, memID)
 		}
+		h.tagMachine(res.SessionID, req.home)
 		if newSession {
 			h.settleMemory(inst, res.SessionID, initial)
 		}

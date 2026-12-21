@@ -88,6 +88,7 @@ button.files-button { flex: none; padding: 3px 8px; font-size: 12px; }
 .files-tags .created { color: var(--ok); }
 .files-tags .modified { color: var(--accent); }
 .files-tags .deleted { color: var(--bad); }
+.files-tags .shared { color: var(--warn); }
 .files-editor { flex: 1; min-height: 0; }
 .files-editor .cm-editor { height: 100%; font-size: 13px; }
 .files-editor .cm-scroller { overflow: auto; font-family: Consolas, monospace; }

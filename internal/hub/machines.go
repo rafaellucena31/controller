@@ -270,6 +270,20 @@ func (ms *machineSet) remove(k machineKey, lc *link.Conn) (last bool) {
 }
 
 // link devolve a ligação viva mais recente da máquina, ou nil.
+// keyOf diz de que máquina é a ligação lc, se ela ainda estiver na lista.
+func (ms *machineSet) keyOf(lc *link.Conn) (machineKey, bool) {
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	for k, list := range ms.online {
+		for _, c := range list {
+			if c == lc {
+				return k, true
+			}
+		}
+	}
+	return machineKey{}, false
+}
+
 func (ms *machineSet) link(k machineKey) *link.Conn {
 	ms.mu.Lock()
 	defer ms.mu.Unlock()

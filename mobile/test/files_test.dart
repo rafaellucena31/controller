@@ -128,6 +128,53 @@ void main() {
     expect(find.text('Ficheiros'), findsOneWidget);
   });
 
+  test('partilhado (share_file) é um estado próprio; uma ação desconhecida conta como alterado', () {
+    final shared = ConversationFile.fromJson({'path': r'C:\Users\r\Downloads\evidencia.pdf', 'action': 'shared', 'count': 1});
+    expect(shared.action, 'shared');
+    expect(shared.state, 'shared');
+    expect(ConversationFile.fromJson({'path': 'a.txt', 'action': 'outra'}).action, 'modified');
+    expect(countFiles([shared], 'shared'), 1);
+    expect(countFiles([shared], 'modified'), 0);
+  });
+
+  testWidgets('um ficheiro partilhado aparece como «partilhado», com o seu filtro', (tester) async {
+    setSurface(tester, tablet);
+    final hub = demoHub()
+      ..on('session.files', (p, _) => p['session'] == 's1'
+          ? [
+              ..._files(),
+              {
+                'path': r'C:\Users\rafael.lucena\Downloads\Story-266608-evidencia.pdf',
+                'machine': 'compilot',
+                'host': 'EUPTFWW069',
+                'action': 'shared',
+                'first': _ago(const Duration(minutes: 2)),
+                'last': _ago(const Duration(minutes: 2)),
+                'count': 1,
+                'engine': 'agent',
+              },
+            ]
+          : <Json>[]);
+    hub.on('hub.info', (p, _) => {'version': 't', 'features': <String>['attach.watch', 'machines']});
+    final app = (await tester.runAsync(() => openApp(hub)))!;
+    final chat = app.chats.forSession(app.session('s1')!);
+    await tester.pumpWidget(host(app, Scaffold(body: ChatView(chat: chat, onOpen: (_) {}, onClose: () {}))));
+    await settle(tester);
+
+    await tester.tap(find.byTooltip('Ficheiros alterados nesta conversa'));
+    await settle(tester);
+    expect(find.text('Story-266608-evidencia.pdf'), findsOneWidget);
+    expect(find.text('partilhado'), findsOneWidget);
+    expect(find.byIcon(Icons.ios_share), findsOneWidget);
+    expect(find.text('Todos (4)'), findsOneWidget);
+
+    await tester.tap(find.text('Partilhados (1)'));
+    await settle(tester);
+    expect(find.text('Story-266608-evidencia.pdf'), findsOneWidget);
+    expect(find.text('InvoiceList.vue'), findsNothing);
+    expect(find.text('InvoiceList.spec.ts'), findsNothing);
+  });
+
   testWidgets('o cabeçalho mostra quantos ficheiros; a folha lista-os, filtra e copia o caminho', (tester) async {
     setSurface(tester, tablet);
     tester.view.padding = const FakeViewPadding(bottom: 96); // 48 lógicos: a barra do sistema

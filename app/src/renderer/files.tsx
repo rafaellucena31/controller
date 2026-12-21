@@ -7,7 +7,7 @@ import { fmtSize } from './chat';
 import './files.css';
 
 const api = window.compilot;
-const action = { created: 'criado', modified: 'alterado', deleted: 'apagado' };
+const action = { created: 'criado', modified: 'alterado', deleted: 'apagado', shared: 'partilhado' };
 const kind = { binary: 'binário', missing: 'já não existe', large: 'excede 2 MiB', unavailable: 'indisponível', text: '' };
 const discard = 'Há alterações por guardar. Queres descartá-las?';
 const errorText = (e: unknown) => e instanceof Error ? e.message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '') : String(e);
@@ -79,7 +79,7 @@ function FileRow({ file, session, selected, select, refresh }: {
         {info?.size != null && <span>{info.size < 1024 ? info.size + ' B' : fmtSize(info.size)}</span>}
       </span>
       <small title={'Primeira alteração em ' + new Date(file.first).toLocaleString('pt-PT')}>
-        {new Date(file.last).toLocaleString('pt-PT', { dateStyle: 'short', timeStyle: 'short' })} · {file.engine === 'agent' ? 'Agente' : file.engine === 'claude' ? 'Claude' : 'Codex'} · {file.count}×
+        {new Date(file.last).toLocaleString('pt-PT', { dateStyle: 'short', timeStyle: 'short' })} · {file.engine === 'agent' ? 'Agente' : file.engine === 'claude' ? 'Claude' : 'Codex'}{file.action !== 'shared' && <> · {file.count}×</>}
       </small>
     </button>
     {(info?.repo || file.local) && <div className="files-repo">
@@ -188,7 +188,7 @@ export function FilesPanel({ session, connected, active, locked, close }: Props 
     <div className="files-body">
       <aside>
         <div className="files-filters">
-          {Object.entries({ all: 'Todos', created: 'Criados', modified: 'Alterados' }).map(([id, name]) =>
+          {Object.entries({ all: 'Todos', created: 'Criados', modified: 'Alterados', shared: 'Partilhados' }).map(([id, name]) =>
             <button key={id} aria-pressed={filter === id} onClick={() => setFilter(id)}>{name}</button>)}
         </div>
         <div className="files-list">

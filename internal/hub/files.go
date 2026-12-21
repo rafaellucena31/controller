@@ -241,6 +241,17 @@ func (l *fileLog) add(path, action, engine, host string, remote bool, at time.Ti
 	if f.Count == 0 {
 		f = conversationFile{Path: path, Machine: machine, Instance: inst, Host: host, First: at}
 	}
+	switch {
+	case action == "shared" && f.Count > 0:
+		// Partilhar (share_file) não muda o ficheiro: fica como estava, e
+		// só sobe para o topo da lista.
+		f.Last = at
+		l.entries[key] = f
+		return
+	case f.Action == "shared":
+		// Até aqui só tinha sido partilhado: esta é a primeira mudança.
+		f.Count = 0
+	}
 	// Uma edição posterior não tira o ficheiro do filtro «Criados».
 	if action != "modified" || f.Action != "created" {
 		f.Action = action

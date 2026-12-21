@@ -928,6 +928,8 @@ func agentTools(ctx context.Context, lc *link.Conn, scope string, copies bool) (
 	if err != nil {
 		return nil, nil
 	}
+	// share_file vem antes de se tirarem as cópias: só usa a máquina remota.
+	out = withShare(out)
 	if !copies {
 		out = dropCopyTools(out)
 	}

@@ -512,7 +512,8 @@ class ConversationFile {
   /// O nome dessa máquina na rede.
   final String host;
 
-  /// created | modified | deleted
+  /// created | modified | deleted | shared (só posto na lista, com share_file,
+  /// para se abrir: a conversa não lhe mexeu)
   final String action;
   final DateTime? first;
   final DateTime? last;
@@ -569,7 +570,7 @@ class ConversationFile {
         path: str(j['path']),
         machine: str(j['machine']),
         host: str(j['host']),
-        action: const ['created', 'deleted'].contains(j['action']) ? j['action'] as String : 'modified',
+        action: const ['created', 'deleted', 'shared'].contains(j['action']) ? j['action'] as String : 'modified',
         first: parseTime(j['first']),
         last: parseTime(j['last']),
         count: intOf(j['count']),

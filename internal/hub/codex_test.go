@@ -25,6 +25,11 @@ const envFakeCodex = "COMPILOT_FAKE_CODEX"
 // envFakeCodexReply, se existir, é a resposta final do Codex de teste.
 const envFakeCodexReply = "COMPILOT_FAKE_CODEX_REPLY"
 
+// envFakeCodexImage é a imagem que o Codex de teste «gera» (ver «gerar imagem»).
+const envFakeCodexImage = "COMPILOT_FAKE_CODEX_IMAGE"
+
+const fakeImageThread = "0199aaaa-bbbb-7ccc-8ddd-eeeeeeeeeeee"
+
 func fakeCodex(out string) {
 	if len(os.Args) > 1 && os.Args[1] == "--version" {
 		fmt.Println("codex-cli 9.9.9")
@@ -67,6 +72,18 @@ func fakeCodex(out string) {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
+	}
+	if strings.HasSuffix(string(prompt), "gerar imagem") {
+		// Como o image_gen do Codex: grava a imagem na pasta da conversa e
+		// nenhum evento a traz.
+		data, _ := os.ReadFile(os.Getenv(envFakeCodexImage))
+		dir := filepath.Join(os.Getenv("CODEX_HOME"), "generated_images", fakeImageThread)
+		os.MkdirAll(dir, 0o700)
+		os.WriteFile(filepath.Join(dir, "exec-0788fec7.png"), data, 0o600)
+		fmt.Println(`{"type":"thread.started","thread_id":"` + fakeImageThread + `"}`)
+		fmt.Println(`{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"Está feita.","phase":"final_answer"}}`)
+		fmt.Println(`{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}`)
+		return
 	}
 	if strings.HasSuffix(string(prompt), "mostrar imagem remota") {
 		if err := fakeCodexRemote(`{"name":"show_image","arguments":{"path":"logo.png"}}`); err != nil {

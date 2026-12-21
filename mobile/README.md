@@ -15,7 +15,7 @@ Flutter (Dart)  ──ws local──►  núcleo Go (dentro da app)  ──Noise
 | Ligação | Vários perfis; modo **Auto** (tenta o hub na rede local e, se não o alcançar, vai pelo relay), só rede local ou só relay; password só no cofre do sistema e só se pedires; religar sozinha, e os pedidos apanhados por uma queda continuam sozinhos |
 | Máquinas | Os computadores ligados ao hub, com nome e estado; as conversas aparecem separadas por máquina; os pedidos usam os ficheiros dela enquanto estiver online |
 | Conversas | Projetos, conversas, resposta a transmitir, ferramentas e agentes, anexos, fila, mensagens a meio do pedido, parar, bifurcar |
-| Ficheiros | Os ficheiros que a conversa criou, alterou ou apagou, com filtro; os que entretanto deixaram de existir vêm riscados como apagados (há um filtro para os esconder) e os das pastas de temporários ficam num grupo fechado; tocar num abre o conteúdo, lido pelo hub na máquina onde ele está; um PDF ou um Excel abrem-se noutra app |
+| Ficheiros | Os ficheiros que a conversa criou, alterou ou apagou, com filtro, e os que o modelo pôs na lista com `share_file` (o que um script baixou ou gerou, ou um que se quer só abrir: «partilhado»); os que entretanto deixaram de existir vêm riscados como apagados (há um filtro para os esconder) e os das pastas de temporários ficam num grupo fechado; tocar num abre o conteúdo, lido pelo hub na máquina onde ele está; um PDF ou um Excel abrem-se noutra app |
 | Opções | Modo (bypass, só leitura, plan), motor (Claude ou Codex), modelo e esforço |
 | Uso | Limites das contas e tamanho da conversa |
 | Controlo remoto | Ligar e desligar, abrir no claude.ai, acompanhar o que lá se escreve |

@@ -252,7 +252,8 @@ export interface ConversationFile {
   machine: 'hub' | 'compilot';
   host: string;
   instance?: string;
-  action: 'created' | 'modified' | 'deleted';
+  // shared: só posto na lista (share_file), para se abrir; a conversa não lhe mexeu.
+  action: 'created' | 'modified' | 'deleted' | 'shared';
   first: string;
   last: string;
   count: number;

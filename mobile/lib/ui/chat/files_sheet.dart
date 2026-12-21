@@ -27,7 +27,7 @@ import '../common.dart';
 import '../theme.dart';
 import 'file_view.dart';
 
-const _actionLabel = {'created': 'criado', 'modified': 'alterado', 'deleted': 'apagado'};
+const _actionLabel = {'created': 'criado', 'modified': 'alterado', 'deleted': 'apagado', 'shared': 'partilhado'};
 
 /// Quantos ficheiros de cada tipo, para o resumo e para os filtros. Um que já
 /// não existe conta como apagado.
@@ -162,6 +162,7 @@ class _FilesSheetState extends State<_FilesSheet> {
                     ('all', 'Todos'),
                     ('created', 'Criados'),
                     ('modified', 'Alterados'),
+                    ('shared', 'Partilhados'),
                     ('deleted', 'Apagados'),
                   ])
                     if (f.$1 == 'all' || countFiles(all, f.$1) > 0)
@@ -251,6 +252,7 @@ class _FileRow extends StatelessWidget {
     final (icon, color) = switch (file.state) {
       'created' => (Icons.add_circle_outline, p.ok),
       'deleted' => (Icons.remove_circle_outline, p.bad),
+      'shared' => (Icons.ios_share, p.warn),
       _ => (Icons.edit_outlined, p.accent),
     };
     final detail = [

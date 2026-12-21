@@ -126,6 +126,15 @@ app ◄── {kind: text|binary|missing, data, eof, encoding, max, from} ──
   (`ACTION_VIEW`; sem app para o tipo, `ACTION_SEND`). O canal nativo é
   `compilot/device` (`lib/core/device.dart`, `MainActivity.kt`).
 
+### Ficheiros que um comando criou
+
+O que um script grava (`run_command`) não entra sozinho na lista: o hub só vê o
+comando. O modelo põe-no lá com `share_file {path, action}`, que o hub executa
+com o `transfer.stat` das cópias (o COMPILOT das máquinas não mudou). `action`
+é `created`, `modified` ou `shared`; este último aparece como «partilhado», com
+o filtro «Partilhados», e não muda um ficheiro que já estava como criado ou
+alterado.
+
 ### Imagens na conversa
 
 O modelo mostra uma imagem com as ferramentas `show_image` e `screenshot` da
@@ -137,6 +146,9 @@ app ── image.get {id, offset} ──► hub ──► {id, offset, size, dat
 app ── session.history ──► mensagens com "images" (as mostradas antes de cada resposta)
 ```
 
+- **As que o Codex gera** (`image_gen`) ficam no hub, em
+  `CODEX_HOME/generated_images/<conversa>/`, sem evento: o hub vai lá buscá-las
+  durante o pedido e no fim, e manda o mesmo `compilot_image`. A app não mudou.
 - **O evento só traz a ficha**, nunca os bytes: a conversa não pesa mais por
   ter imagens, e um pedido retomado repete os eventos sem repetir downloads.
   `ChatModel` junta um `ImagePart` à resposta em curso, uma vez por id.

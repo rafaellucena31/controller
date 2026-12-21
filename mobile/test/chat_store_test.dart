@@ -39,6 +39,9 @@ void main() {
     expect(chat.msgs.map((m) => '${m.role}:${m.text}'), ['user:diz olá', 'assistant:Olá mundo']);
     expect(chat.msgs.last.streaming, false);
     expect(chat.title, 'diz olá');
+    // Uma conversa nova não tem nada antes: o histórico não se pede, nem agora nem ao reabrir.
+    expect(chat.historyRead, true);
+    expect(hub.sent('session.history'), isEmpty);
   });
 
   test('erro do pedido fica por baixo da resposta', () async {
@@ -185,6 +188,108 @@ void main() {
     expect(chat.busy, false);
     expect(chat.msgs.last.text, 'um dois');
     expect(chat.msgs.last.error, '');
+  });
+
+  test('o histórico pedido antes de o pedido de outro lado aparecer não entra a dobrar', () async {
+    final hub = FakeHub();
+    var running = false;
+    hub.on('session.list', (p, _) => [
+          {
+            'id': 's9',
+            'project': 'p1',
+            'title': 'do PC',
+            if (running) 'running': {'turn': 't9', 'prompt': 'trabalho do PC', 'by': ''}
+          }
+        ]);
+    // O primeiro pedido do histórico fica pendurado; os seguintes respondem logo.
+    final slow = Completer<dynamic>();
+    final old = [
+      {'role': 'user', 'text': 'antigo'},
+      {'role': 'assistant', 'text': 'resposta antiga'}
+    ];
+    var asked = 0;
+    hub.on('session.history', (p, _) => asked++ == 0 ? slow.future : old);
+    hub.on('chat.attach', (p, emit) {
+      emit(delta('parte 1'));
+      return Completer<dynamic>().future;
+    });
+    final app = await openApp(hub);
+    final chat = app.chats.forSession(app.session('s9')!);
+    await app.chats.show(chat);
+    await pump(10);
+    expect(chat.loadingHistory, true);
+
+    // Entretanto o PC começa um pedido: a app acompanha-o e lê ela o histórico.
+    running = true;
+    await app.refreshSessions('p1');
+    await pump(10);
+    expect(chat.busy, true);
+    expect(chat.msgs.map((m) => m.text), ['antigo', 'resposta antiga', 'trabalho do PC', 'parte 1']);
+
+    // O histórico pendurado chega agora: já está no ecrã, não entra outra vez.
+    slow.complete(old);
+    await pump(10);
+    expect(chat.msgs.map((m) => m.text), ['antigo', 'resposta antiga', 'trabalho do PC', 'parte 1']);
+    expect(chat.loadingHistory, false);
+  });
+
+  test('o histórico falha ao apanhar um pedido de outro lado: recarregar põe o que faltava por cima', () async {
+    final hub = FakeHub();
+    hub.on('session.list', (p, _) => [
+          {
+            'id': 's9',
+            'project': 'p1',
+            'title': 'do PC',
+            'running': {'turn': 't9', 'prompt': 'trabalho do PC', 'by': ''}
+          }
+        ]);
+    var fail = true;
+    hub.on('session.history', (p, _) {
+      if (fail) throw AgentException('sem rede');
+      return [
+        {'role': 'user', 'text': 'antigo'},
+        {'role': 'assistant', 'text': 'resposta antiga'}
+      ];
+    });
+    hub.on('chat.attach', (p, emit) {
+      emit(delta('parte 1'));
+      return Completer<dynamic>().future;
+    });
+    final app = await openApp(hub);
+    final chat = app.chats.forSession(app.session('s9')!);
+    await app.chats.show(chat);
+    await pump(10);
+    expect(chat.msgs.map((m) => m.text), ['trabalho do PC', 'parte 1']);
+    expect(chat.historyRead, false);
+
+    fail = false;
+    chat.historyLoaded = false; // o que «Recarregar» faz
+    await app.chats.loadHistory(chat);
+    expect(chat.msgs.map((m) => m.text), ['antigo', 'resposta antiga', 'trabalho do PC', 'parte 1']);
+    expect(chat.busy, true);
+  });
+
+  test('recarregar com a conversa parada vai buscar o histórico outra vez', () async {
+    final hub = FakeHub();
+    hub.on('session.list', (p, _) => [
+          {'id': 's9', 'project': 'p1', 'title': 'x'}
+        ]);
+    var text = 'primeira versão';
+    hub.on('session.history', (p, _) => [
+          {'role': 'user', 'text': 'pergunta'},
+          {'role': 'assistant', 'text': text}
+        ]);
+    final app = await openApp(hub);
+    final chat = app.chats.forSession(app.session('s9')!);
+    await app.chats.show(chat);
+    await pump(10);
+    expect(chat.msgs.last.text, 'primeira versão');
+    expect(chat.historyRead, true);
+    // Outro dispositivo fez entretanto um pedido que a app não viu.
+    text = 'segunda versão';
+    chat.historyLoaded = false;
+    await app.chats.loadHistory(chat);
+    expect(chat.msgs.map((m) => m.text), ['pergunta', 'segunda versão']);
   });
 
   test('pedido a correr feito noutro lado: acompanha com watch desde o início', () async {

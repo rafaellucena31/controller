@@ -163,11 +163,10 @@ app ── screen.stop  {session}
 - **O que se escreve pode ser uma password**: a caixa não tem correção nem
   sugestões, há um olho para a esconder, e o texto não entra em registo
   nenhum (nem na app, nem no hub, nem na máquina).
-- **Em segundo plano a sessão para** e o aviso sai da máquina; ao voltar
-  recomeça. Um erro (a máquina parou a partilha, a opção foi desligada) fica
+- **Em segundo plano a sessão para**; ao voltar recomeça. Um erro (a máquina parou a partilha, a opção foi desligada) fica
   à vista com «Tentar outra vez»: a app não insiste sozinha.
 - Do lado da máquina: `internal/screen` (captura GDI com o cursor, plano do
-  `SendInput`), `internal/agent/screen.go` (a sessão, o aviso, os fins) e
+  `SendInput`), `internal/agent/screen.go` (a sessão e os fins; sem aviso no ecrã) e
   `internal/hub/screen.go` (o encaminhamento e as recusas).
 
 ### Duas máquinas ao mesmo tempo
@@ -192,6 +191,36 @@ machine.watch {all} ──► busy por máquina ──► desceu numa que não e
   instâncias que aceitaram ser vistas. A conta fica na app de uma instância
   para a outra, e é a descida que dá o aviso. Um pedido feito na própria app
   já dá o seu aviso (com o nome da conversa), e esse não se repete.
+
+### Respostas por ver
+
+```
+_endTurn (pedido que a app acompanha) ─┐
+session.list: corria e já não corre ───┴─► no ecrã, com a app à frente? ─ não ─► perfil.unseen
+show(conversa) / a app volta à frente com ela aberta ─────────────────────────► sai de unseen
+```
+
+- **Duas listas no perfil** (`Profile.unseen` e `Profile.awaiting`, em
+  `chat_store.dart`): as conversas com resposta por ver e as que se viu a
+  correr. A segunda é o que deixa dar pela resposta de um pedido de outro
+  dispositivo, ou de um que acabou com a app fechada.
+- **«Vista» é no ecrã e com a app à frente** (`ChatStore.foreground`, que o
+  `main.dart` acerta com o ciclo de vida): um tablet com o ecrã desligado e a
+  conversa aberta não viu nada.
+- **O ponto sobe** pela conta: `unseenIn(projeto)` para o cabeçalho e a folha
+  dos projetos, `unseenCount` para a área «Conversas». Contam as conversas da
+  máquina à vista, as mesmas que a lista mostra.
+- Um pedido que passa para outro lado (o controlo remoto, outro dispositivo)
+  não acabou: só marca quando a lista disser que já não corre.
+
+### A área «Remote»
+
+- Lista `AppState.desktops` (as desta instância primeiro), com o estado e
+  «Abrir». `remoteBlocked` diz porque é que uma não se abre.
+- **O hub só passa o ecrã dentro da instância da máquina.** Abrir uma de
+  outra instância faz primeiro `selectMachine` (a app muda para lá), espera
+  que a lista das máquinas chegue pela ligação nova, e limpa `reopen`: quem
+  veio abrir o ecrã não quer a conversa que lá estava aberta por cima dele.
 
 ## Rede local primeiro, relay depois
 
@@ -291,8 +320,8 @@ O núcleo corre sem ferramentas (`tools.New(nil, nil)`), como o `--serve` sem
 | `internal/hub/machines.go` | As máquinas no hub: presença, lista, bilhetes e as ferramentas de um pedido «a partir de» uma máquina. |
 | `internal/agent/machine.go` | O lado do computador: o que partilha e os bilhetes que dá. |
 | `internal/screen/` | O ecrã de uma máquina: captura (JPEG, só quando muda) e rato/teclado (`SendInput`). Windows. |
-| `internal/agent/screen.go`, `internal/hub/screen.go` | A sessão de ecrã na máquina (opção, aviso, fins) e o encaminhamento no hub. |
-| `mobile/lib/ui/screen/` | `screen_page.dart` (a página) e `screen_view.dart` (as contas: encaixe, pontos, fila de eventos). |
+| `internal/agent/screen.go`, `internal/hub/screen.go` | A sessão de ecrã na máquina (opção, fins) e o encaminhamento no hub. |
+| `mobile/lib/ui/screen/` | `remote_screen.dart` (a área «Remote»: máquinas, estado, «Abrir»), `screen_page.dart` (a página) e `screen_view.dart` (as contas: encaixe, pontos, fila de eventos). |
 | `mobile/lib/core/` | `native.dart` (FFI), `agent_client.dart` (protocolo), `core_session.dart`. |
 | `mobile/lib/api/` | `hub_api.dart` e `memory_api.dart`: os métodos do hub com tipos. |
 | `mobile/lib/state/` | `app_state.dart` (ligação, projetos, conversas), `chat_store.dart` (pedidos, fila, retoma), `settings.dart`. |

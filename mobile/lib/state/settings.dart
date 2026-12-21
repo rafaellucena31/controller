@@ -88,6 +88,12 @@ class Profile {
   /// em duas empresas volta à conversa que tinha aberta em cada uma.
   final Map<String, Place> places;
 
+  /// Conversas com uma resposta que ainda não se viu neste dispositivo, e as
+  /// que se viu a correr (para dar por elas quando acabarem, mesmo que a app
+  /// tenha estado fechada entretanto).
+  final Set<String> unseen;
+  final Set<String> awaiting;
+
   /// Guardar a password e o token no cofre do dispositivo.
   bool remember;
 
@@ -105,8 +111,12 @@ class Profile {
     this.prevMachine = '',
     this.prevInstance = '',
     Map<String, Place>? places,
+    Set<String>? unseen,
+    Set<String>? awaiting,
     this.remember = false,
-  }) : places = places ?? {};
+  })  : places = places ?? {},
+        unseen = unseen ?? {},
+        awaiting = awaiting ?? {};
 
   static String placeKey(String instance, String machine) => '$instance|$machine';
 
@@ -136,6 +146,8 @@ class Profile {
             for (final e in (j['places'] as Map).entries)
               if (e.value is Map) '${e.key}': Place.fromJson(asJson(e.value)),
         },
+        unseen: {if (j['unseen'] is List) ...(j['unseen'] as List).whereType<String>()},
+        awaiting: {if (j['awaiting'] is List) ...(j['awaiting'] as List).whereType<String>()},
         remember: j['remember'] == true,
       );
 
@@ -153,6 +165,8 @@ class Profile {
         if (prevMachine.isNotEmpty) 'prev_machine': prevMachine,
         if (prevMachine.isNotEmpty) 'prev_instance': prevInstance,
         if (places.isNotEmpty) 'places': {for (final e in places.entries) e.key: e.value.toJson()},
+        if (unseen.isNotEmpty) 'unseen': unseen.toList(),
+        if (awaiting.isNotEmpty) 'awaiting': awaiting.toList(),
         'remember': remember,
       };
 

@@ -1,5 +1,5 @@
-// A moldura da app depois de ligada: as quatro áreas (Conversas, Memória,
-// Coworking, Definições) e a faixa do estado da ligação.
+// A moldura da app depois de ligada: as cinco áreas (Conversas, Memória,
+// Coworking, Remote, Definições) e a faixa do estado da ligação.
 //
 //   telemóvel (< 720)            tablet (>= 720)
 //   ┌──────────────┐             ┌────┬─────────┬──────────────┐
@@ -28,6 +28,7 @@ import '../state/chat_store.dart';
 import 'chat/chat_view.dart';
 import 'common.dart';
 import 'conversations.dart';
+import 'screen/remote_screen.dart';
 import 'cowork/cowork_screen.dart';
 import 'memory/memory_screen.dart';
 import 'settings/settings_screen.dart';
@@ -212,14 +213,23 @@ class _ShellState extends State<Shell> {
     if (app.connected) app.notePlace(_chat == null || _chat!.isNew ? '' : _chat!.key);
 
     final guests = app.cowork?.shares.fold<int>(0, (n, s) => n + s.guests.length) ?? 0;
+    final palette = Palette.of(context);
+    // A conta das conversas é verde: são respostas por ver, não coisas por fazer.
     final dests = [
-      (Icons.forum_outlined, Icons.forum, 'Conversas', 0),
-      (Icons.psychology_alt_outlined, Icons.psychology_alt, 'Memória', app.pendingReviews),
-      (Icons.groups_outlined, Icons.groups, 'Coworking', guests),
-      (Icons.settings_outlined, Icons.settings, 'Definições', 0),
+      (Icons.forum_outlined, Icons.forum, 'Conversas', app.chats.unseenCount, palette.ok),
+      (Icons.psychology_alt_outlined, Icons.psychology_alt, 'Memória', app.pendingReviews, null),
+      (Icons.groups_outlined, Icons.groups, 'Coworking', guests, null),
+      (Icons.desktop_windows_outlined, Icons.desktop_windows, 'Remote', 0, null),
+      (Icons.settings_outlined, Icons.settings, 'Definições', 0, null),
     ];
 
-    Widget icon(IconData i, int badge) => badge > 0 ? Badge(label: Text('$badge'), child: Icon(i)) : Icon(i);
+    Widget icon(IconData i, int badge, Color? color) => badge > 0
+        ? Badge(
+            label: Text('$badge'),
+            backgroundColor: color,
+            textColor: color == null ? null : Colors.white,
+            child: Icon(i))
+        : Icon(i);
 
     // A lista só se esconde com uma conversa aberta.
     final listHidden = wide && _chat != null && app.settings.listHidden;
@@ -251,10 +261,10 @@ class _ShellState extends State<Shell> {
           : ConversationList(selected: null, onOpen: _open),
       1 => const MemoryScreen(),
       2 => const CoworkScreen(),
+      3 => const RemoteScreen(),
       _ => const SettingsScreen(),
     };
 
-    final palette = Palette.of(context);
     // A zona da barra de estado fica da cor do cabeçalho da aba: só as
     // conversas têm um cabeçalho em painel.
     final top = _tab == 0 ? palette.panel : palette.bg;
@@ -277,7 +287,7 @@ class _ShellState extends State<Shell> {
               destinations: [
                 for (final d in dests)
                   NavigationRailDestination(
-                      icon: icon(d.$1, d.$4), selectedIcon: icon(d.$2, d.$4), label: Text(d.$3)),
+                      icon: icon(d.$1, d.$4, d.$5), selectedIcon: icon(d.$2, d.$4, d.$5), label: Text(d.$3)),
               ],
             ),
           ),
@@ -299,7 +309,7 @@ class _ShellState extends State<Shell> {
         onDestinationSelected: (i) => setState(() => _tab = i),
         destinations: [
           for (final d in dests)
-            NavigationDestination(icon: icon(d.$1, d.$4), selectedIcon: icon(d.$2, d.$4), label: d.$3),
+            NavigationDestination(icon: icon(d.$1, d.$4, d.$5), selectedIcon: icon(d.$2, d.$4, d.$5), label: d.$3),
         ],
       ),
     );

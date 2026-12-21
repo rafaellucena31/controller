@@ -111,6 +111,10 @@ class Chat extends ChangeNotifier {
   List<String>? memoryFrom;
 
   bool historyLoaded = false;
+
+  /// O histórico do hub já entrou no ecrã (um pedido feito antes de ele
+  /// chegar marca [historyLoaded] sem o ter lido).
+  bool historyRead = false;
   bool loadingHistory = false;
   String historyError = '';
 
@@ -201,6 +205,72 @@ class ChatStore {
   /// Chamado quando um pedido acaba (para avisar o utilizador).
   void Function(Chat chat, bool ok)? onTurnDone;
 
+  // --- respostas por ver ---
+  //
+  //   pedido acaba ──► a conversa está no ecrã, com a app à frente? ──► vista
+  //                                        │ não
+  //                                        ▼
+  //                    fica «por ver» (ponto verde) até a conversa se abrir
+  //
+  // Vale também para um pedido que outro dispositivo fez: a app viu a conversa
+  // «a correr» na lista e, quando deixa de estar, a resposta está por ver.
+
+  final Set<String> _unseenHere = {};
+  final Set<String> _awaitingHere = {};
+  Set<String> get _unseen => app.profile?.unseen ?? _unseenHere;
+  Set<String> get _awaiting => app.profile?.awaiting ?? _awaitingHere;
+
+  /// Quantas conversas se guardam no máximo (as apagadas noutro dispositivo
+  /// nunca se chegam a abrir).
+  static const unseenCap = 300;
+
+  bool _foreground = true;
+
+  /// A app está à frente, com o ecrã ligado: só assim a resposta que chega à
+  /// conversa aberta conta como vista.
+  bool get foreground => _foreground;
+  set foreground(bool v) {
+    if (_foreground == v) return;
+    _foreground = v;
+    if (v) {
+      for (final c in _shown.toList()) {
+        _see(c.key);
+      }
+    }
+  }
+
+  /// A conversa tem uma resposta que ainda não se viu.
+  bool isUnseen(String key) => _unseen.contains(key);
+
+  /// Quantas conversas de um projeto (as da máquina à vista) têm resposta por ver.
+  int unseenIn(String project) => app.sessionsOf(project).where((s) => _unseen.contains(s.id)).length;
+
+  /// O mesmo, em todos os projetos.
+  int get unseenCount => app.projects.fold(0, (n, p) => n + unseenIn(p.id));
+
+  void _saveSeen() => unawaited(app.settings.save().catchError((_) {}));
+
+  /// A conversa foi aberta: a resposta dela está vista.
+  void _see(String key) {
+    if (!_unseen.remove(key)) return;
+    _saveSeen();
+    app.touch();
+  }
+
+  /// O pedido da conversa [key] acabou. Devolve se alguma coisa mudou.
+  bool _answered(String key, Chat? chat) {
+    var changed = _awaiting.remove(key);
+    final seen = chat != null && _shown.contains(chat) && _foreground;
+    if (!seen && _unseen.add(key)) {
+      changed = true;
+      while (_unseen.length > unseenCap) {
+        _unseen.remove(_unseen.first);
+      }
+    }
+    if (changed) _saveSeen();
+    return changed;
+  }
+
   HubApi get _api {
     final a = app.api;
     if (a == null) throw AgentException(AgentException.noCore);
@@ -258,6 +328,8 @@ class ChatStore {
   void drop(String key) {
     final c = _chats.remove(key);
     if (c != null) _shown.remove(c);
+    final a = _unseen.remove(key), b = _awaiting.remove(key);
+    if (a || b) _saveSeen();
   }
 
   void dropProject(String project) {
@@ -271,6 +343,7 @@ class ChatStore {
   /// pedido a correr ou o controlo remoto ligado, passa a acompanhá-lo.
   Future<void> show(Chat chat) async {
     _shown.add(chat);
+    if (_foreground) _see(chat.key);
     await _sync(chat);
     // A lista de conversas pode ter até 20 s: ao abrir, pergunta-se de novo ao
     // hub, para apanhar já um pedido que outro dispositivo acabou de começar.
@@ -303,15 +376,26 @@ class ChatStore {
   }
 
   Future<void> loadHistory(Chat chat) async {
-    if (chat.isNew || chat.active || chat.loadingHistory) return;
+    if (chat.isNew || chat.loadingHistory) return;
+    // Com um pedido a correr, o que está no ecrã fica; só falta o que veio
+    // antes, se ainda não foi lido.
+    if (chat.active && chat.historyRead) return;
     chat.loadingHistory = true;
     chat.touch();
     try {
       final list = await _api.history(chat.key);
-      if (chat.active) return; // entretanto começou um pedido: fica o que está no ecrã
-      chat.msgs
-        ..clear()
-        ..addAll(list.where((m) => m.text.trim().isNotEmpty).map(fromHistory));
+      final hist = list.where((m) => m.text.trim().isNotEmpty).map(fromHistory).toList();
+      if (chat.active) {
+        // Entretanto começou um pedido, ou já corria um no controlo remoto
+        // quando a conversa se abriu: o que está no ecrã fica, e as
+        // mensagens anteriores entram por cima dele.
+        if (!chat.historyRead) chat.msgs.insertAll(0, earlierThan(hist, chat));
+      } else {
+        chat.msgs
+          ..clear()
+          ..addAll(hist);
+      }
+      chat.historyRead = true;
       chat.historyLoaded = true;
       chat.historyError = '';
     } catch (e) {
@@ -320,6 +404,20 @@ class ChatStore {
       chat.loadingHistory = false;
       chat.touch();
     }
+  }
+
+  /// Do histórico que o hub deu, o que é anterior ao que já está no ecrã de
+  /// uma conversa com um pedido a correr. Num pedido do controlo remoto
+  /// escrito enquanto o histórico vinha a caminho, o hub pode já o ter
+  /// incluído: se a última pergunta do histórico é a que está no ecrã, o
+  /// histórico acaba antes dela.
+  @visibleForTesting
+  static List<ChatMsg> earlierThan(List<ChatMsg> hist, Chat chat) {
+    if (!chat.remoteTurn) return hist;
+    final asked = chat.msgs.where((m) => m.isUser).firstOrNull;
+    if (asked == null) return hist;
+    final last = hist.lastIndexWhere((m) => m.isUser);
+    return last >= 0 && hist[last].text == asked.text ? hist.sublist(0, last) : hist;
   }
 
   Future<void> refreshUsage(Chat chat) async {
@@ -411,6 +509,18 @@ class ChatStore {
   }
 
   void onSessions(String project, List<Session> list) {
+    var marks = false;
+    for (final s in list) {
+      final c = _chats[s.id];
+      // Viu-se a correr; quando deixar de estar, a resposta está por ver. O
+      // fim de um pedido que a app acompanha é dado por [_endTurn].
+      if (s.running != null) {
+        if (_awaiting.add(s.id)) _saveSeen();
+      } else if (!(c?.busy ?? false) && _awaiting.contains(s.id)) {
+        marks = _answered(s.id, c) || marks;
+      }
+    }
+    if (marks) app.touch();
     for (final s in list) {
       final c = _chats[s.id];
       if (c == null) continue;
@@ -551,6 +661,7 @@ class ChatStore {
         ? chat.engine
         : (q.options.engine == 'codex' && app.codex != null ? 'codex' : 'claude');
     chat.engine = engine;
+    if (chat.isNew) chat.historyRead = true; // uma conversa nova não tem nada antes
     chat.msgs
       ..add(ChatMsg.user(q.prompt, atts: q.atts, by: q.auto ? autoBy : ''))
       ..add(ChatMsg.reply());
@@ -649,6 +760,8 @@ class ChatStore {
       ..canInject = false
       .._ownInjects = 0;
     chat.agents.settle(keepBackground: chat.remoteUrl.isNotEmpty);
+    // Um pedido que passou para outro lado (notify a falso) ainda não acabou.
+    if (notify && !chat.isNew) _answered(chat.key, chat);
     chat.touch();
     app.touch();
     if (notify) onTurnDone?.call(chat, ok);
@@ -766,6 +879,7 @@ class ChatStore {
       ..clear()
       ..addAll(hist.where((m) => m.text.trim().isNotEmpty).map(fromHistory));
     chat.historyLoaded = true;
+    chat.historyRead = true;
     // Uma bifurcação que não acabou continua sem conversa própria.
     if (!(chat.isNew && chat.forkOf.isNotEmpty && sid == chat.forkOf)) _rekey(chat, sid);
     chat.touch();
@@ -926,8 +1040,10 @@ class ChatStore {
     var ok = false;
     try {
       List<HistoryMessage> hist = const [];
+      var read = false;
       try {
         hist = await _api.history(s.id); // o hub corta-o antes deste pedido
+        read = true;
       } catch (_) {}
       if (gen != _gen) return;
       chat.msgs
@@ -936,6 +1052,7 @@ class ChatStore {
         ..add(ChatMsg.user(run.prompt, by: run.by))
         ..add(ChatMsg.reply());
       chat.historyLoaded = true;
+      chat.historyRead = read; // se falhou, «Recarregar» ainda o vai buscar
       chat.touch();
       await app.hubReady;
       if (!app.hub.attachWatch) {

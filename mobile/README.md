@@ -84,12 +84,16 @@ app (toques, teclado, rato) ──► hub ──► máquina: mexe o rato e o te
 app (imagem do ecrã)        ◄── hub ◄── máquina: captura o ecrã quando muda
 ```
 
-- Entra-se pelo ícone do monitor: na linha da máquina, no cabeçalho da
-  conversa, ou na folha «Máquinas». Só aparece numa máquina ligada, desta
-  instância, que o permita (Definições do COMPILOT dela → Conversas → «Esta
-  máquina» → «Deixar ver e controlar o ecrã…», desligado por omissão).
-- A máquina mostra um aviso por cima de tudo enquanto durar, com «Parar».
-  Sair da página (ou mandar a app para segundo plano) acaba a sessão.
+- Entra-se por **«Remote»**, na calha (ou na barra de baixo), logo a seguir a
+  «Coworking»: lista as máquinas do hub, diz se cada uma está online ou
+  offline, e tem o botão «Abrir». Uma máquina que não se pode abrir diz
+  porquê (desligada, ou sem a opção: Definições do COMPILOT dela → Conversas
+  → «Esta máquina» → «Deixar ver e controlar o ecrã…», desligado por
+  omissão). Abrir uma máquina de outra instância leva a app para lá.
+- Também se entra pelo ícone do monitor na linha da máquina, no cabeçalho da
+  conversa, ou na folha «Máquinas» (só nas desta instância).
+- A máquina não mostra aviso nenhum enquanto durar. Sair da página (ou
+  mandar a app para segundo plano) acaba a sessão.
 - **Dedos**: toque = clique; dois toques = duplo clique; toque longo = botão
   direito; arrastar = deslocar a página (roda); com a mão ✋ ligada, arrastar
   é arrastar com o botão do rato (mover uma janela, selecionar texto); dois
@@ -191,6 +195,20 @@ Para quem tem um pedido a correr numa empresa e trabalha noutra entretanto:
   tem a correr. Precisa de um hub que diga os pedidos a correr (`busy`); com um
   anterior, o resto funciona e só o aviso não aparece.
 - O aviso só aparece com a app aberta (ver «Por fazer» no desenho).
+
+### Respostas por ver
+
+```
+● Rever o aperto de mão do relay        ● = a resposta chegou e ainda não a viste
+  Plano de migração do WSUS
+Controller ●  ▾                          há respostas por ver noutros projetos
+```
+
+- A conversa cujo pedido acaba sem estar no ecrã (ou com a app atrás) fica
+  com um **ponto verde**; sai quando a abres. O ponto sobe ao projeto (no
+  cabeçalho e na folha dos projetos) e à área «Conversas», com a conta.
+- Vale para um pedido feito noutro dispositivo, se a app viu a conversa a
+  correr. Fica guardado no dispositivo: fechar a app não o perde.
 
 ## Montar o ambiente (Windows)
 

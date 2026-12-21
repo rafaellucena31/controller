@@ -2,6 +2,7 @@
 // controlo remoto (que nunca se liga por cima de um que já está ligado).
 import 'dart:async';
 
+import 'package:compilot_mobile/core/agent_client.dart';
 import 'package:compilot_mobile/state/app_state.dart';
 import 'package:compilot_mobile/state/chat_store.dart';
 import 'package:compilot_mobile/ui/chat/chat_view.dart';
@@ -180,6 +181,184 @@ void main() {
     expect(chat.remoteUrl, 'https://claude.ai/code/session_abc');
     expect(find.byTooltip('Desligar o controlo remoto'), findsOneWidget);
     expect(hub.sent('remote.watch').single, {'session': 's3'});
+  });
+
+  // Abrir uma conversa em controlo remoto com um pedido a correr: o aviso de
+  // «ocupada» chega antes do histórico, e as mensagens anteriores não se perdem.
+  testWidgets('controlo remoto com um pedido a correr: as mensagens anteriores aparecem na mesma', (tester) async {
+    final hub = demoHub();
+    final history = Completer<dynamic>();
+    hub.on('session.history', (p, _) => history.future);
+    hub.on('remote.set', (p, _) => fail('remote.set não pode ser chamado'));
+    hub.on('remote.watch', (p, emit) {
+      emit({'type': 'compilot_remote', 'state': 'on', 'url': 'https://claude.ai/code/session_abc', 'busy': true});
+      emit(delta('a meio da resposta'));
+      return Completer<dynamic>().future;
+    });
+    final (_, chat, _) = await openChat(tester, hub, 's3');
+    expect(chat.busy, true);
+    expect(chat.msgs.map((m) => m.text).toList(), ['a meio da resposta']);
+
+    history.complete([
+      {'role': 'user', 'text': 'pergunta antiga'},
+      {'role': 'assistant', 'text': 'resposta antiga'},
+      {'role': 'user', 'text': 'pergunta em curso'},
+    ]);
+    await settle(tester);
+    expect(chat.msgs.map((m) => m.text).toList(),
+        ['pergunta antiga', 'resposta antiga', 'pergunta em curso', 'a meio da resposta']);
+    expect(find.text('resposta antiga'), findsOneWidget);
+    expect(chat.busy, true, reason: 'o pedido continua a ser acompanhado');
+    expect(hub.sent('session.history').length, 1);
+  });
+
+  // O mesmo com um pedido escrito no claude.ai enquanto o histórico vinha a
+  // caminho: se o hub já o incluiu, não aparece duas vezes.
+  testWidgets('controlo remoto: um pedido que chega com o histórico a caminho não aparece a dobrar', (tester) async {
+    final hub = demoHub();
+    final history = Completer<dynamic>();
+    void Function(Map<String, dynamic>)? send;
+    hub.on('session.history', (p, _) => history.future);
+    hub.on('remote.watch', (p, emit) {
+      send = emit;
+      return Completer<dynamic>().future;
+    });
+    final (_, chat, _) = await openChat(tester, hub, 's3');
+    send!({
+      'type': 'user',
+      'isReplay': true,
+      'message': {
+        'role': 'user',
+        'content': [
+          {'type': 'text', 'text': 'continua'}
+        ]
+      }
+    });
+    send!(delta('a continuar'));
+    await settle(tester);
+    expect(chat.msgs.map((m) => m.text).toList(), ['continua', 'a continuar']);
+
+    history.complete([
+      {'role': 'user', 'text': 'continua'},
+      {'role': 'assistant', 'text': 'feito o primeiro passo'},
+      {'role': 'user', 'text': 'continua'},
+      {'role': 'assistant', 'text': 'a cont'},
+    ]);
+    await settle(tester);
+    expect(chat.msgs.map((m) => m.text).toList(), ['continua', 'feito o primeiro passo', 'continua', 'a continuar']);
+  });
+
+  // Escrever logo ao abrir, antes de o histórico chegar: o que veio antes entra por cima.
+  testWidgets('um pedido feito antes de o histórico chegar não o deita fora', (tester) async {
+    final hub = demoHub();
+    final history = Completer<dynamic>();
+    final answer = Completer<dynamic>();
+    hub.on('session.history', (p, _) => history.future);
+    hub.on('chat.send', (p, emit) {
+      emit(delta('a pensar'));
+      return answer.future;
+    });
+    final (_, chat, _) = await openChat(tester, hub, 's1');
+    await submit(tester, 'e agora?');
+    expect(chat.msgs.map((m) => m.text).toList(), ['e agora?', 'a pensar']);
+    history.complete([
+      {'role': 'user', 'text': 'primeira pergunta'},
+      {'role': 'assistant', 'text': 'primeira resposta'},
+    ]);
+    await settle(tester);
+    expect(chat.msgs.map((m) => m.text).toList(), ['primeira pergunta', 'primeira resposta', 'e agora?', 'a pensar']);
+    answer.complete({'session_id': 's1', 'text': 'a pensar', 'is_error': false});
+    await settle(tester);
+    expect(chat.msgs.map((m) => m.text).toList(), ['primeira pergunta', 'primeira resposta', 'e agora?', 'a pensar']);
+    expect(hub.sent('session.history').length, 1, reason: 'o histórico já entrou: não se lê outra vez no fim');
+  });
+
+  // O pedido escrito no claude.ai ainda não está no histórico que o hub deu:
+  // a última pergunta de lá é outra, e fica.
+  testWidgets('controlo remoto: o histórico que ainda não tem o pedido em curso entra inteiro', (tester) async {
+    final hub = demoHub();
+    final history = Completer<dynamic>();
+    void Function(Map<String, dynamic>)? send;
+    hub.on('session.history', (p, _) => history.future);
+    hub.on('remote.watch', (p, emit) {
+      send = emit;
+      return Completer<dynamic>().future;
+    });
+    final (_, chat, _) = await openChat(tester, hub, 's3');
+    send!({
+      'type': 'user',
+      'isReplay': true,
+      'message': {
+        'role': 'user',
+        'content': [
+          {'type': 'text', 'text': 'e agora o segundo passo'}
+        ]
+      }
+    });
+    await settle(tester);
+    history.complete([
+      {'role': 'user', 'text': 'faz o primeiro passo'},
+      {'role': 'assistant', 'text': 'feito'},
+    ]);
+    await settle(tester);
+    expect(chat.msgs.where((m) => !m.isEmpty).map((m) => m.text).toList(),
+        ['faz o primeiro passo', 'feito', 'e agora o segundo passo', '']);
+  });
+
+  // A pergunta feita aqui pode ser igual à última do histórico («continua»):
+  // essa já lá estava, não é a deste pedido.
+  testWidgets('um pedido igual à última pergunta do histórico não corta o histórico', (tester) async {
+    final hub = demoHub();
+    final history = Completer<dynamic>();
+    hub.on('session.history', (p, _) => history.future);
+    hub.on('chat.send', (p, emit) {
+      emit(delta('a continuar'));
+      return Completer<dynamic>().future;
+    });
+    final (_, chat, _) = await openChat(tester, hub, 's1');
+    await submit(tester, 'continua');
+    history.complete([
+      {'role': 'user', 'text': 'continua'},
+      {'role': 'assistant', 'text': 'feito o primeiro passo'},
+      {'role': 'user', 'text': 'continua'},
+    ]);
+    await settle(tester);
+    expect(chat.msgs.map((m) => m.text).toList(),
+        ['continua', 'feito o primeiro passo', 'continua', 'continua', 'a continuar']);
+  });
+
+  // O histórico falhou com um pedido do controlo remoto a correr: «Recarregar»
+  // vai buscá-lo sem tirar do ecrã o que está a chegar; depois de lido, com o
+  // pedido a correr, não se pede outra vez.
+  testWidgets('histórico falhado a meio de um pedido: recarregar põe o que faltava por cima', (tester) async {
+    final hub = demoHub();
+    var fail = true;
+    hub.on('session.history', (p, _) {
+      if (fail) throw AgentException('sem rede');
+      return [
+        {'role': 'user', 'text': 'pergunta antiga'},
+        {'role': 'assistant', 'text': 'resposta antiga'},
+      ];
+    });
+    hub.on('remote.watch', (p, emit) {
+      emit({'type': 'compilot_remote', 'state': 'on', 'url': 'https://claude.ai/code/session_abc', 'busy': true});
+      emit(delta('a meio'));
+      return Completer<dynamic>().future;
+    });
+    final (app, chat, _) = await openChat(tester, hub, 's3');
+    expect(chat.msgs.map((m) => m.text).toList(), ['a meio']);
+    expect(chat.historyRead, false);
+
+    fail = false;
+    await tester.runAsync(() => app.chats.loadHistory(chat));
+    await settle(tester);
+    expect(chat.msgs.map((m) => m.text).toList(), ['pergunta antiga', 'resposta antiga', 'a meio']);
+    expect(chat.busy, true);
+    expect(chat.historyRead, true);
+    final asked = hub.sent('session.history').length;
+    await tester.runAsync(() => app.chats.loadHistory(chat));
+    expect(hub.sent('session.history').length, asked, reason: 'com o pedido a correr e o histórico lido, fica como está');
+    expect(chat.msgs.length, 3);
   });
 
   testWidgets('controlo remoto ligado há segundos noutro dispositivo: a app pergunta primeiro e só acompanha',

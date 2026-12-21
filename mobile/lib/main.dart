@@ -40,6 +40,8 @@ class _CompilotAppState extends State<CompilotApp> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    // Com a app atrás (ou o ecrã desligado), o que chega fica por ver.
+    widget.state.chats.foreground = state == AppLifecycleState.resumed;
     if (state == AppLifecycleState.resumed) widget.state.onResume();
   }
 

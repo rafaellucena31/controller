@@ -71,6 +71,8 @@ class _ConversationListState extends State<ConversationList> {
         .where((c) => q.isEmpty || c.title.toLowerCase().contains(q))
         .toList();
     final here = app.currentMachine;
+    // Respostas por ver nos projetos que não estão à vista: sobem ao cabeçalho.
+    final unseenElsewhere = app.chats.unseenCount - app.chats.unseenIn(app.currentProject);
     // Há máquinas de outras instâncias a que se pode chegar a partir daqui.
     final elsewhere = app.desktops.any((m) => m.instance != app.instance);
 
@@ -97,6 +99,15 @@ class _ConversationListState extends State<ConversationList> {
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w600)),
                     ),
+                    // Com a conta, para não se confundir com o ponto da ligação.
+                    if (unseenElsewhere > 0) ...[
+                      const SizedBox(width: 8),
+                      Tooltip(
+                        message: 'Há respostas por ver noutros projetos',
+                        child: Badge(
+                            label: Text('$unseenElsewhere'), backgroundColor: p.ok, textColor: Colors.white),
+                      ),
+                    ],
                     Icon(Icons.expand_more, color: p.muted),
                   ]),
                 ),
@@ -283,13 +294,24 @@ class _SessionTile extends StatelessWidget {
     final guests = shares.fold<int>(0, (n, x) => n + x.guests.length);
     final busy = s.running != null || (chat?.busy ?? false);
     final active = chat?.active ?? false;
+    final unseen = app.chats.isUnseen(s.id);
+    final title = Text(s.title.isEmpty ? '(sem título)' : s.title,
+        maxLines: 2,
+        overflow: TextOverflow.ellipsis,
+        style: unseen ? const TextStyle(fontWeight: FontWeight.w600) : null);
 
     return ListTile(
       dense: false,
       selected: selected,
       selectedTileColor: p.accent.withValues(alpha: 0.12),
       contentPadding: const EdgeInsets.only(left: 16, right: 4),
-      title: Text(s.title.isEmpty ? '(sem título)' : s.title, maxLines: 2, overflow: TextOverflow.ellipsis),
+      title: !unseen
+          ? title
+          : Row(children: [
+              const UnseenDot(),
+              const SizedBox(width: 8),
+              Expanded(child: title),
+            ]),
       subtitle: Padding(
         padding: const EdgeInsets.only(top: 3),
         child: Wrap(spacing: 8, runSpacing: 4, crossAxisAlignment: WrapCrossAlignment.center, children: [
@@ -319,6 +341,24 @@ class _SessionTile extends StatelessWidget {
   }
 }
 
+/// «1 resposta por ver», «3 respostas por ver».
+String unseenText(int n) => n == 1 ? '1 resposta por ver' : '$n respostas por ver';
+
+/// O ponto verde de uma conversa (ou de um projeto com conversas) cuja
+/// resposta ainda não se viu.
+class UnseenDot extends StatelessWidget {
+  const UnseenDot({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final p = Palette.of(context);
+    return Tooltip(
+      message: 'Resposta por ver',
+      child: Container(width: 10, height: 10, decoration: BoxDecoration(color: p.ok, shape: BoxShape.circle)),
+    );
+  }
+}
+
 /// A folha com os projetos da instância: escolher, criar, renomear, apagar.
 class _ProjectSheet extends StatelessWidget {
   final AppState app;
@@ -340,9 +380,20 @@ class _ProjectSheet extends StatelessWidget {
                 dense: false,
                 leading: Icon(x.id == app.currentProject ? Icons.folder : Icons.folder_outlined,
                     color: x.id == app.currentProject ? p.accent : p.muted),
-                title: Text(x.name, maxLines: 1, overflow: TextOverflow.ellipsis),
-                subtitle: Text('${app.sessionsOf(x.id).length} conversas',
-                    style: TextStyle(color: p.muted, fontSize: 12)),
+                title: Row(children: [
+                  if (app.chats.unseenIn(x.id) > 0) ...[const UnseenDot(), const SizedBox(width: 8)],
+                  Expanded(child: Text(x.name, maxLines: 1, overflow: TextOverflow.ellipsis)),
+                ]),
+                subtitle: Text.rich(
+                  TextSpan(children: [
+                    TextSpan(text: '${app.sessionsOf(x.id).length} conversas'),
+                    if (app.chats.unseenIn(x.id) > 0)
+                      TextSpan(
+                          text: ' · ${unseenText(app.chats.unseenIn(x.id))}',
+                          style: TextStyle(color: p.ok, fontWeight: FontWeight.w600)),
+                  ]),
+                  style: TextStyle(color: p.muted, fontSize: 12),
+                ),
                 trailing: PopupMenuButton<String>(
                   tooltip: 'Opções',
                   onSelected: (a) async {

@@ -6,6 +6,7 @@ import 'dart:io';
 
 import 'package:compilot_mobile/api/models.dart';
 import 'package:compilot_mobile/core/agent_client.dart';
+import 'package:compilot_mobile/state/app_state.dart';
 import 'package:compilot_mobile/state/chat_store.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -263,11 +264,12 @@ void main() {
 
   group('o hub parou a meio do pedido', () {
     /// Um pedido que começa, a ligação cai, e o hub (reiniciado) já não o tem.
-    FakeHub interrupted({required List<Json> history}) {
+    FakeHub interrupted({required List<Json> history, void Function()? onSecond}) {
       final hub = _hub();
       var sends = 0;
       hub.on('chat.send', (p, emit) async {
         sends++;
+        if (sends == 2) onSecond?.call();
         if (sends == 1) {
           emit(_session('s1', 't1'));
           emit(delta('a meio'));
@@ -283,11 +285,13 @@ void main() {
     }
 
     test('a app pede sozinha para continuar, e só avisa quando acaba de vez', () async {
+      late final AppState app;
+      bool? unseenEarly;
       final hub = interrupted(history: [
         {'role': 'user', 'text': 'arruma a casa'},
         {'role': 'assistant', 'text': 'já arrumei a sala'},
-      ]);
-      final app = await openApp(hub);
+      ], onSecond: () => unseenEarly = app.chats.isUnseen('s1'));
+      app = await openApp(hub);
       final done = <bool>[];
       app.chats.onTurnDone = (_, ok) => done.add(ok);
       final chat = app.chats.newChat('p1');
@@ -312,6 +316,9 @@ void main() {
       expect(chat.busy, false);
       expect(chat.queue, isEmpty);
       expect(done, [true], reason: 'um aviso só, no fim');
+      // O ponto de «resposta por ver» também só aparece no fim de vez.
+      expect(unseenEarly, false);
+      expect(app.chats.isUnseen('s1'), true);
     });
 
     test('o que foi escrito entretanto só segue depois de o pedido interrompido continuar', () async {

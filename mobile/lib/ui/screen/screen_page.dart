@@ -1,6 +1,6 @@
 // O ecrã de uma máquina, para destravar à distância o que precisa de uma
 // pessoa (uma autenticação, um diálogo à espera): vê-se o ecrã principal e
-// mexe-se o rato e o teclado. A máquina mostra um aviso enquanto durar.
+// mexe-se o rato e o teclado. A máquina não mostra aviso nenhum.
 //
 //   toque ............ clique            toque longo ....... botão direito
 //   dois toques ...... duplo clique      dois dedos ........ aproximar a vista
@@ -126,8 +126,8 @@ class _ScreenPageState extends State<ScreenPage> with WidgetsBindingObserver {
     super.dispose();
   }
 
-  // Com a app em segundo plano ninguém está a ver: a sessão acaba (e o aviso
-  // na máquina sai) e recomeça ao voltar.
+  // Com a app em segundo plano ninguém está a ver: a sessão acaba e recomeça
+  // ao voltar.
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {

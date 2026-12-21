@@ -27,12 +27,16 @@ class AppState extends ChangeNotifier {
       : _startCore = startCore ?? NativeCoreSession.start,
         device = device ?? NoDevice() {
     chats = ChatStore(this);
+    fullScreen = FullScreen(this.device)..setting = settings.fullScreen;
     // Outro Wi-Fi, dados móveis, a rede voltou: não se espera pelo próximo
     // ping para saber se a ligação ao hub ainda serve.
     this.device.onNetwork = () => unawaited(checkLink());
   }
 
   late final ChatStore chats;
+
+  /// O ecrã inteiro: a opção das Definições e as páginas que o pedem.
+  late final FullScreen fullScreen;
 
   /// As imagens das conversas já descarregadas do hub.
   final images = ChatImages();

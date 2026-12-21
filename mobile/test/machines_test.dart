@@ -5,6 +5,7 @@ import 'dart:async';
 
 import 'package:compilot_mobile/api/models.dart';
 import 'package:compilot_mobile/core/agent_client.dart';
+import 'package:compilot_mobile/core/device.dart';
 import 'package:compilot_mobile/state/app_state.dart';
 import 'package:compilot_mobile/state/chat_store.dart';
 import 'package:compilot_mobile/state/settings.dart';
@@ -83,11 +84,12 @@ final current = <FakeHub, List<Json>>{};
 
 /// A app aberta num hub com máquinas. [configs] recebe a configuração com que
 /// o núcleo arrancou de cada vez.
-Future<AppState> openWithMachines(FakeHub hub, {Profile? profile, List<Json>? configs}) async {
+Future<AppState> openWithMachines(FakeHub hub, {Profile? profile, List<Json>? configs, Device? device}) async {
   final settings = AppSettings(prefs: MemoryStore(), secrets: MemoryStore());
   await settings.load();
   final app = AppState(
       settings: settings,
+      device: device,
       startCore: (cfg) async {
         configs?.add(Map<String, dynamic>.from(cfg));
         return hub;

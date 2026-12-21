@@ -302,6 +302,15 @@ class AppSettings extends ChangeNotifier {
   /// aberta, para a conversa ocupar o ecrã todo.
   bool listHidden = false;
 
+  /// Esconder as barras do sistema (e, no Samsung DeX, a barra de título da
+  /// janela). A página do ecrã de uma máquina usa-o sempre.
+  bool fullScreen = false;
+
+  /// Deixar o teclado sugerir e corrigir palavras na caixa das mensagens.
+  /// Desligado, o Teclado Samsung com um teclado físico deixa de mostrar a
+  /// barra das sugestões.
+  bool keyboardSuggestions = true;
+
   ChatOptions options = ChatOptions();
 
   Future<void> load() async {
@@ -321,6 +330,8 @@ class AppSettings extends ChangeNotifier {
         notify = j['notify'] != false;
         autoContinue = j['autoContinue'] != false;
         listHidden = j['listHidden'] == true;
+        fullScreen = j['fullScreen'] == true;
+        keyboardSuggestions = j['keyboardSuggestions'] != false;
         options = ChatOptions.fromJson(asJson(j['options']));
       } catch (_) {
         // Preferências ilegíveis: começa de novo em vez de não abrir.
@@ -356,6 +367,8 @@ class AppSettings extends ChangeNotifier {
           'notify': notify,
           'autoContinue': autoContinue,
           'listHidden': listHidden,
+          'fullScreen': fullScreen,
+          'keyboardSuggestions': keyboardSuggestions,
           'options': options.toJson(),
         }));
     notifyListeners();

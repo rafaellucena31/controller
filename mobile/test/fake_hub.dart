@@ -122,4 +122,10 @@ class FakeDevice implements Device {
     if (openError != null) throw openError!;
     opened.add(file);
   }
+
+  /// O que foi pedido ao aparelho para as barras do sistema, por ordem.
+  final List<bool> fullScreens = [];
+
+  @override
+  Future<void> fullScreen(bool on) async => fullScreens.add(on);
 }

@@ -1,5 +1,6 @@
 // O que a app pede ao sistema do aparelho, fora do Flutter: saber quando a
-// rede muda (outro Wi-Fi, dados móveis) e abrir um ficheiro noutra app. No
+// rede muda (outro Wi-Fi, dados móveis), abrir um ficheiro noutra app e
+// esconder as barras do sistema (o ecrã inteiro). No
 // Android é o canal «compilot/device» da MainActivity; nos outros sistemas
 // (e nos testes) não há canal e nada disto acontece.
 
@@ -17,6 +18,11 @@ abstract class Device {
 
   /// Abre o ficheiro (um que veio de [newFile]) com outra app do aparelho.
   Future<void> open(File file);
+
+  /// Esconde (ou volta a mostrar) as barras do sistema: a de estado, a de
+  /// navegação e, no Samsung DeX, a barra de título da janela. Escondidas,
+  /// aparecem por instantes ao deslizar do topo (ou com o rato lá).
+  Future<void> fullScreen(bool on);
 }
 
 /// Um aparelho sem nada disto (testes, sistemas onde a app não tem canal).
@@ -31,6 +37,9 @@ class NoDevice implements Device {
   @override
   Future<void> open(File file) =>
       Future.error(DeviceException('Neste sistema a app ainda não sabe abrir ficheiros noutra app.'));
+
+  @override
+  Future<void> fullScreen(bool on) async {}
 }
 
 class DeviceException implements Exception {
@@ -89,5 +98,54 @@ class NativeDevice implements Device {
     } on MissingPluginException {
       throw DeviceException('Neste sistema a app ainda não sabe abrir ficheiros noutra app.');
     }
+  }
+
+  @override
+  Future<void> fullScreen(bool on) async {
+    try {
+      await _channel.invokeMethod<void>('fullScreen', {'on': on});
+    } on MissingPluginException {
+      // sem canal (outro sistema): as barras ficam como estão
+    } on PlatformException {
+      // o sistema recusou: as barras ficam como estão
+    }
+  }
+}
+
+/// Quem quer o ecrã inteiro: a opção das Definições, ou uma página que o
+/// precisa enquanto está aberta (o ecrã de uma máquina). Só pede ao aparelho
+/// quando o resultado muda.
+class FullScreen {
+  final Device _device;
+  bool _setting = false;
+  int _pages = 0;
+  bool _applied = false; // a app abre com as barras à vista
+
+  FullScreen(this._device);
+
+  bool get on => _setting || _pages > 0;
+
+  /// A opção das Definições.
+  set setting(bool v) {
+    _setting = v;
+    _apply();
+  }
+
+  /// Uma página que o quer abriu-se; [leave] quando fechar.
+  void enter() {
+    _pages++;
+    _apply();
+  }
+
+  void leave() {
+    if (_pages > 0) _pages--;
+    _apply();
+  }
+
+  void _apply() {
+    final want = on;
+    if (want == _applied) return;
+    _applied = want;
+    _device.fullScreen(want).catchError((_) {});
   }
 }

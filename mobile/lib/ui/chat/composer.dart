@@ -2,6 +2,7 @@
 // o modelo e o esforço, enviar e parar. Enquanto um pedido corre, o que se
 // enviar segue como mensagem a meio (ou fica na fila, com o Codex).
 
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:file_selector/file_selector.dart';
@@ -18,6 +19,10 @@ import 'messages.dart';
 
 const maxAttachments = 10;
 const maxAttachBytes = 12 * 1024 * 1024;
+
+/// Quanto tempo, depois de enviar, o texto enviado que volte à caixa (o
+/// teclado a devolvê-lo) se apaga outra vez.
+const sentEcho = Duration(milliseconds: 1500);
 
 const _modeLabels = {
   'bypassPermissions': 'Bypass permissions',
@@ -67,10 +72,28 @@ class _ComposerState extends State<Composer> {
   final _focus = FocusNode();
   final List<Attachment> _atts = [];
 
+  // O que acabou de seguir, e até quando. O Teclado Samsung, com uma palavra
+  // ainda «em composição» (sublinhada, para as sugestões), devolve à caixa o
+  // texto todo logo depois de a app a limpar; esse regresso apaga-se.
+  String _sent = '';
+  DateTime _sentUntil = DateTime(0);
+
   @override
   void initState() {
     super.initState();
-    _text.addListener(() => setState(() {}));
+    _text.addListener(() {
+      if (_sent.isNotEmpty && _text.text.trim() == _sent && DateTime.now().isBefore(_sentUntil)) {
+        scheduleMicrotask(_text.clear); // depois de o teclado acabar de escrever
+      }
+      setState(() {});
+    });
+  }
+
+  /// A caixa fica vazia: [text] seguiu (ou era um comando da app).
+  void _clear(String text) {
+    _sent = text;
+    _sentUntil = DateTime.now().add(sentEcho);
+    _text.clear();
   }
 
   @override
@@ -182,12 +205,12 @@ class _ComposerState extends State<Composer> {
     final text = _text.text.trim();
     if (text.isEmpty && _atts.isEmpty) return;
     if (_atts.isEmpty && text.startsWith('/') && _command(text)) {
-      _text.clear();
+      _clear(text);
       return;
     }
     try {
       _app.chats.send(widget.chat, text, atts: List.of(_atts));
-      _text.clear();
+      _clear(text);
       setState(_atts.clear);
     } catch (e) {
       showError(context, e);
@@ -250,6 +273,8 @@ class _ComposerState extends State<Composer> {
                     maxLines: 6,
                     textCapitalization: TextCapitalization.sentences,
                     keyboardType: TextInputType.multiline,
+                    enableSuggestions: app.settings.keyboardSuggestions,
+                    autocorrect: app.settings.keyboardSuggestions,
                     decoration: InputDecoration(
                       hintText: !connected
                           ? 'Sem ligação: o que escreveres segue quando ela voltar…'

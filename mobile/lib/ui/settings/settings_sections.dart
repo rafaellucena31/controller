@@ -434,6 +434,30 @@ class LookSection extends StatelessWidget {
               unawaited(settings.save());
             },
           ),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Ecrã inteiro'),
+            subtitle: const Text('Esconde as barras do sistema e, no Samsung DeX, a barra de título da janela. '
+                'Voltam por instantes ao deslizar do topo, ou com o rato lá em cima. O ecrã de uma máquina '
+                'usa sempre o ecrã inteiro.'),
+            value: settings.fullScreen,
+            onChanged: (v) {
+              settings.fullScreen = v;
+              app.fullScreen.setting = v;
+              unawaited(settings.save());
+            },
+          ),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Sugestões do teclado'),
+            subtitle: const Text('O teclado sugere e corrige palavras na caixa das mensagens. Desligadas, o Teclado '
+                'Samsung com um teclado físico deixa de mostrar a barra das sugestões em baixo.'),
+            value: settings.keyboardSuggestions,
+            onChanged: (v) {
+              settings.keyboardSuggestions = v;
+              unawaited(settings.save());
+            },
+          ),
         ]);
       });
 }

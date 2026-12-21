@@ -112,12 +112,16 @@ class _ScreenPageState extends State<ScreenPage> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    // O ecrã da máquina quer a altura toda: sem barras do sistema (nem a de
+    // título da janela, no DeX) enquanto está aberto.
+    widget.app.fullScreen.enter();
     unawaited(_start());
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    widget.app.fullScreen.leave();
     _stop();
     _markTimer?.cancel();
     _text.dispose();

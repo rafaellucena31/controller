@@ -110,6 +110,22 @@ app (imagem do ecrã)        ◄── hub ◄── máquina: captura o ecrã q
   Shift+Tab), com o painel do teclado fechado.
 - «Mais nitidez» (no menu) pede a imagem maior e com mais qualidade: melhor
   para ler texto pequeno, mais lento pelo relay.
+- A página usa sempre o **ecrã inteiro**: sem barras do sistema e, no
+  Samsung DeX, sem a barra de título da janela. Voltam ao fechar a página.
+
+### Tablet com teclado físico e Samsung DeX
+
+Em **Definições → Aparência**:
+
+- **Ecrã inteiro** esconde as barras do sistema e, no DeX, a barra de título
+  da janela (branca com o tema claro do tablet). Voltam por instantes ao
+  deslizar do topo, ou com o rato lá em cima.
+- **Sugestões do teclado**: desligadas, a caixa das mensagens pede ao teclado
+  que não sugira nem corrija. É o que faz o Teclado Samsung, com um teclado
+  físico ligado, mostrar a barra das sugestões em baixo (com F1–F4).
+- O Teclado Samsung devolve à caixa o texto que acabou de seguir com o Enter
+  (a palavra que estava «em composição», sublinhada); a app apaga esse
+  regresso durante um segundo e meio depois de enviar.
 - Limites: só máquinas Windows, só o ecrã principal; o ecrã de bloqueio do
   Windows e as janelas de administrador não se deixam controlar. Precisa de
   um hub com `screen` e do COMPILOT da máquina atualizado.

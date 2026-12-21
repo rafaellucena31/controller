@@ -282,6 +282,37 @@ func (lv *liveSession) control(req map[string]any, timeout time.Duration) (json.
 	}
 }
 
+// switchModel troca o modelo do processo vivo para o do pedido, se for outro,
+// como o /model do Claude Code: o set_model vale a partir do turno seguinte,
+// sem relançar o processo (o claude.ai fica ligado e nada se corta). A troca
+// fica no índice, para quando o hub voltar a ligar o processo e para o
+// remote.set com que o COMPILOT o retoma. Só o dono troca: um convidado não
+// muda o modelo de quem o convidou. O esforço não muda assim (o Claude só o
+// muda gravando nas definições dele); fica o de quando se ligou.
+func (lv *liveSession) switchModel(req ChatRequest) error {
+	if req.Model == "" || req.by != "" {
+		return nil
+	}
+	lv.mu.Lock()
+	cur := lv.conf.Model
+	lv.mu.Unlock()
+	if req.Model == cur {
+		return nil
+	}
+	if _, err := lv.control(map[string]any{"subtype": "set_model", "model": req.Model}, 20*time.Second); err != nil {
+		return fmt.Errorf("o Claude não trocou para o modelo %s: %v", req.Model, err)
+	}
+	lv.mu.Lock()
+	lv.conf.Model = req.Model
+	saved := lv.conf
+	lv.mu.Unlock()
+	if err := lv.h.cfg.Store.SetRemote(lv.id, &saved); err != nil {
+		lv.h.cfg.Log.Printf("gravar índice: %v", err)
+	}
+	lv.h.cfg.Log.Printf("controlo remoto: modelo trocado: sessão=%s %s → %s", lv.id, orDefault(cur), req.Model)
+	return nil
+}
+
 // injectEvent mostra a quem acompanha uma conversa uma mensagem que outro lá
 // escreveu. By é o dispositivo, se ela veio por um link de coworking.
 type injectEvent struct {
@@ -501,7 +532,10 @@ func (lv *liveSession) event(line []byte) {
 
 	// Quem recebe o resultado já pode consultar a nova janela.
 	if ev.Type == "result" {
-		if err := lv.h.cfg.Store.touchClaude(lv.id, lv.project.ID, "", "", claudeWindow(line, lv.conf.Model)); err != nil {
+		lv.mu.Lock()
+		model := lv.conf.Model // muda com switchModel
+		lv.mu.Unlock()
+		if err := lv.h.cfg.Store.touchClaude(lv.id, lv.project.ID, "", "", claudeWindow(line, model)); err != nil {
 			lv.h.cfg.Log.Printf("gravar índice: %v", err)
 		}
 	}
@@ -713,6 +747,9 @@ func (h *Hub) liveChat(ctx context.Context, lc *link.Conn, inst string, lv *live
 	}
 	conf := lv.conf
 	lv.mu.Unlock()
+	if err := lv.switchModel(req); err != nil {
+		return nil, err
+	}
 	// O papel base é o do dono; um pedido de convidado restringe-o até o
 	// processo acabar esse trabalho (endTurn no resultado), e não até este
 	// RPC voltar: um turno cancelado ou largado continua a correr.

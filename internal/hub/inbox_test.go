@@ -51,6 +51,7 @@ func fakeLiveClaude() {
 			Request   struct {
 				Subtype string `json:"subtype"`
 				Title   string `json:"title"`
+				Model   string `json:"model"`
 			} `json:"request"`
 			Message struct {
 				Content []struct{ Type, Text string }
@@ -58,6 +59,13 @@ func fakeLiveClaude() {
 		}
 		json.Unmarshal(sc.Bytes(), &m)
 		if m.Type == "control_request" {
+			if m.Request.Subtype == "set_model" {
+				fmt.Fprintf(os.Stderr, "modelo: %s\n", m.Request.Model)
+				if m.Request.Model == "inexistente" {
+					out.Encode(map[string]any{"type": "control_response", "response": map[string]any{"subtype": "error", "request_id": m.RequestID, "error": "not_found"}})
+					continue
+				}
+			}
 			resp := map[string]any{}
 			if m.Request.Subtype == "remote_control" {
 				resp["session_url"] = "https://claude.ai/code/session_falsa"

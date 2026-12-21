@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"context"
 	"strings"
 	"sync"
 	"testing"
@@ -283,5 +284,92 @@ func TestRemoteNeedsLiveBackend(t *testing.T) {
 	err := call(t, lc, "remote.set", RemoteRequest{Session: s.ID, Enabled: true}, nil, nil)
 	if err == nil || !strings.Contains(err.Error(), "não suporta") {
 		t.Fatalf("esperava recusa: %v", err)
+	}
+}
+
+// Trocar o modelo numa conversa em controlo remoto vale já no pedido seguinte,
+// como o /model do Claude Code: o processo recebe um set_model e não é
+// relançado. A troca fica no índice, para quando o hub o voltar a ligar; um
+// convidado não a faz, e uma recusa do Claude chega a quem pediu.
+func TestRemoteSwitchesModel(t *testing.T) {
+	h, lc, st, s := liveHub(t)
+	if err := call(t, lc, "remote.set", RemoteRequest{Session: s.ID, Enabled: true, Model: "fable"}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	lv := h.liveOf(s.ID, "")
+	stderr := func() string { return lv.proc.Stderr() }
+	send := func(model string) (TurnResult, error) {
+		var res TurnResult
+		err := call(t, lc, "chat.send", ChatRequest{Project: s.Project, Session: s.ID, Prompt: "olá", Model: model}, &res, nil)
+		return res, err
+	}
+
+	// O mesmo modelo, ou nenhum: não se pede nada ao Claude.
+	for _, m := range []string{"fable", ""} {
+		if _, err := send(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if strings.Contains(stderr(), "modelo:") {
+		t.Fatalf("pediu set_model sem o modelo mudar: %s", stderr())
+	}
+
+	if res, err := send("opus"); err != nil || res.Text != "eco: olá" {
+		t.Fatalf("pedido com outro modelo: %+v, %v", res, err)
+	}
+	if !strings.Contains(stderr(), "modelo: opus") {
+		t.Fatalf("o Claude não recebeu o set_model: %s", stderr())
+	}
+	if h.liveOf(s.ID, "") != lv {
+		t.Fatal("o processo foi relançado")
+	}
+	if x, _ := st.Session(s.ID); x.Remote == nil || x.Remote.Model != "opus" {
+		t.Fatalf("o índice não guardou o modelo novo: %+v", x.Remote)
+	}
+	// Outra vez o mesmo: não volta a pedir.
+	send("opus")
+	if n := strings.Count(stderr(), "modelo: "); n != 1 {
+		t.Fatalf("set_model pedido %d vezes", n)
+	}
+
+	// Um convidado não muda o modelo de quem o convidou.
+	if _, err := h.liveChat(context.Background(), nil, "", lv, ChatRequest{Prompt: "x", Model: "sonnet", by: "convidado"}, func([]byte) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(stderr(), "modelo: sonnet") {
+		t.Fatal("o pedido de um convidado trocou o modelo")
+	}
+
+	// Uma recusa: o pedido não segue, e o modelo fica o que era.
+	if _, err := send("inexistente"); err == nil || !strings.Contains(err.Error(), "não trocou para o modelo inexistente") || !strings.Contains(err.Error(), "not_found") {
+		t.Fatalf("recusa do Claude: %v", err)
+	}
+	lv.mu.Lock()
+	model := lv.conf.Model
+	lv.mu.Unlock()
+	if x, _ := st.Session(s.ID); model != "opus" || x.Remote.Model != "opus" {
+		t.Fatalf("depois da recusa: processo %q, índice %q", model, x.Remote.Model)
+	}
+
+	// O hub a reiniciar volta a ligar com o modelo novo.
+	h.StopRemote()
+	h.ResumeRemote()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if nv := h.liveOf(s.ID, ""); nv != nil {
+			nv.mu.Lock()
+			url, m := nv.url, nv.conf.Model
+			nv.mu.Unlock()
+			if url != "" {
+				if m != "opus" {
+					t.Fatalf("modelo depois de religar: %q", m)
+				}
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("o controlo remoto não voltou a ligar")
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }

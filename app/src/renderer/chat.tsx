@@ -1,15 +1,27 @@
 // As mensagens de uma conversa: como se guardam, como os eventos do Claude (e do
 // Codex, que o hub traduz para a mesma forma) entram nelas, e como se desenham.
 // Usado pelo COMPILOT e pela página dos links de coworking (src/cowork).
-import { createContext, memo, useContext } from 'react';
-import { PRODUCT_NAME } from '../shared';
+import { createContext, memo, useContext, useEffect, useState } from 'react';
+import { EVENT_PREFIX, PRODUCT_NAME } from '../shared';
+import type { ChatImage, HistoryMessage } from './agent';
 import { agentEvent, isAgentTool, toolDetail, toolName, type AgentRun } from './agents';
 import { AgentInline } from './agents-ui';
 import { Markdown } from './md';
 
 // Um agente lançado pela resposta fica como { kind: 'agent' }: o que ele faz está
 // na conversa (Chat.agents), para não se perder nem redesenhar a mensagem toda.
-export type Part = { kind: 'text'; text: string } | { kind: 'tool'; id: string; name: string; detail: string } | { kind: 'agent'; id: string };
+// Uma imagem que o modelo mostrou fica como { kind: 'image' }, no ponto da resposta em que apareceu.
+export type Part =
+  | { kind: 'text'; text: string }
+  | { kind: 'tool'; id: string; name: string; detail: string }
+  | { kind: 'agent'; id: string }
+  | { kind: 'image'; image: ChatImage };
+
+/**
+ * Vai buscar ao hub os bytes de uma imagem da conversa e devolve um endereço
+ * que um <img> abre. Sem ele (a página dos links de coworking) fica só o nome.
+ */
+export const ImageLoaderCtx = createContext<((image: ChatImage) => Promise<string>) | null>(null);
 
 /** Anexo de um pedido: o conteúdo vai em base64 até ao hub. */
 export interface Att {
@@ -55,6 +67,19 @@ export interface Msg {
 
 export const textMsg = (role: Msg['role'], text: string, by?: string): Msg => ({ role, parts: [{ kind: 'text', text }], ...(by ? { by } : {}) });
 
+/** Uma mensagem do histórico; as imagens foram mostradas antes de o modelo escrever a resposta. */
+export function historyMsg(m: HistoryMessage): Msg {
+  if (m.role === 'user') return textMsg('user', tidyPrompt(m.text));
+  const images: Part[] = (m.images ?? []).filter((i) => i?.id).map((image) => ({ kind: 'image', image }));
+  return { role: 'assistant', parts: [...images, { kind: 'text', text: m.text }] };
+}
+
+/** Põe na resposta uma imagem que o modelo mostrou. Ao retomar um pedido os eventos repetem-se: entra uma vez. */
+export function addImage(m: Msg, image: ChatImage): Msg {
+  if (!image?.id || m.parts.some((p) => p.kind === 'image' && p.image.id === image.id)) return m;
+  return { ...m, parts: [...m.parts, { kind: 'image', image }] };
+}
+
 /** Os ficheiros de texto anexados ficam na conversa por extenso: mostra só o nome. */
 export const tidyPrompt = (t: string) => t.replace(/<file name="([^"]*)">\n[\s\S]*?\n<\/file>\s*/g, '[anexo: $1]\n');
 
@@ -78,7 +103,7 @@ export function upsertTool(m: Msg, id: string, name: string, detail: string): Ms
 
 /** Põe na resposta o bloco do agente id (no lugar da etiqueta da ferramenta que o lançou, se já lá estiver). */
 export function agentPart(m: Msg, id: string): Msg {
-  const i = m.parts.findIndex((p) => p.kind !== 'text' && p.id === id);
+  const i = m.parts.findIndex((p) => (p.kind === 'tool' || p.kind === 'agent') && p.id === id);
   if (i >= 0 && m.parts[i].kind === 'agent') return m;
   const parts = m.parts.slice();
   if (i >= 0) parts[i] = { kind: 'agent', id };
@@ -116,6 +141,8 @@ export const MessageView = memo(function MessageView({ m }: { m: Msg }) {
           <Markdown key={i} text={p.text} />
         ) : p.kind === 'agent' ? (
           <AgentInline key={p.id} id={p.id} />
+        ) : p.kind === 'image' ? (
+          <ImageTile key={p.image.id} image={p.image} />
         ) : (
           <div key={i} className="tool" title={`O ${PRODUCT_NAME} usou isto nesta máquina`}>
             <span className="tool-name">{p.name}</span>
@@ -129,6 +156,73 @@ export const MessageView = memo(function MessageView({ m }: { m: Msg }) {
     </div>
   );
 });
+
+/** Uma imagem que o modelo mostrou. O espaço fica reservado pelas dimensões; clicar abre-a inteira. */
+export function ImageTile({ image }: { image: ChatImage }) {
+  const load = useContext(ImageLoaderCtx);
+  const [url, setUrl] = useState('');
+  const [error, setError] = useState('');
+  const [attempt, setAttempt] = useState(0);
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    if (!load) return;
+    let alive = true;
+    setError('');
+    load(image).then(
+      (u) => alive && setUrl(u),
+      (e) => alive && setError(e instanceof Error ? e.message : String(e)),
+    );
+    return () => {
+      alive = false;
+    };
+  }, [load, image.id, attempt]);
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && setOpen(false);
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open]);
+  const name = image.name || 'imagem';
+  const caption = [name, image.width ? `${image.width} × ${image.height}` : '', image.host ?? ''].filter(Boolean).join(' · ');
+  const ratio = image.width && image.height ? `${image.width} / ${image.height}` : '16 / 10';
+  // Uma imagem pequena não é esticada (mas fica com tamanho para se lhe clicar).
+  const fit = image.width ? { maxWidth: `min(100%, ${Math.max(120, Math.min(image.width, 640))}px)` } : undefined;
+  return (
+    <div className="shown-image" style={fit}>
+      {url ? (
+        <img src={url} alt={name} title="Clicar para ver inteira" style={{ aspectRatio: ratio }} onClick={() => setOpen(true)} />
+      ) : (
+        <div className="shown-image-wait" style={{ aspectRatio: ratio }}>
+          {!load ? (
+            `Imagem: ${name} (vê-se no ${PRODUCT_NAME})`
+          ) : error ? (
+            <>
+              <span className="msg-error">{error}</span>
+              <button className="link" onClick={() => setAttempt((n) => n + 1)}>
+                Tentar outra vez
+              </button>
+            </>
+          ) : (
+            'A carregar a imagem…'
+          )}
+        </div>
+      )}
+      <div className="shown-image-caption">{caption}</div>
+      {open && url && (
+        <div className="image-full" onClick={() => setOpen(false)}>
+          <div className="image-full-bar" onClick={(e) => e.stopPropagation()}>
+            <span>{caption}</span>
+            <a href={url} download={name}>
+              Guardar
+            </a>
+            <button onClick={() => setOpen(false)}>Fechar</button>
+          </div>
+          <img src={url} alt={name} onClick={(e) => e.stopPropagation()} />
+        </div>
+      )}
+    </div>
+  );
+}
 
 /** Texto de uma mensagem do utilizador repetida pelo Claude (string ou blocos). */
 export function replayText(content: unknown): string {
@@ -155,6 +249,10 @@ export function applyClaudeEvent(ev: any, update: (fn: (m: Msg) => Msg) => void,
     agents(op.apply);
     for (const id of op.launched) update((m) => agentPart(m, id));
     if (op.only) return true;
+  }
+  if (ev?.type === EVENT_PREFIX + 'image') {
+    update((m) => addImage(m, ev.image));
+    return true;
   }
   if (ev?.type === 'stream_event') {
     const e = ev.event;

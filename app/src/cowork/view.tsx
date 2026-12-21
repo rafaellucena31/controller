@@ -2,7 +2,8 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { PRODUCT_NAME } from '../shared';
 import { AgentsBadge, AgentsCtx } from '../renderer/agents-ui';
-import { EFFORTS, EngineCtx, MAX_ATTACHMENTS, MAX_ATTACH_BYTES, MODELS, MessageView, fmtSize, toBase64, type Att } from '../renderer/chat';
+import { fetchImage, imageCache } from '../renderer/agent';
+import { EFFORTS, EngineCtx, ImageLoaderCtx, MAX_ATTACHMENTS, MAX_ATTACH_BYTES, MODELS, MessageView, fmtSize, toBase64, type Att } from '../renderer/chat';
 import type { Hello, LinkState, Session } from './conn';
 import { FilesPanel } from './files';
 import { Room } from './room';
@@ -59,6 +60,9 @@ export function ChatView({ session, hello, onExit }: { session: Session; hello: 
   const [files, setFiles] = useState(false);
   const [shown, setShown] = useState(PAGE);
   const [toast, setToast] = useState('');
+  // As imagens que o modelo mostrou: vêm do hub pela ligação do link, uma vez cada.
+  const [images] = useState(() => imageCache((image) => fetchImage(session, image, 'guest.image')));
+  useEffect(() => images.clear, [images]);
   const scroller = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   const full = hello.level === 'full';
@@ -190,9 +194,11 @@ export function ChatView({ session, hello, onExit }: { session: Session; hello: 
         )}
         <EngineCtx.Provider value={hello.engine}>
           <AgentsCtx.Provider value={room.agents}>
-            {room.msgs.slice(hidden).map((m, i) => (
-              <MessageView key={hidden + i} m={m} />
-            ))}
+            <ImageLoaderCtx.Provider value={images.load}>
+              {room.msgs.slice(hidden).map((m, i) => (
+                <MessageView key={hidden + i} m={m} />
+              ))}
+            </ImageLoaderCtx.Provider>
           </AgentsCtx.Provider>
         </EngineCtx.Provider>
       </div>

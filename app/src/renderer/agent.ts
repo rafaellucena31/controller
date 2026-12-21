@@ -296,6 +296,82 @@ export interface CodexInfo {
 export interface HistoryMessage {
   role: 'user' | 'assistant';
   text: string;
+  /** As imagens mostradas antes desta resposta (hubs com images). */
+  images?: ChatImage[];
+}
+
+/**
+ * Uma imagem que o modelo mostrou na conversa: um ficheiro da máquina
+ * (show_image) ou uma captura do ecrã dela (screenshot). Os bytes ficam no hub
+ * e vêm por image.get.
+ */
+export interface ChatImage {
+  id: string;
+  name: string;
+  media_type: string;
+  size: number;
+  width?: number;
+  height?: number;
+  time?: string;
+  /** A máquina de onde veio. */
+  host?: string;
+}
+
+/** O hub manda as imagens em blocos (image.get), para caberem nas mensagens da ligação. */
+interface ImageBlock {
+  offset: number;
+  size: number;
+  data?: string;
+  eof?: boolean;
+}
+
+/** Quem sabe pedir ao hub: o agent local, ou a ligação de um convidado. */
+export interface Caller {
+  call<T = any>(method: string, params?: any): Promise<T>;
+}
+
+/** Vai buscar ao hub, bloco a bloco, os bytes de uma imagem da conversa. Um convidado pede-a por guest.image. */
+export async function fetchImage(client: Caller, image: ChatImage, method = 'image.get'): Promise<Blob> {
+  const parts: BlobPart[] = [];
+  let offset = 0;
+  for (;;) {
+    const b = await client.call<ImageBlock>(method, { id: image.id, offset });
+    if (b.offset !== offset) throw new Error('O hub respondeu com outra parte da imagem.');
+    const bin = atob(b.data ?? '');
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    parts.push(bytes);
+    offset += bytes.length;
+    if (b.eof || offset >= b.size) break;
+    if (bytes.length === 0) throw new Error('O hub deixou de mandar a imagem a meio.');
+  }
+  if (offset === 0) throw new Error('A imagem veio vazia.');
+  return new Blob(parts, { type: image.media_type || 'image/png' });
+}
+
+/**
+ * As imagens já vistas: cada uma vem do hub uma vez e fica (num endereço
+ * blob:) até clear. Um erro não fica guardado, para o «Tentar outra vez»
+ * pedir de novo.
+ */
+export function imageCache(fetch: (image: ChatImage) => Promise<Blob>): { load: (image: ChatImage) => Promise<string>; clear: () => void } {
+  const urls = new Map<string, Promise<string>>();
+  return {
+    load(image) {
+      const had = urls.get(image.id);
+      if (had) return had;
+      const p = Promise.resolve()
+        .then(() => fetch(image))
+        .then((blob) => URL.createObjectURL(blob));
+      urls.set(image.id, p);
+      p.catch(() => urls.get(image.id) === p && urls.delete(image.id));
+      return p;
+    },
+    clear() {
+      for (const p of urls.values()) p.then((u) => URL.revokeObjectURL(u), () => {});
+      urls.clear();
+    },
+  };
 }
 
 export interface TurnResult {

@@ -3,7 +3,7 @@
 // o pedido do COMPILOT, de outro link ou do telemóvel.
 import { settleAgents, type AgentRun } from '../renderer/agents';
 import { EVENT_PREFIX } from '../shared';
-import { appendText, applyClaudeEvent, closeReply, replayText, splitForInject, textMsg, tidyPrompt, type Att, type Msg } from '../renderer/chat';
+import { appendText, applyClaudeEvent, closeReply, historyMsg, replayText, splitForInject, textMsg, tidyPrompt, type Att, type Msg } from '../renderer/chat';
 
 export interface RoomState {
   title: string;
@@ -79,7 +79,7 @@ export class Room {
         this.state = { title: ev.title ?? '', online: !!ev.online, guests: ev.guests ?? 1, model: ev.model ?? '', effort: ev.effort ?? '' };
         break;
       case 'cowork_history':
-        this.msgs = (ev.messages ?? []).filter((m: any) => m.text?.trim()).map((m: any) => textMsg(m.role, m.role === 'user' ? tidyPrompt(m.text) : m.text));
+        this.msgs = (ev.messages ?? []).filter((m: any) => m.text?.trim()).map(historyMsg);
         this.agents = [];
         this.turn = '';
         this.live = false;

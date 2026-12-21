@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { hubAddressError, LOCK_BACKGROUNDS, LOCK_REVEAL_CLICKS, machineDisplayName, MAX_MACHINE_NAME, NOTIFY_SOUNDS, type MachineShare, type AgentState, type AppearanceInfo, type CompilotApi, type CopilotInfo, type Executor, type PublicSettings, type SettingsPatch } from '../shared';
-import { AgentClient, type AdminStatus, type AttachResult, type CodexInfo, type ExtractConfig, type ExtractInfo, type HistoryMessage, type LinkStatus, type Plan, type Project, type Session, type TurnResult } from './agent';
+import { AgentClient, fetchImage, imageCache, type AdminStatus, type AttachResult, type CodexInfo, type ExtractConfig, type ExtractInfo, type HistoryMessage, type LinkStatus, type Plan, type Project, type Session, type TurnResult } from './agent';
 import { settleAgents, toolDetail, toolName, type AgentRun } from './agents';
 import { AgentsBadge, AgentsCtx } from './agents-ui';
-import { EFFORTS, EngineCtx, MAX_ATTACHMENTS, MAX_ATTACH_BYTES, MODELS, MessageView, appendText, applyClaudeEvent, closeReply, fmtSize, fromPhone, replayText, splitForInject, textMsg, tidyPrompt, toBase64, upsertTool, type Att, type Engine, type Msg } from './chat';
+import { EFFORTS, EngineCtx, ImageLoaderCtx, MAX_ATTACHMENTS, MAX_ATTACH_BYTES, MODELS, MessageView, appendText, applyClaudeEvent, closeReply, fmtSize, fromPhone, historyMsg, replayText, splitForInject, textMsg, toBase64, upsertTool, type Att, type Engine, type Msg } from './chat';
 import { CoworkDialog, IconPeople, type Share, useCoworkLinks } from './coworking';
 import { IconLock, LockScreen, lockBackgroundStyle, lockImageUrl } from './lock';
 import { EnvView } from './envvars';
@@ -1603,6 +1603,17 @@ function App() {
   const clientRef = useRef<AgentClient | null>(null);
   clientRef.current = client;
 
+  // As imagens das conversas: cada uma vem do hub uma vez e fica até a app fechar.
+  // Um erro não fica guardado, para o «Tentar outra vez» pedir de novo.
+  const [loadImage] = useState(
+    () =>
+      imageCache((image) => {
+        const c = clientRef.current;
+        if (!c) throw new Error('Sem ligação ao hub.');
+        return fetchImage(c, image);
+      }).load,
+  );
+
   // Artefactos: a cópia vem do hub e abre numa janela sem rede.
   const openArtifact = useCallback(
     async (url: string, opts: { refetch?: boolean } = {}) => {
@@ -1977,7 +1988,7 @@ function App() {
       .call<HistoryMessage[]>('session.history', { session: key })
       .then((ms) => {
         if (view.current !== v) return; // ao voltar a esta conversa o histórico é pedido de novo
-        const hist = (ms ?? []).filter((m) => m.text.trim() !== '').map((m) => textMsg(m.role, m.role === 'user' ? tidyPrompt(m.text) : m.text));
+        const hist = (ms ?? []).filter((m) => m.text.trim() !== '' || (m.images?.length ?? 0) > 0).map(historyMsg);
         // O que foi enviado entretanto fica a seguir ao histórico.
         patchChat(key, (ch) => ({ ...ch, msgs: [...hist, ...ch.msgs] }));
       })
@@ -2427,7 +2438,7 @@ function App() {
     try {
       // O hub corta o histórico antes deste pedido: o que ele já fez vem pelos eventos.
       const ms = await c.call<HistoryMessage[]>('session.history', { session: sid }).catch(() => null);
-      const hist = (ms ?? []).filter((m) => m.text.trim() !== '').map((m) => textMsg(m.role, m.role === 'user' ? tidyPrompt(m.text) : m.text));
+      const hist = (ms ?? []).filter((m) => m.text.trim() !== '' || (m.images?.length ?? 0) > 0).map(historyMsg);
       // Se a última pergunta é a mesma, o que está à vista está em dia, e tem as
       // ferramentas e os agentes que o histórico não traz.
       const lastAsked = (list: Msg[]) => replyText(list.filter((m) => m.role === 'user').pop());
@@ -3311,9 +3322,11 @@ function App() {
             )}
             <EngineCtx.Provider value={engine}>
               <AgentsCtx.Provider value={current?.agents ?? NO_AGENTS}>
-                {messages.slice(hidden).map((m, i) => (
-                  <MessageView key={hidden + i} m={m} />
-                ))}
+                <ImageLoaderCtx.Provider value={loadImage}>
+                  {messages.slice(hidden).map((m, i) => (
+                    <MessageView key={hidden + i} m={m} />
+                  ))}
+                </ImageLoaderCtx.Provider>
               </AgentsCtx.Provider>
             </EngineCtx.Provider>
           </div>

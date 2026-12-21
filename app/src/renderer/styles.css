@@ -704,6 +704,76 @@ button.icon-btn:hover:not(:disabled) {
   color: var(--warn);
   font-size: 13px;
 }
+/* Uma imagem que o modelo mostrou (show_image, screenshot). */
+.shown-image {
+  margin: 8px 0;
+  max-width: min(100%, 640px);
+}
+.shown-image > img,
+.shown-image-wait {
+  display: block;
+  width: 100%;
+  max-height: 520px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.shown-image > img {
+  object-fit: contain;
+  background: var(--panel);
+  cursor: zoom-in;
+}
+.shown-image-wait {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 12px;
+  color: var(--muted);
+  font-size: 13px;
+  text-align: center;
+}
+.shown-image-caption {
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.image-full {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  background: rgba(0, 0, 0, 0.95);
+}
+.image-full-bar {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 10px 16px;
+  color: #e8e8e8;
+  font-size: 13px;
+}
+.image-full-bar span {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.image-full-bar a {
+  color: var(--accent);
+  text-decoration: none;
+}
+.image-full > img {
+  flex: 1;
+  min-height: 0;
+  margin: 0 16px 16px;
+  object-fit: contain;
+  cursor: default;
+}
 .tool {
   display: inline-flex;
   max-width: 100%;

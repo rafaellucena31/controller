@@ -250,7 +250,7 @@ export class Session {
     const w = this.wire;
     if (!w) throw new Error('Sem ligação. Tenta outra vez quando ela voltar.');
     const body = JSON.stringify(params);
-    const size = body.length + (method === 'guest.file' ? 350000 : 0); // um bloco lido vem na resposta
+    const size = body.length + (method === 'guest.file' || method === 'guest.image' ? 350000 : 0); // um bloco lido vem na resposta
     this.bytes += size;
     let fail!: () => void;
     const lost = new Promise<never>((_, reject) => {

@@ -128,4 +128,14 @@ class FakeDevice implements Device {
 
   @override
   Future<void> fullScreen(bool on) async => fullScreens.add(on);
+
+  /// Os ecrãs das definições que a app pediu para abrir.
+  final List<SystemScreen> screens = [];
+  Object? screenError;
+
+  @override
+  Future<void> openSystemScreen(SystemScreen screen) async {
+    if (screenError != null) throw screenError!;
+    screens.add(screen);
+  }
 }

@@ -1,6 +1,7 @@
 // O que a app pede ao sistema do aparelho, fora do Flutter: saber quando a
-// rede muda (outro Wi-Fi, dados móveis), abrir um ficheiro noutra app e
-// esconder as barras do sistema (o ecrã inteiro). No
+// rede muda (outro Wi-Fi, dados móveis), abrir um ficheiro noutra app,
+// esconder as barras do sistema (o ecrã inteiro) e abrir um ecrã das
+// definições do aparelho (o teclado físico, para a Ajuda). No
 // Android é o canal «compilot/device» da MainActivity; nos outros sistemas
 // (e nos testes) não há canal e nada disto acontece.
 
@@ -23,7 +24,21 @@ abstract class Device {
   /// navegação e, no Samsung DeX, a barra de título da janela. Escondidas,
   /// aparecem por instantes ao deslizar do topo (ou com o rato lá).
   Future<void> fullScreen(bool on);
+
+  /// Abre um ecrã das definições do aparelho, por cima da app.
+  Future<void> openSystemScreen(SystemScreen screen);
 }
+
+/// Os ecrãs das definições do aparelho que a app sabe abrir.
+enum SystemScreen {
+  /// O teclado físico: o esquema das teclas de cada teclado ligado.
+  physicalKeyboard,
+
+  /// As definições do teclado do ecrã em uso (o Teclado Samsung, por exemplo).
+  keyboard,
+}
+
+const _noSettings = 'Neste sistema a app não sabe abrir as definições do aparelho.';
 
 /// Um aparelho sem nada disto (testes, sistemas onde a app não tem canal).
 class NoDevice implements Device {
@@ -40,6 +55,9 @@ class NoDevice implements Device {
 
   @override
   Future<void> fullScreen(bool on) async {}
+
+  @override
+  Future<void> openSystemScreen(SystemScreen screen) => Future.error(DeviceException(_noSettings));
 }
 
 class DeviceException implements Exception {
@@ -108,6 +126,17 @@ class NativeDevice implements Device {
       // sem canal (outro sistema): as barras ficam como estão
     } on PlatformException {
       // o sistema recusou: as barras ficam como estão
+    }
+  }
+
+  @override
+  Future<void> openSystemScreen(SystemScreen screen) async {
+    try {
+      await _channel.invokeMethod<void>('settings', {'screen': screen.name});
+    } on PlatformException {
+      throw DeviceException('Este aparelho não tem esse ecrã nas definições: procura-o à mão.');
+    } on MissingPluginException {
+      throw DeviceException(_noSettings);
     }
   }
 }

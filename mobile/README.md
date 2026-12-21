@@ -112,8 +112,22 @@ app (imagem do ecrã)        ◄── hub ◄── máquina: captura o ecrã q
   para ler texto pequeno, mais lento pelo relay.
 - A página usa sempre o **ecrã inteiro**: sem barras do sistema e, no
   Samsung DeX, sem a barra de título da janela. Voltam ao fechar a página.
+- Limites: só máquinas Windows, só o ecrã principal; o ecrã de bloqueio do
+  Windows e as janelas de administrador não se deixam controlar. Precisa de
+  um hub com `screen` e do COMPILOT da máquina atualizado.
 
 ### Tablet com teclado físico e Samsung DeX
+
+A área **Ajuda** (na calha, abaixo de Definições) explica o que se acerta no
+Android, com botões que abrem o ecrã certo:
+
+- **Acentos, ? e ~ trocados**: o Android escolhe o esquema do teclado físico
+  pela língua do Teclado Samsung, e em «Português (BR)» fica o «Brasileiro».
+  Escolhe-se «Português» em Configurações → Gerenciamento geral → Teclado
+  físico → o teclado → a língua.
+- **A barra em baixo ao escrever** é do Teclado Samsung: desliga-se nas
+  definições dele, «Estilo e formato» → «Exibir barra de ferramentas com
+  teclado físico».
 
 Em **Definições → Aparência**:
 
@@ -121,14 +135,20 @@ Em **Definições → Aparência**:
   da janela (branca com o tema claro do tablet). Voltam por instantes ao
   deslizar do topo, ou com o rato lá em cima.
 - **Sugestões do teclado**: desligadas, a caixa das mensagens pede ao teclado
-  que não sugira nem corrija. É o que faz o Teclado Samsung, com um teclado
-  físico ligado, mostrar a barra das sugestões em baixo (com F1–F4).
+  que não sugira nem corrija. Sozinhas não tiram a barra de baixo: no lugar
+  das sugestões o Teclado Samsung mostra a barra de ferramentas (ver Ajuda).
+
+Na conversa, com o teclado físico:
+
+- Enter envia; Shift+Enter muda de linha.
+- Uma letra carregada com o foco fora da caixa (depois de clicar numa
+  mensagem ou num botão) vai para a caixa e fica lá escrita.
+- **Shift+Tab** passa o foco da caixa para as mensagens (ficam com um
+  contorno e a lista das teclas): ↑ ↓ rolam um pouco, PgUp e PgDn uma
+  página, Home e End vão ao princípio e ao fim. Shift+Tab volta à caixa.
 - O Teclado Samsung devolve à caixa o texto que acabou de seguir com o Enter
   (a palavra que estava «em composição», sublinhada); a app apaga esse
   regresso durante um segundo e meio depois de enviar.
-- Limites: só máquinas Windows, só o ecrã principal; o ecrã de bloqueio do
-  Windows e as janelas de administrador não se deixam controlar. Precisa de
-  um hub com `screen` e do COMPILOT da máquina atualizado.
 
 ### Ver o conteúdo de um ficheiro
 

@@ -15,6 +15,7 @@ import '../../state/chat_store.dart';
 import '../../state/settings.dart';
 import '../common.dart';
 import '../theme.dart';
+import 'chat_keys.dart';
 import 'messages.dart';
 
 const maxAttachments = 10;
@@ -61,13 +62,22 @@ class Composer extends StatefulWidget {
   final VoidCallback onNew;
   final VoidCallback? onFork;
   final void Function(String url) onArtifact;
-  const Composer({super.key, required this.chat, required this.onNew, required this.onFork, required this.onArtifact});
+
+  /// Shift+Tab na caixa: o foco passa para a conversa (para a rolar).
+  final VoidCallback? onLeave;
+  const Composer(
+      {super.key,
+      required this.chat,
+      required this.onNew,
+      required this.onFork,
+      required this.onArtifact,
+      this.onLeave});
 
   @override
-  State<Composer> createState() => _ComposerState();
+  State<Composer> createState() => ComposerState();
 }
 
-class _ComposerState extends State<Composer> {
+class ComposerState extends State<Composer> {
   final _text = TextEditingController();
   final _focus = FocusNode();
   final List<Attachment> _atts = [];
@@ -87,6 +97,21 @@ class _ComposerState extends State<Composer> {
       }
       setState(() {});
     });
+  }
+
+  /// Põe o foco na caixa (o teclado volta a escrever nela).
+  void focus() => _focus.requestFocus();
+
+  /// Escreve [chars] onde está o cursor (no fim, se a caixa nunca o teve) e
+  /// põe lá o foco: uma tecla carregada com o foco fora da caixa.
+  void type(String chars) {
+    final v = _text.value;
+    final sel = v.selection.isValid ? v.selection : TextSelection.collapsed(offset: v.text.length);
+    _text.value = TextEditingValue(
+      text: v.text.replaceRange(sel.start, sel.end, chars),
+      selection: TextSelection.collapsed(offset: sel.start + chars.length),
+    );
+    _focus.requestFocus();
   }
 
   /// A caixa fica vazia: [text] seguiu (ou era um comando da app).
@@ -256,8 +281,13 @@ class _ComposerState extends State<Composer> {
               ),
               Expanded(
                 child: Focus(
-                  // Com teclado físico (tablet): Enter envia, Shift+Enter muda de linha.
+                  // Com teclado físico (tablet): Enter envia, Shift+Enter muda de linha e
+                  // Shift+Tab passa o foco para a conversa.
                   onKeyEvent: (_, ev) {
+                    if (isShiftTab(ev) && widget.onLeave != null) {
+                      widget.onLeave!();
+                      return KeyEventResult.handled;
+                    }
                     if (ev is KeyDownEvent &&
                         ev.logicalKey == LogicalKeyboardKey.enter &&
                         !HardwareKeyboard.instance.isShiftPressed) {

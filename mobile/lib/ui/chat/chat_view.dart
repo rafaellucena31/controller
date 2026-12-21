@@ -1,10 +1,15 @@
 // Uma conversa: o cabeçalho (título, uso, controlo remoto, agentes), as
 // mensagens, a fila e o compositor. Serve tanto no painel do tablet como no
 // ecrã inteiro do telemóvel ([ChatPage]).
+//
+// Com um teclado físico o foco não se perde: uma letra carregada fora da
+// caixa vai para ela, e Shift+Tab passa o foco para as mensagens, que as
+// setas rolam (chat_keys.dart).
 
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../api/models.dart';
 import '../../state/app_state.dart';
@@ -16,6 +21,7 @@ import '../memory/memory_links.dart';
 import '../theme.dart';
 import '../usage.dart';
 import 'artifact_page.dart';
+import 'chat_keys.dart';
 import 'composer.dart';
 import 'files_sheet.dart';
 import 'messages.dart';
@@ -80,10 +86,15 @@ class _ChatViewState extends State<ChatView> {
   Timer? _usageTimer;
   Timer? _filesTimer;
   late AppState _app;
+  ModalRoute<dynamic>? _route;
+  final _scroll = ScrollController();
+  final _listFocus = FocusNode(debugLabel: 'mensagens');
+  final _composer = GlobalKey<ComposerState>();
 
   @override
   void initState() {
     super.initState();
+    FocusManager.instance.addLateKeyEventHandler(_lateKey);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       _app.chats.show(widget.chat);
@@ -100,14 +111,79 @@ class _ChatViewState extends State<ChatView> {
   void didChangeDependencies() {
     super.didChangeDependencies();
     _app = AppScope.read(context);
+    _route = ModalRoute.of(context);
   }
 
   @override
   void dispose() {
+    FocusManager.instance.removeLateKeyEventHandler(_lateKey);
     _usageTimer?.cancel();
     _filesTimer?.cancel();
     _app.chats.hide(widget.chat);
+    _scroll.dispose();
+    _listFocus.dispose();
     super.dispose();
+  }
+
+  /// Uma tecla com o foco nas mensagens: Shift+Tab volta à caixa.
+  KeyEventResult _listKey(FocusNode _, KeyEvent ev) {
+    if (isShiftTab(ev)) {
+      _composer.currentState?.focus();
+      return KeyEventResult.handled;
+    }
+    return _key(ev);
+  }
+
+  /// Uma tecla que nenhum widget com foco usou (o foco num botão, em lado
+  /// nenhum). Não com outra página ou janela por cima, nem com o foco numa
+  /// caixa de texto: essa recebe o que se escreve pelo teclado do sistema.
+  KeyEventResult _lateKey(KeyEvent ev) {
+    if (!mounted || !(_route?.isCurrent ?? true) || _inTextField()) return KeyEventResult.ignored;
+    return _key(ev);
+  }
+
+  static bool _inTextField() {
+    final ctx = FocusManager.instance.primaryFocus?.context;
+    return ctx != null && (ctx.widget is EditableText || ctx.findAncestorStateOfType<EditableTextState>() != null);
+  }
+
+  /// Uma letra vai para a caixa (e fica lá escrita); as setas, PgUp, PgDn,
+  /// Home e End rolam as mensagens.
+  KeyEventResult _key(KeyEvent ev) {
+    if (ev is KeyUpEvent) return KeyEventResult.ignored;
+    final k = HardwareKeyboard.instance;
+    final typed = typedText(ev,
+        ctrl: k.isControlPressed,
+        leftAlt: k.logicalKeysPressed.contains(LogicalKeyboardKey.altLeft),
+        meta: k.isMetaPressed);
+    final composer = _composer.currentState;
+    if (typed != null && composer != null) {
+      composer.type(typed);
+      return KeyEventResult.handled;
+    }
+    // Com Shift as setas alargam a seleção do texto das mensagens.
+    if (k.isShiftPressed || k.isControlPressed || k.isAltPressed || k.isMetaPressed || !_scroll.hasClients) {
+      return KeyEventResult.ignored;
+    }
+    final pos = _scroll.position;
+    final to = scrollTarget(ev.logicalKey,
+        pixels: pos.pixels, viewport: pos.viewportDimension, min: pos.minScrollExtent, max: pos.maxScrollExtent);
+    if (to == null) return KeyEventResult.ignored;
+    _scroll.jumpTo(to);
+    if (ev.logicalKey == LogicalKeyboardKey.home) _toTop(5);
+    return KeyEventResult.handled;
+  }
+
+  /// O princípio só se sabe ao lá chegar: a lista desenha as mensagens à
+  /// medida e a altura total cresce. Volta-se lá até ela parar de crescer.
+  void _toTop(int tries) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_scroll.hasClients || tries <= 0) return;
+      final pos = _scroll.position;
+      if (pos.pixels >= pos.maxScrollExtent) return;
+      _scroll.jumpTo(pos.maxScrollExtent);
+      _toTop(tries - 1);
+    });
   }
 
   Chat get chat => widget.chat;
@@ -226,49 +302,112 @@ class _ChatViewState extends State<ChatView> {
               color: p.ok,
             ),
           Expanded(
-            child: chat.loadingHistory && msgs.isEmpty
-                ? const Center(child: CircularProgressIndicator())
-                : chat.historyError.isNotEmpty && msgs.isEmpty
-                    ? EmptyState(
-                        icon: Icons.error_outline,
-                        text: chat.historyError,
-                        action: OutlinedButton(onPressed: () => _menu('reload'), child: const Text('Tentar de novo')),
-                      )
-                    : msgs.isEmpty
-                        ? EmptyState(
-                            icon: Icons.chat_bubble_outline,
-                            text: app.connected
-                                ? 'Escreve o primeiro pedido desta conversa.'
-                                : 'Sem ligação ao hub.',
-                          )
-                        : SelectionArea(
-                            child: ListView.builder(
-                              // De baixo para cima: a lista fica colada ao fim enquanto a resposta cresce.
-                              reverse: true,
-                              padding: const EdgeInsets.symmetric(vertical: 8),
-                              itemCount: visible.length + (start > 0 ? 1 : 0),
-                              itemBuilder: (context, i) {
-                                if (i == visible.length) {
-                                  return Center(
-                                    child: TextButton(
-                                      onPressed: () => setState(() => _shown += _page),
-                                      child: Text('Ver mensagens anteriores ($start)'),
-                                    ),
-                                  );
-                                }
-                                final m = visible[visible.length - 1 - i];
-                                return _Centered(child: MessageView(msg: m, agents: chat.agents, codex: codex));
-                              },
+            child: _Focusable(
+              focusNode: _listFocus,
+              onKeyEvent: _listKey,
+              child: chat.loadingHistory && msgs.isEmpty
+                  ? const Center(child: CircularProgressIndicator())
+                  : chat.historyError.isNotEmpty && msgs.isEmpty
+                      ? EmptyState(
+                          icon: Icons.error_outline,
+                          text: chat.historyError,
+                          action: OutlinedButton(onPressed: () => _menu('reload'), child: const Text('Tentar de novo')),
+                        )
+                      : msgs.isEmpty
+                          ? EmptyState(
+                              icon: Icons.chat_bubble_outline,
+                              text: app.connected
+                                  ? 'Escreve o primeiro pedido desta conversa.'
+                                  : 'Sem ligação ao hub.',
+                            )
+                          : SelectionArea(
+                              child: ListView.builder(
+                                controller: _scroll,
+                                // De baixo para cima: a lista fica colada ao fim enquanto a resposta cresce.
+                                reverse: true,
+                                padding: const EdgeInsets.symmetric(vertical: 8),
+                                itemCount: visible.length + (start > 0 ? 1 : 0),
+                                itemBuilder: (context, i) {
+                                  if (i == visible.length) {
+                                    return Center(
+                                      child: TextButton(
+                                        onPressed: () => setState(() => _shown += _page),
+                                        child: Text('Ver mensagens anteriores ($start)'),
+                                      ),
+                                    );
+                                  }
+                                  final m = visible[visible.length - 1 - i];
+                                  return _Centered(child: MessageView(msg: m, agents: chat.agents, codex: codex));
+                                },
+                              ),
                             ),
-                          ),
+            ),
           ),
           if (chat.queue.isNotEmpty) _QueueStrip(chat: chat),
           const Divider(),
           _Centered(
-            child: Composer(chat: chat, onNew: _newChat, onFork: _fork, onArtifact: _artifact),
+            child: Composer(
+              key: _composer,
+              chat: chat,
+              onNew: _newChat,
+              onFork: _fork,
+              onArtifact: _artifact,
+              onLeave: _listFocus.requestFocus,
+            ),
           ),
         ]);
       },
+    );
+  }
+}
+
+/// As mensagens com o foco do teclado: um contorno e, em baixo, as teclas
+/// que servem ali.
+class _Focusable extends StatelessWidget {
+  final FocusNode focusNode;
+  final FocusOnKeyEventCallback onKeyEvent;
+  final Widget child;
+  const _Focusable({required this.focusNode, required this.onKeyEvent, required this.child});
+
+  @override
+  Widget build(BuildContext context) {
+    final p = Palette.of(context);
+    return Focus(
+      focusNode: focusNode,
+      onKeyEvent: onKeyEvent,
+      child: ListenableBuilder(
+        listenable: focusNode,
+        child: child,
+        builder: (context, child) {
+          final on = focusNode.hasFocus;
+          return Stack(children: [
+            Positioned.fill(
+              child: DecoratedBox(
+                position: DecorationPosition.foreground,
+                decoration: BoxDecoration(
+                  border: Border.all(color: on ? p.accent.withValues(alpha: 0.7) : Colors.transparent, width: 2),
+                ),
+                child: child,
+              ),
+            ),
+            if (on)
+              Positioned(
+                right: 12,
+                bottom: 10,
+                child: IgnorePointer(
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(color: p.panel2, borderRadius: BorderRadius.circular(8)),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                      child: Text('↑ ↓ PgUp PgDn rolam · Shift+Tab volta à caixa',
+                          style: TextStyle(color: p.muted, fontSize: 12)),
+                    ),
+                  ),
+                ),
+              ),
+          ]);
+        },
+      ),
     );
   }
 }

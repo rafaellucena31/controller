@@ -1,5 +1,5 @@
-// A moldura da app depois de ligada: as cinco áreas (Conversas, Memória,
-// Coworking, Remote, Definições) e a faixa do estado da ligação.
+// A moldura da app depois de ligada: as seis áreas (Conversas, Memória,
+// Coworking, Remote, Definições, Ajuda) e a faixa do estado da ligação.
 //
 //   telemóvel (< 720)            tablet (>= 720)
 //   ┌──────────────┐             ┌────┬─────────┬──────────────┐
@@ -30,6 +30,7 @@ import 'common.dart';
 import 'conversations.dart';
 import 'screen/remote_screen.dart';
 import 'cowork/cowork_screen.dart';
+import 'help/help_screen.dart';
 import 'memory/memory_screen.dart';
 import 'settings/settings_screen.dart';
 import 'theme.dart';
@@ -221,6 +222,7 @@ class _ShellState extends State<Shell> {
       (Icons.groups_outlined, Icons.groups, 'Coworking', guests, null),
       (Icons.desktop_windows_outlined, Icons.desktop_windows, 'Remote', 0, null),
       (Icons.settings_outlined, Icons.settings, 'Definições', 0, null),
+      (Icons.help_outline, Icons.help, 'Ajuda', 0, null),
     ];
 
     Widget icon(IconData i, int badge, Color? color) => badge > 0
@@ -262,7 +264,8 @@ class _ShellState extends State<Shell> {
       1 => const MemoryScreen(),
       2 => const CoworkScreen(),
       3 => const RemoteScreen(),
-      _ => const SettingsScreen(),
+      4 => const SettingsScreen(),
+      _ => const HelpScreen(),
     };
 
     // A zona da barra de estado fica da cor do cabeçalho da aba: só as

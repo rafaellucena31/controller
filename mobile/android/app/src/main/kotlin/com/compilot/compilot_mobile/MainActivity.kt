@@ -8,9 +8,11 @@ import android.net.Network
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
+import android.view.inputmethod.InputMethodManager
 import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
@@ -20,8 +22,8 @@ import java.io.File
 
 // O canal «compilot/device» (lib/core/device.dart): avisa a app quando a rede
 // muda, para ela confirmar logo a ligação ao hub, abre noutra app um ficheiro
-// que a app descarregou para a sua pasta «abrir», e esconde as barras do
-// sistema (o ecrã inteiro).
+// que a app descarregou para a sua pasta «abrir», esconde as barras do
+// sistema (o ecrã inteiro) e abre ecrãs das definições (os da Ajuda).
 class MainActivity : FlutterActivity() {
     private var channel: MethodChannel? = null
     private var network: ConnectivityManager.NetworkCallback? = null
@@ -41,6 +43,7 @@ class MainActivity : FlutterActivity() {
                     applyBars()
                     result.success(null)
                 }
+                "settings" -> openScreen(call.argument<String>("screen") ?: "", result)
                 else -> result.notImplemented()
             }
         }
@@ -83,6 +86,37 @@ class MainActivity : FlutterActivity() {
         val keep = window.decorView.systemUiVisibility and hide.inv()
         @Suppress("DEPRECATION")
         window.decorView.systemUiVisibility = if (fullScreen) keep or hide else keep
+    }
+
+    // Um ecrã das definições do Android: o do teclado físico (o esquema das
+    // teclas) ou as definições do teclado do ecrã em uso. Se o aparelho não o
+    // tiver, tenta-se o seguinte da lista.
+    private fun openScreen(which: String, result: MethodChannel.Result) {
+        val list = Intent(Settings.ACTION_INPUT_METHOD_SETTINGS)
+        val intents = when (which) {
+            "physicalKeyboard" -> listOf(Intent(Settings.ACTION_HARD_KEYBOARD_SETTINGS), list)
+            "keyboard" -> listOfNotNull(keyboardSettings(), list)
+            else -> emptyList()
+        }
+        for (i in intents) {
+            try {
+                startActivity(i)
+                result.success(null)
+                return
+            } catch (_: ActivityNotFoundException) {
+            } catch (_: SecurityException) {
+            }
+        }
+        result.error("no-screen", "o aparelho não tem este ecrã", null)
+    }
+
+    // As definições do próprio teclado do ecrã em uso (as do Teclado Samsung).
+    private fun keyboardSettings(): Intent? {
+        val id = Settings.Secure.getString(contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD) ?: return null
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager ?: return null
+        val info = imm.inputMethodList.firstOrNull { it.id == id } ?: return null
+        val activity = info.settingsActivity ?: return null
+        return Intent(Intent.ACTION_MAIN).setClassName(info.packageName, activity)
     }
 
     // A rede por omissão mudou (outro Wi-Fi, dados móveis) ou voltou.

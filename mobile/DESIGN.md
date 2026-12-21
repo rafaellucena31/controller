@@ -222,6 +222,32 @@ show(conversa) / a app volta à frente com ela aberta ────────�
   que a lista das máquinas chegue pela ligação nova, e limpa `reopen`: quem
   veio abrir o ecrã não quer a conversa que lá estava aberta por cima dele.
 
+### Teclado físico na conversa
+
+- **Uma letra fora da caixa vai para ela.** A conversa regista um tratador
+  tardio (`FocusManager.addLateKeyEventHandler`): só é chamado quando nenhum
+  widget com foco usou a tecla. Não faz nada com outra página ou janela por
+  cima, nem com o foco numa caixa de texto (essa recebe o que se escreve pelo
+  teclado do sistema). `typedText` decide o que escreve: o AltGr conta (só o
+  Alt da esquerda é atalho, o @ e o € de um teclado português vêm do AltGr).
+  `ComposerState.type` escreve no cursor e põe o foco na caixa.
+- **Shift+Tab** troca o foco entre a caixa (`Composer.onLeave`) e as
+  mensagens (um `Focus` «mensagens» com contorno e a lista das teclas). Lá,
+  `scrollTarget` diz para onde rolar a lista de baixo para cima. A lista
+  desenha as mensagens à medida e a altura cresce ao chegar ao princípio:
+  Home volta lá, frame a frame, até ela parar de crescer.
+- Limite: um acento «morto» (´, ~) carregado com o foco fora da caixa não se
+  junta à letra seguinte, que já vai pelo teclado do sistema.
+
+### A área «Ajuda»
+
+- O que fica fora da app. Os botões usam o método `settings` do canal
+  `compilot/device`: `physicalKeyboard` abre `ACTION_HARD_KEYBOARD_SETTINGS`,
+  `keyboard` abre as definições do teclado do ecrã em uso (a
+  `settingsActivity` do `InputMethodInfo`); se faltarem, a lista dos
+  teclados. Os nomes dos menus no texto são os do tablet (Samsung, português
+  do Brasil).
+
 ## Rede local primeiro, relay depois
 
 Um perfil em modo **Auto** tem as duas rotas e o núcleo corre-as ao mesmo
@@ -322,6 +348,8 @@ O núcleo corre sem ferramentas (`tools.New(nil, nil)`), como o `--serve` sem
 | `internal/screen/` | O ecrã de uma máquina: captura (JPEG, só quando muda) e rato/teclado (`SendInput`). Windows. |
 | `internal/agent/screen.go`, `internal/hub/screen.go` | A sessão de ecrã na máquina (opção, fins) e o encaminhamento no hub. |
 | `mobile/lib/ui/screen/` | `remote_screen.dart` (a área «Remote»: máquinas, estado, «Abrir»), `screen_page.dart` (a página) e `screen_view.dart` (as contas: encaixe, pontos, fila de eventos). |
+| `mobile/lib/ui/chat/chat_keys.dart` | As teclas da conversa: o que rola as mensagens e o que escreve na caixa. |
+| `mobile/lib/ui/help/` | `help_screen.dart`: a área «Ajuda» (teclado físico no Android, atalhos). |
 | `mobile/lib/core/` | `native.dart` (FFI), `agent_client.dart` (protocolo), `core_session.dart`. |
 | `mobile/lib/api/` | `hub_api.dart` e `memory_api.dart`: os métodos do hub com tipos. |
 | `mobile/lib/state/` | `app_state.dart` (ligação, projetos, conversas), `chat_store.dart` (pedidos, fila, retoma), `settings.dart`. |

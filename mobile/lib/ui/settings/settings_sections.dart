@@ -450,8 +450,8 @@ class LookSection extends StatelessWidget {
           SwitchListTile(
             contentPadding: EdgeInsets.zero,
             title: const Text('Sugestões do teclado'),
-            subtitle: const Text('O teclado sugere e corrige palavras na caixa das mensagens. Desligadas, o Teclado '
-                'Samsung com um teclado físico deixa de mostrar a barra das sugestões em baixo.'),
+            subtitle: const Text('O teclado sugere e corrige palavras na caixa das mensagens. A barra que o '
+                'teclado mostra em baixo com um teclado físico tira-se nas definições dele: ver a Ajuda.'),
             value: settings.keyboardSuggestions,
             onChanged: (v) {
               settings.keyboardSuggestions = v;

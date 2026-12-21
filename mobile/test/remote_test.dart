@@ -77,7 +77,7 @@ void main() {
 
     final rail = tester.widget<NavigationRail>(find.byType(NavigationRail));
     expect(rail.destinations.map((d) => (d.label as Text).data).toList(),
-        ['Conversas', 'Memória', 'Coworking', 'Remote', 'Definições']);
+        ['Conversas', 'Memória', 'Coworking', 'Remote', 'Definições', 'Ajuda']);
     // Por baixo, no ecrã, e não só na lista.
     expect(tester.getCenter(find.text('Remote')).dy, greaterThan(tester.getCenter(find.text('Coworking')).dy));
     expect(tester.getCenter(find.text('Remote')).dy, lessThan(tester.getCenter(find.text('Definições')).dy));
@@ -129,7 +129,7 @@ void main() {
 
     final bar = tester.widget<NavigationBar>(find.byType(NavigationBar));
     expect(bar.destinations.map((d) => (d as NavigationDestination).label).toList(),
-        ['Conversas', 'Memória', 'Coworking', 'Remote', 'Definições']);
+        ['Conversas', 'Memória', 'Coworking', 'Remote', 'Definições', 'Ajuda']);
     await tester.tap(find.text('Remote'));
     await settle(tester);
     expect(find.byType(RemoteScreen), findsOneWidget);

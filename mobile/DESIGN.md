@@ -68,6 +68,31 @@ app ◄── 1.º evento: machine {state: online|offline|denied, write} ── 
   hub que aceitaram ser vistas. Escolher uma reabre o núcleo com a instância
   dela (a moldura da app fica; só a lista recomeça).
 
+### Ficheiros que já não existem
+
+`session.files` é o diário do que as ferramentas escreveram: um ficheiro que um
+comando apagou continua lá. Com `exists: true`, o hub marca com `gone` os que
+faltam (`internal/hub/fileexists.go`):
+
+```
+ficheiro do hub:          os.Lstat
+ficheiro de uma máquina:  transfer.read com offset = MaxTransfer (nunca traz bytes)
+                          «does not exist» → gone; outro erro → por saber
+```
+
+- **Sem mudar o COMPILOT**: o `transfer.read` já existe e falha com «does not
+  exist» antes de ver as pastas autorizadas. O `transfer.stat` não serve: lê o
+  ficheiro inteiro para o SHA-256.
+- **Só com a folha aberta** (`Chat.filesOpen`): o cabeçalho relê a lista a cada
+  5 s com um pedido a correr, e não deve pôr o hub a perguntar às máquinas.
+- **Barato**: um bilhete por máquina antes de começar, 6 perguntas em
+  paralelo, no máximo 300 ficheiros e 8 s; as respostas ficam 20 s em memória
+  (a folha relê de 3 em 3 s com um pedido a correr).
+- Na app, `ConversationFile.state` é `deleted` para os que faltam: contam como
+  apagados, vêm riscados, e «Esconder apagados» (`hideGoneFiles`) tira-os.
+  `ConversationFile.temporary` separa os das pastas de temporários num grupo
+  fechado.
+
 ### Ver um ficheiro da conversa
 
 A lista de ficheiros de uma conversa (`session.files`) só traz caminhos. Para
@@ -208,10 +233,45 @@ show(conversa) / a app volta à frente com ela aberta ────────�
   `main.dart` acerta com o ciclo de vida): um tablet com o ecrã desligado e a
   conversa aberta não viu nada.
 - **O ponto sobe** pela conta: `unseenIn(projeto)` para o cabeçalho e a folha
-  dos projetos, `unseenCount` para a área «Conversas». Contam as conversas da
-  máquina à vista, as mesmas que a lista mostra.
+  dos projetos (as conversas da máquina à vista, as mesmas que a lista
+  mostra). A conta da calha é a das «Concluídas», que junta todas.
 - Um pedido que passa para outro lado (o controlo remoto, outro dispositivo)
   não acabou: só marca quando a lista disser que já não corre.
+
+### A área «Concluídas»
+
+```
+endRun / liveChat (hub) ─► h.done (24 h, 200, o último de cada conversa) ─► turn.watch
+turn.watch ─► DoneStore.onList ─► pedido novo? ─► no ecrã, com a app à frente? ─ não ─► unseen + done
+                                                        └─ onDone ─► notificação (+ aviso, se for de outra máquina)
+cartão: «Continuar…» ─► desta instância: ChatStore.send   │  de outra: chat.send {instance} (detach)
+        «Abrir»      ─► desta: _openThere                 │  de outra: places[inst|máquina] + selectMachine
+```
+
+- **O hub guarda os pedidos acabados** (`internal/hub/done.go`), só em
+  memória: o princípio da resposta (sem markdown nem código) e a pergunta
+  com que acaba. O título, o projeto e a máquina vêm do índice na hora de
+  enviar. Um cancelado não entra.
+- **A outra instância só vai para a app móvel que também lá está** (o mesmo
+  id de aparelho, apresentado nas duas): o título de uma empresa não chega ao
+  computador da outra. A mesma regra deixa `chat.send` com `instance`
+  responder a uma conversa que já existe nessa instância.
+- **Uma só lista de «por ver»**: `Profile.unseen` já servia as duas
+  instâncias (os ids das conversas não se repetem). `Profile.done` guarda o
+  último pedido de cada conversa (o cartão, e por onde se sabe que um pedido
+  já contou); `Profile.doneSince` evita que, na primeira vez, o que acabou
+  antes fique por ver.
+- **Os cartões** (`DoneStore.items`): os desta instância com o título da
+  lista dela; os de outra com o que o hub disse. Uma conversa desta instância
+  que já não está na lista (apagada) não aparece.
+- **Notificação**: uma por conversa (a etiqueta é o id), com o som do canal
+  «Pedidos concluídos». Sai quando a conversa é vista (`ChatStore._see`).
+  Um pedido que acabou há mais de 5 min (a app esteve fechada) fica só no
+  cartão. Tocar nela chama `notice` (ou `takeNotice`, se a app arrancou por
+  ela) e a moldura abre a conversa quando já há lista de máquinas.
+- **Sem `turn.done`** (hub anterior): os cartões são só os desta instância, a
+  notificação de um pedido feito aqui sai do `_onTurnDone`, e o aviso de outra
+  máquina é o antigo, pela descida do `busy`.
 
 ### A área «Remote»
 
@@ -350,6 +410,9 @@ O núcleo corre sem ferramentas (`tools.New(nil, nil)`), como o `--serve` sem
 | `mobile/lib/ui/screen/` | `remote_screen.dart` (a área «Remote»: máquinas, estado, «Abrir»), `screen_page.dart` (a página) e `screen_view.dart` (as contas: encaixe, pontos, fila de eventos). |
 | `mobile/lib/ui/chat/chat_keys.dart` | As teclas da conversa: o que rola as mensagens e o que escreve na caixa. |
 | `mobile/lib/ui/help/` | `help_screen.dart`: a área «Ajuda» (teclado físico no Android, atalhos). |
+| `internal/hub/done.go` | Os pedidos acabados há pouco (`turn.watch`) e a regra da outra instância. |
+| `internal/hub/fileexists.go` | Que ficheiros da lista de uma conversa já não existem (`session.files` com `exists`). |
+| `mobile/lib/state/done_store.dart`, `mobile/lib/ui/done/` | A área «Concluídas»: os cartões, a resposta pelo cartão e o painel. |
 | `mobile/lib/core/` | `native.dart` (FFI), `agent_client.dart` (protocolo), `core_session.dart`. |
 | `mobile/lib/api/` | `hub_api.dart` e `memory_api.dart`: os métodos do hub com tipos. |
 | `mobile/lib/state/` | `app_state.dart` (ligação, projetos, conversas), `chat_store.dart` (pedidos, fila, retoma), `settings.dart`. |

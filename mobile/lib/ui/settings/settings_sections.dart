@@ -427,7 +427,8 @@ class LookSection extends StatelessWidget {
           SwitchListTile(
             contentPadding: EdgeInsets.zero,
             title: const Text('Avisar quando um pedido acaba'),
-            subtitle: const Text('Com vibração, e um aviso se a conversa não estiver à vista.'),
+            subtitle: const Text('Uma notificação do sistema, com som, se a conversa não estiver à vista (também '
+                'noutra empresa); com ela à vista, só o som. Vibra nos aparelhos que vibram.'),
             value: settings.notify,
             onChanged: (v) {
               settings.notify = v;

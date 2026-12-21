@@ -1,5 +1,6 @@
 // A moldura da app depois de ligada: as seis áreas (Conversas, Memória,
-// Coworking, Remote, Definições, Ajuda) e a faixa do estado da ligação.
+// Coworking, Remote, Definições, Ajuda), o painel «Concluídas» (entre
+// Coworking e Remote, por cima da área à vista) e a faixa do estado da ligação.
 //
 //   telemóvel (< 720)            tablet (>= 720)
 //   ┌──────────────┐             ┌────┬─────────┬──────────────┐
@@ -14,8 +15,9 @@
 // aparece sempre: é por ela que se escolhe uma.
 //
 // Várias máquinas (duas empresas, por exemplo): ao trocar de máquina reabre-se
-// a conversa que lá estava aberta, e um pedido que acabe numa máquina que não
-// está à vista dá um aviso com um botão para lá ir.
+// a conversa que lá estava aberta, e um pedido que acabe numa conversa que não
+// está à vista fica nas «Concluídas», com uma notificação do sistema e, se for
+// noutra máquina, um aviso com um botão para a abrir.
 
 import 'dart:async';
 
@@ -25,9 +27,12 @@ import 'package:flutter/services.dart';
 import '../api/models.dart';
 import '../state/app_state.dart';
 import '../state/chat_store.dart';
+import '../state/done_store.dart';
+import '../state/settings.dart';
 import 'chat/chat_view.dart';
 import 'common.dart';
 import 'conversations.dart';
+import 'done/done_panel.dart';
 import 'screen/remote_screen.dart';
 import 'cowork/cowork_screen.dart';
 import 'help/help_screen.dart';
@@ -53,6 +58,16 @@ class _ShellState extends State<Shell> {
   /// Quando acabou o último pedido feito aqui em cada máquina.
   final Map<String, DateTime> _turnDone = {};
 
+  /// Quando acabou o último pedido feito aqui em cada conversa (o aviso dele
+  /// já foi dado: o do hub não se repete).
+  final Map<String, DateTime> _ownDone = {};
+
+  /// A conversa de uma notificação em que se tocou, à espera de a poder abrir.
+  String? _notice;
+
+  /// A barra lateral (no tablet): o painel das «Concluídas» abre-se ao lado dela.
+  final _railKey = GlobalKey();
+
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
@@ -61,6 +76,12 @@ class _ShellState extends State<Shell> {
       _app = app;
       app.chats.onTurnDone = _onTurnDone;
       app.onMachineDone = _onMachineDone;
+      app.done.onDone = _onDone;
+      app.device.onNotice = _onNotice;
+      unawaited(app.device.takeNotice().then((k) {
+        if (k != null) _onNotice(k);
+      }).catchError((_) {}));
+      if (app.settings.notify) unawaited(app.device.askNotifications().catchError((_) {}));
     }
   }
 
@@ -68,6 +89,7 @@ class _ShellState extends State<Shell> {
   void dispose() {
     if (_app?.chats.onTurnDone == _onTurnDone) _app?.chats.onTurnDone = null;
     if (_app?.onMachineDone == _onMachineDone) _app?.onMachineDone = null;
+    if (_app?.done.onDone == _onDone) _app?.done.onDone = null;
     super.dispose();
   }
 
@@ -77,19 +99,30 @@ class _ShellState extends State<Shell> {
     return app.byMachine && chat.machine.isNotEmpty && chat.machine != app.machineId;
   }
 
-  /// Um pedido acabou: vibra e, se a conversa não estiver à vista, avisa.
+  /// Um pedido feito aqui acabou: vibra (num aparelho que vibre) e, com a
+  /// conversa à vista, toca o som de notificação; senão avisa. A notificação do
+  /// sistema vem do hub (turn.watch); um hub sem isso, avisa-se daqui.
   void _onTurnDone(Chat chat, bool ok) {
     if (!mounted || !(_app?.settings.notify ?? false)) return;
     final app = _app!;
     HapticFeedback.mediumImpact();
     final away = _elsewhere(chat);
     if (away) _turnDone[chat.machine] = DateTime.now();
+    _ownDone[chat.key] = DateTime.now();
     final visible = _tab == 0 && _chat == chat;
+    if (visible && app.chats.foreground) {
+      unawaited(app.device.sound().catchError((_) {}));
+      return;
+    }
+    final name = !away ? '' : (chat.machine == hubMachine ? 'Hub' : app.machine(chat.machine)?.name ?? 'outra máquina');
+    final where = name.isEmpty ? '' : ' ($name)';
+    if (!app.hub.turnDone && !chat.isNew) {
+      app.done.post(chat.key,
+          title: chat.title.isEmpty ? 'Pedido concluído' : chat.title,
+          text: [ok ? 'Concluído' : 'Acabou com erro', name].where((s) => s.isNotEmpty).join(' · '));
+    }
     if (visible) return;
     final title = chat.title.isEmpty ? 'conversa' : '«${chat.title}»';
-    final where = !away
-        ? ''
-        : ' (${chat.machine == hubMachine ? 'Hub' : app.machine(chat.machine)?.name ?? 'outra máquina'})';
     ScaffoldMessenger.maybeOf(context)
       ?..hideCurrentSnackBar()
       ..showSnackBar(SnackBar(
@@ -104,6 +137,8 @@ class _ShellState extends State<Shell> {
   void _onMachineDone(Machine m) {
     if (!mounted || !(_app?.settings.notify ?? false)) return;
     final app = _app!;
+    // Um hub com turn.watch diz que conversa foi: o aviso é o de _onDone.
+    if (app.hub.turnDone) return;
     // Um pedido feito aqui já deu o seu aviso, com o nome da conversa.
     final mine = _turnDone[m.id];
     if (m.instance == app.instance && mine != null && DateTime.now().difference(mine).inSeconds < 15) return;
@@ -117,6 +152,157 @@ class _ShellState extends State<Shell> {
         content: Text('Um pedido acabou em «${m.name}».$left'),
         action: SnackBarAction(label: 'Ir', onPressed: () => _goTo(m)),
       ));
+  }
+
+  /// O hub diz que um pedido acabou numa conversa que não está à vista (desta
+  /// instância ou de outra): notificação do sistema (com som) e, se a conversa
+  /// for de outra máquina, um aviso com «Abrir». Um que acabou há muito (a app
+  /// esteve fechada) fica só nas «Concluídas».
+  void _onDone(DoneTurn d, bool here) {
+    if (!mounted || !(_app?.settings.notify ?? false)) return;
+    final app = _app!;
+    final ended = d.ended;
+    if (ended != null && DateTime.now().difference(ended).inMinutes >= 5) return;
+    final it = DoneItem.of(d);
+    final where = doneWhere(app, it);
+    app.done.post(d.session,
+        title: d.title.isEmpty ? 'Pedido concluído' : d.title,
+        text: [d.error ? 'Acabou com erro' : 'Concluído', where].where((s) => s.isNotEmpty).join(' · '),
+        detail: [d.summary, d.question].where((s) => s.isNotEmpty).join('\n'));
+    // Um pedido feito aqui já deu o seu aviso (_onTurnDone), com o nome da conversa.
+    final mine = _ownDone[d.session];
+    if (mine != null && DateTime.now().difference(mine).inSeconds < 15) return;
+    final away = !here || (app.byMachine && d.machine.isNotEmpty && d.machine != app.machineId);
+    if (!away) return; // na máquina à vista: o ponto na lista e a conta chegam
+    final title = d.title.isEmpty ? 'uma conversa' : '«${d.title}»';
+    ScaffoldMessenger.maybeOf(context)
+      ?..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(
+        duration: const Duration(seconds: 8),
+        persist: false,
+        content: Text(d.error
+            ? 'O pedido em $title${where.isEmpty ? '' : ' ($where)'} acabou com erro.'
+            : 'Pedido concluído em $title${where.isEmpty ? '' : ' ($where)'}.'),
+        action: SnackBarAction(label: 'Abrir', onPressed: () => _openDone(it)),
+      ));
+  }
+
+  /// Tocou-se numa notificação: abre a conversa dela, logo que se possa.
+  void _onNotice(String key) {
+    _notice = key;
+    _tryNotice();
+  }
+
+  void _tryNotice() {
+    final key = _notice;
+    final app = _app;
+    if (key == null || app == null || !mounted || !app.connected || app.hub.version.isEmpty) return;
+    if (app.hub.machines && app.machines == null) return; // a lista das máquinas ainda não chegou
+    _notice = null;
+    DoneItem? it;
+    for (final x in app.done.items) {
+      if (x.session == key) it = x;
+    }
+    final d = app.profile?.done[key];
+    it ??= d == null ? null : DoneItem.of(d);
+    if (it != null) {
+      unawaited(_openDone(it));
+    } else {
+      final s = app.session(key);
+      if (s != null) unawaited(_openThere(app.chats.forSession(s)));
+    }
+  }
+
+  /// Abre a conversa de um cartão das «Concluídas»: se for de outra máquina (ou
+  /// de outra instância), passa primeiro a vê-la, e a conversa abre-se lá.
+  Future<void> _openDone(DoneItem it) async {
+    final app = _app!;
+    final p = app.profile;
+    if (p == null) return;
+    if (it.instance == app.instance) {
+      var s = app.session(it.session);
+      if (s == null && app.project(it.project) != null) {
+        await app.refreshSessions(it.project, quiet: true);
+        s = app.session(it.session);
+      }
+      if (!mounted) return;
+      if (s == null) {
+        app.chats.markSeen(it.session);
+        showError(context, 'Esta conversa já não existe.');
+        return;
+      }
+      await _openThere(app.chats.forSession(s));
+      return;
+    }
+    Machine? m;
+    for (final x in app.desktops) {
+      if (x.id == it.machine && x.instance == it.instance) m = x;
+    }
+    if (m == null) {
+      showError(context, 'A máquina desta conversa não está na lista: abre-a pela outra empresa (⇄).');
+      return;
+    }
+    // A conversa fica como o sítio dessa máquina: a troca abre-a (reopen).
+    p.places[Profile.placeKey(it.instance, m.id)] = Place(project: it.project, session: it.session);
+    try {
+      await app.selectMachine(m);
+    } catch (e) {
+      if (mounted) showError(context, e);
+      return;
+    }
+    if (mounted && _tab != 0) setState(() => _tab = 0);
+  }
+
+  /// O painel das «Concluídas»: ao lado da barra lateral no tablet, uma folha
+  /// de baixo no telemóvel.
+  Future<void> _showDone() async {
+    // O aviso em baixo diz o mesmo que um cartão: não fica por trás do painel.
+    ScaffoldMessenger.maybeOf(context)?.hideCurrentSnackBar();
+    Widget panel(BuildContext ctx) => DonePanel(
+          onOpen: (it) {
+            Navigator.of(ctx).pop();
+            unawaited(_openDone(it));
+          },
+          onClose: () => Navigator.of(ctx).pop(),
+        );
+    if (!isWide(context)) {
+      await showModalBottomSheet<void>(
+        context: context,
+        isScrollControlled: true,
+        useSafeArea: true,
+        builder: (ctx) => FractionallySizedBox(heightFactor: 0.85, child: panel(ctx)),
+      );
+      return;
+    }
+    final palette = Palette.of(context);
+    final rail = _railKey.currentContext?.findRenderObject() as RenderBox?;
+    final left = rail == null || !rail.hasSize ? 81.0 : rail.localToGlobal(Offset.zero).dx + rail.size.width + 1;
+    await showGeneralDialog<void>(
+      context: context,
+      barrierDismissible: true,
+      barrierLabel: 'Fechar',
+      barrierColor: Colors.black38,
+      transitionDuration: const Duration(milliseconds: 160),
+      pageBuilder: (ctx, _, __) => SafeArea(
+        left: false,
+        child: Align(
+          alignment: Alignment.centerLeft,
+          child: Padding(
+            padding: EdgeInsets.only(left: left),
+            child: Material(
+              elevation: 6,
+              color: palette.bg,
+              child: SizedBox(
+                width: (MediaQuery.sizeOf(ctx).width - left - 16).clamp(280.0, 480.0),
+                height: double.infinity,
+                child: panel(ctx),
+              ),
+            ),
+          ),
+        ),
+      ),
+      transitionBuilder: (ctx, a, _, child) => FadeTransition(opacity: a, child: child),
+    );
   }
 
   /// Passa a ver uma máquina; a conversa que lá estava aberta reabre-se.
@@ -210,20 +396,37 @@ class _ShellState extends State<Shell> {
     // Uma conversa apagada (ou de um projeto apagado) deixa de estar selecionada.
     if (_chat != null && app.chats.byKey(_chat!.key) != _chat) _chat = null;
     _reopen(app);
+    if (_notice != null) WidgetsBinding.instance.addPostFrameCallback((_) => _tryNotice());
     // Cada máquina lembra-se de onde se estava nela.
     if (app.connected) app.notePlace(_chat == null || _chat!.isNew ? '' : _chat!.key);
 
     final guests = app.cowork?.shares.fold<int>(0, (n, s) => n + s.guests.length) ?? 0;
     final palette = Palette.of(context);
-    // A conta das conversas é verde: são respostas por ver, não coisas por fazer.
     final dests = [
-      (Icons.forum_outlined, Icons.forum, 'Conversas', app.chats.unseenCount, palette.ok),
+      (Icons.forum_outlined, Icons.forum, 'Conversas', 0, null),
       (Icons.psychology_alt_outlined, Icons.psychology_alt, 'Memória', app.pendingReviews, null),
       (Icons.groups_outlined, Icons.groups, 'Coworking', guests, null),
       (Icons.desktop_windows_outlined, Icons.desktop_windows, 'Remote', 0, null),
       (Icons.settings_outlined, Icons.settings, 'Definições', 0, null),
       (Icons.help_outline, Icons.help, 'Ajuda', 0, null),
     ];
+
+    // «Concluídas» não é uma área: abre o painel por cima da que está à vista.
+    // A conta é verde: são respostas por ver, não coisas por fazer.
+    const doneAt = 3;
+    final rail = [
+      ...dests.take(doneAt),
+      (Icons.check_circle_outline, Icons.check_circle, 'Concluídas', app.done.count, palette.ok as Color?),
+      ...dests.skip(doneAt),
+    ];
+    final selected = _tab < doneAt ? _tab : _tab + 1;
+    void select(int i) {
+      if (i == doneAt) {
+        unawaited(_showDone());
+        return;
+      }
+      setState(() => _tab = i < doneAt ? i : i - 1);
+    }
 
     Widget icon(IconData i, int badge, Color? color) => badge > 0
         ? Badge(
@@ -283,12 +486,13 @@ class _ShellState extends State<Shell> {
           SafeArea(
             right: false,
             child: NavigationRail(
-              selectedIndex: _tab,
-              onDestinationSelected: (i) => setState(() => _tab = i),
+              key: _railKey,
+              selectedIndex: selected,
+              onDestinationSelected: select,
               labelType: NavigationRailLabelType.all,
               leading: const Padding(padding: EdgeInsets.only(top: 8, bottom: 12), child: LinkDot(size: 12)),
               destinations: [
-                for (final d in dests)
+                for (final d in rail)
                   NavigationRailDestination(
                       icon: icon(d.$1, d.$4, d.$5), selectedIcon: icon(d.$2, d.$4, d.$5), label: Text(d.$3)),
               ],
@@ -308,10 +512,10 @@ class _ShellState extends State<Shell> {
       backgroundColor: top,
       body: SafeArea(bottom: false, child: ColoredBox(color: palette.bg, child: content)),
       bottomNavigationBar: NavigationBar(
-        selectedIndex: _tab,
-        onDestinationSelected: (i) => setState(() => _tab = i),
+        selectedIndex: selected,
+        onDestinationSelected: select,
         destinations: [
-          for (final d in dests)
+          for (final d in rail)
             NavigationDestination(icon: icon(d.$1, d.$4, d.$5), selectedIcon: icon(d.$2, d.$4, d.$5), label: d.$3),
         ],
       ),

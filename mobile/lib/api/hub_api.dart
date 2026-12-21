@@ -50,6 +50,11 @@ class HubApi {
   Future<void> watchMachines(void Function(List<Machine> list) onList, {bool all = true}) =>
       rpc.call<dynamic>('machine.watch', {'all': all}, (c) => onList(listOf(c, Machine.fromJson)));
 
+  /// Os pedidos acabados há pouco: os desta instância e os das outras em que a
+  /// app também está. Agora e de cada vez que mudam (hubs com turn.done).
+  Future<void> watchDone(void Function(List<DoneTurn> list) onList) =>
+      rpc.call<dynamic>('turn.watch', {}, (c) => onList(listOf(c, DoneTurn.fromJson)));
+
   /// Tira da lista uma máquina desligada.
   Future<void> forgetMachine(String id) => rpc.call<dynamic>('machine.forget', {'machine': id});
 
@@ -120,9 +125,11 @@ class HubApi {
       SessionUsage.fromJson(await _map('session.usage', {'session': session}));
 
   /// Os ficheiros que as ferramentas criaram, alteraram ou apagaram nesta
-  /// conversa, os mexidos há menos tempo primeiro.
-  Future<List<ConversationFile>> sessionFiles(String session) async =>
-      listOf(await rpc.call<dynamic>('session.files', {'session': session}), ConversationFile.fromJson);
+  /// conversa, os mexidos há menos tempo primeiro. Com [exists], o hub
+  /// pergunta onde cada um está se ainda existe (gone); um hub anterior ignora.
+  Future<List<ConversationFile>> sessionFiles(String session, {bool exists = false}) async => listOf(
+      await rpc.call<dynamic>('session.files', {'session': session, if (exists) 'exists': true}),
+      ConversationFile.fromJson);
 
   /// Um bloco do conteúdo de um ficheiro dessa lista, a partir de [offset]
   /// (só em hubs com files.read). A máquina do ficheiro tem de estar ligada

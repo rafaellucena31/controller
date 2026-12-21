@@ -182,7 +182,7 @@ void main() {
     expect(find.byType(ChatView), findsOneWidget);
     expect(find.text('Faz o ponto 2.'), findsOneWidget);
     expect(find.textContaining('Conversa 45k / 200k (23%)'), findsOneWidget);
-    expect(find.text('Claude 42%'), findsOneWidget);
+    expect(find.text('Claude 5 h 42% · semana 17%', findRichText: true), findsOneWidget);
     // No telemóvel a conversa já ocupa o ecrã todo: não há lista para esconder.
     expect(find.byTooltip('Esconder a lista de conversas'), findsNothing);
     await shot(tester, 'phone_chat');

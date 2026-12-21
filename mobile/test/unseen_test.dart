@@ -260,7 +260,7 @@ void main() {
     expect(tester.widget<Text>(find.text('Testes')).style?.fontWeight, FontWeight.w600);
     expect(tester.widget<Text>(find.text('Relay')).style?.fontWeight, isNull);
 
-    // Na calha, a área das conversas leva a conta, a verde.
+    // Na calha, «Concluídas» leva a conta, a verde.
     final rail = find.byType(NavigationRail);
     final badge = tester.widget<Badge>(find.descendant(of: rail, matching: find.byType(Badge)).first);
     expect((badge.label! as Text).data, '1');
@@ -291,7 +291,7 @@ void main() {
     final count = tester.widget<Badge>(find.descendant(of: up, matching: find.byType(Badge)));
     expect((count.label! as Text).data, '1');
     expect(count.backgroundColor, Palette.of(tester.element(up)).ok);
-    // No telemóvel é a barra de baixo que leva a conta.
+    // No telemóvel é a barra de baixo («Concluídas») que leva a conta.
     final bar = find.byType(NavigationBar);
     final total = tester.widget<Badge>(find.descendant(of: bar, matching: find.byType(Badge)).first);
     expect((total.label! as Text).data, '1');

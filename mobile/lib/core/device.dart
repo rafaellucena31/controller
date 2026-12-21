@@ -1,7 +1,8 @@
 // O que a app pede ao sistema do aparelho, fora do Flutter: saber quando a
 // rede muda (outro Wi-Fi, dados móveis), abrir um ficheiro noutra app,
-// esconder as barras do sistema (o ecrã inteiro) e abrir um ecrã das
-// definições do aparelho (o teclado físico, para a Ajuda). No
+// esconder as barras do sistema (o ecrã inteiro), abrir um ecrã das
+// definições do aparelho (o teclado físico, para a Ajuda) e avisar que um
+// pedido acabou (uma notificação do sistema, ou só um som). No
 // Android é o canal «compilot/device» da MainActivity; nos outros sistemas
 // (e nos testes) não há canal e nada disto acontece.
 
@@ -27,6 +28,27 @@ abstract class Device {
 
   /// Abre um ecrã das definições do aparelho, por cima da app.
   Future<void> openSystemScreen(SystemScreen screen);
+
+  /// Pede ao sistema licença para mostrar notificações (a partir do Android
+  /// 13 é preciso; o sistema só pergunta enquanto não lhe responderem).
+  Future<void> askNotifications();
+
+  /// Mostra (ou atualiza) a notificação de [key]: a de um pedido que acabou,
+  /// com o som de notificação do aparelho. Tocar nela abre a app e chama
+  /// [onNotice] com a [key].
+  Future<void> notify(String key, {required String title, required String text, String detail = ''});
+
+  /// Tira a notificação de [key], se estiver lá.
+  Future<void> cancelNotice(String key);
+
+  /// Toca o som de notificação do aparelho, sem notificação.
+  Future<void> sound();
+
+  /// Chamado quando se toca numa notificação com a app já aberta.
+  set onNotice(void Function(String key) handler);
+
+  /// A notificação em que se tocou para abrir a app (só uma vez), ou null.
+  Future<String?> takeNotice();
 }
 
 /// Os ecrãs das definições do aparelho que a app sabe abrir.
@@ -58,6 +80,24 @@ class NoDevice implements Device {
 
   @override
   Future<void> openSystemScreen(SystemScreen screen) => Future.error(DeviceException(_noSettings));
+
+  @override
+  Future<void> askNotifications() async {}
+
+  @override
+  Future<void> notify(String key, {required String title, required String text, String detail = ''}) async {}
+
+  @override
+  Future<void> cancelNotice(String key) async {}
+
+  @override
+  Future<void> sound() async {}
+
+  @override
+  set onNotice(void Function(String key) handler) {}
+
+  @override
+  Future<String?> takeNotice() async => null;
 }
 
 class DeviceException implements Exception {
@@ -81,10 +121,17 @@ String safeFileName(String path) {
 class NativeDevice implements Device {
   static const _channel = MethodChannel('compilot/device');
   void Function() _onNetwork = () {};
+  void Function(String key)? _onNotice;
+  String? _notice; // tocada antes de haver quem a trate
 
   NativeDevice() {
     _channel.setMethodCallHandler((call) async {
       if (call.method == 'network') _onNetwork();
+      if (call.method == 'notice' && call.arguments is String) {
+        final key = call.arguments as String;
+        final h = _onNotice;
+        h == null ? _notice = key : h(key);
+      }
     });
   }
 
@@ -139,6 +186,42 @@ class NativeDevice implements Device {
       throw DeviceException(_noSettings);
     }
   }
+
+  // Os avisos não falham para quem os pede: sem canal, ou com o sistema a
+  // recusar (sem licença para notificações), simplesmente não aparecem.
+  Future<T?> _quiet<T>(String method, [Object? args]) async {
+    try {
+      return await _channel.invokeMethod<T>(method, args);
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
+  @override
+  Future<void> askNotifications() => _quiet<void>('askNotifications');
+
+  @override
+  Future<void> notify(String key, {required String title, required String text, String detail = ''}) =>
+      _quiet<void>('notify', {'key': key, 'title': title, 'text': text, 'detail': detail});
+
+  @override
+  Future<void> cancelNotice(String key) => _quiet<void>('cancelNotice', {'key': key});
+
+  @override
+  Future<void> sound() => _quiet<void>('sound');
+
+  @override
+  set onNotice(void Function(String key) handler) {
+    _onNotice = handler;
+    final waiting = _notice;
+    _notice = null;
+    if (waiting != null) handler(waiting);
+  }
+
+  @override
+  Future<String?> takeNotice() => _quiet<String>('takeNotice');
 }
 
 /// Quem quer o ecrã inteiro: a opção das Definições, ou uma página que o

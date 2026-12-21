@@ -1,8 +1,14 @@
 package com.compilot.compilot_mobile
 
+import android.Manifest
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.media.RingtoneManager
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Build
@@ -14,6 +20,9 @@ import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.inputmethod.InputMethodManager
 import android.webkit.MimeTypeMap
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -23,8 +32,16 @@ import java.io.File
 // O canal «compilot/device» (lib/core/device.dart): avisa a app quando a rede
 // muda, para ela confirmar logo a ligação ao hub, abre noutra app um ficheiro
 // que a app descarregou para a sua pasta «abrir», esconde as barras do
-// sistema (o ecrã inteiro) e abre ecrãs das definições (os da Ajuda).
+// sistema (o ecrã inteiro), abre ecrãs das definições (os da Ajuda) e mostra
+// a notificação de um pedido que acabou (tocar nela volta à app, que abre a
+// conversa: o método «notice»).
 class MainActivity : FlutterActivity() {
+    companion object {
+        private const val TURNS = "turns" // o canal das notificações
+        private const val NOTICE = "compilot_notice" // a conversa, no intent da notificação
+        private const val NOTICE_ID = 1 // o id de todas; a conversa vai na etiqueta
+    }
+
     private var channel: MethodChannel? = null
     private var network: ConnectivityManager.NetworkCallback? = null
     private val main = Handler(Looper.getMainLooper())
@@ -44,10 +61,101 @@ class MainActivity : FlutterActivity() {
                     result.success(null)
                 }
                 "settings" -> openScreen(call.argument<String>("screen") ?: "", result)
+                "askNotifications" -> {
+                    askNotifications()
+                    result.success(null)
+                }
+                "notify" -> {
+                    notify(
+                        call.argument<String>("key") ?: "",
+                        call.argument<String>("title") ?: "",
+                        call.argument<String>("text") ?: "",
+                        call.argument<String>("detail") ?: "",
+                    )
+                    result.success(null)
+                }
+                "cancelNotice" -> {
+                    NotificationManagerCompat.from(this).cancel(call.argument<String>("key") ?: "", NOTICE_ID)
+                    result.success(null)
+                }
+                "sound" -> {
+                    runCatching {
+                        RingtoneManager.getRingtone(
+                            applicationContext,
+                            RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION),
+                        )?.play()
+                    }
+                    result.success(null)
+                }
+                "takeNotice" -> {
+                    // A app abriu por uma notificação: diz-se uma vez.
+                    val key = intent?.getStringExtra(NOTICE)
+                    intent?.removeExtra(NOTICE)
+                    result.success(key)
+                }
                 else -> result.notImplemented()
             }
         }
+        makeChannel()
         watchNetwork()
+    }
+
+    // Tocou-se numa notificação com a app já aberta.
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        val key = intent.getStringExtra(NOTICE) ?: return
+        intent.removeExtra(NOTICE)
+        channel?.invokeMethod("notice", key)
+    }
+
+    private fun makeChannel() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        val ch = NotificationChannel(TURNS, "Pedidos concluídos", NotificationManager.IMPORTANCE_HIGH)
+        ch.description = "Quando um pedido acaba numa conversa que não está à vista."
+        nm.createNotificationChannel(ch)
+    }
+
+    // A partir do Android 13 as notificações precisam de licença. O sistema
+    // só pergunta enquanto o utilizador não responder (ou recusar duas vezes).
+    private fun askNotifications() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+        ) return
+        requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 41)
+    }
+
+    // Uma notificação por conversa (a etiqueta é a conversa): um pedido novo
+    // na mesma conversa substitui a anterior, e volta a tocar.
+    private fun notify(key: String, title: String, text: String, detail: String) {
+        if (key.isEmpty()) return
+        val nm = NotificationManagerCompat.from(this)
+        if (!nm.areNotificationsEnabled()) return
+        val open = Intent(this, MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            .putExtra(NOTICE, key)
+        val pi = PendingIntent.getActivity(
+            this, key.hashCode(), open,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val b = NotificationCompat.Builder(this, TURNS)
+            .setSmallIcon(R.drawable.ic_stat_done)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(pi)
+            .setShowWhen(true)
+        if (detail.isNotEmpty()) {
+            b.setStyle(NotificationCompat.BigTextStyle().bigText("$text\n$detail"))
+        }
+        try {
+            nm.notify(key, NOTICE_ID, b.build())
+        } catch (_: SecurityException) {
+            // sem licença: não aparece
+        }
     }
 
     override fun onDestroy() {

@@ -140,6 +140,12 @@ class Chat extends ChangeNotifier {
   /// ao hub (ou ele não soube dizer).
   List<ConversationFile>? files;
   bool _filesBusy = false;
+  bool _filesAgain = false;
+
+  /// Quantas folhas de ficheiros estão abertas: com uma aberta, a lista vem
+  /// com os que já não existem marcados (o hub tem de perguntar às máquinas,
+  /// por isso não se pede sempre).
+  int filesOpen = 0;
 
   /// Mensagens a meio escritas aqui cujo eco ainda não chegou.
   int _ownInjects = 0;
@@ -252,9 +258,32 @@ class ChatStore {
 
   /// A conversa foi aberta: a resposta dela está vista.
   void _see(String key) {
+    app.done.seen(key);
     if (!_unseen.remove(key)) return;
     _saveSeen();
     app.touch();
+  }
+
+  /// A resposta da conversa [key] deixa de estar por ver (respondeu-se-lhe
+  /// pelo cartão das «Concluídas», ou marcou-se tudo como visto).
+  void markSeen(String key) => _see(key);
+
+  /// O hub disse que um pedido da conversa [key] acabou (turn.watch). Fica por
+  /// ver se não estiver no ecrã com a app à frente; devolve se ficou (é o que
+  /// pede aviso). [here]: a conversa é da instância da ligação.
+  bool doneByHub(String key, {required bool here}) {
+    final chat = here ? _chats[key] : null;
+    final seen = chat != null && _shown.contains(chat) && _foreground;
+    // Também a de outra instância: senão, ao voltar lá, ficava outra vez por ver.
+    var changed = _awaiting.remove(key);
+    if (!seen && _unseen.add(key)) {
+      changed = true;
+      while (_unseen.length > unseenCap) {
+        _unseen.remove(_unseen.first);
+      }
+    }
+    if (changed) _saveSeen();
+    return !seen;
   }
 
   /// O pedido da conversa [key] acabou. Devolve se alguma coisa mudou.
@@ -326,6 +355,7 @@ class ChatStore {
   }
 
   void drop(String key) {
+    app.done.seen(key);
     final c = _chats.remove(key);
     if (c != null) _shown.remove(c);
     final a = _unseen.remove(key), b = _awaiting.remove(key);
@@ -434,21 +464,33 @@ class ChatStore {
 
   /// Relê do hub os ficheiros em que a conversa mexeu.
   Future<void> refreshFiles(Chat chat) async {
-    if (chat.isNew || !app.connected || chat._filesBusy) return;
+    if (chat.isNew || !app.connected) return;
+    if (chat._filesBusy) {
+      // A que corre pode ter sido pedida antes de a folha abrir, sem exists.
+      chat._filesAgain = true;
+      return;
+    }
     chat._filesBusy = true;
     try {
-      final list = await _api.sessionFiles(chat.key);
+      final list = await _api.sessionFiles(chat.key, exists: chat.filesOpen > 0);
       final old = chat.files;
       final same = old != null &&
           old.length == list.length &&
           Iterable<int>.generate(list.length).every((i) =>
-              old[i].path == list[i].path && old[i].action == list[i].action && old[i].count == list[i].count);
+              old[i].path == list[i].path &&
+              old[i].action == list[i].action &&
+              old[i].count == list[i].count &&
+              old[i].gone == list[i].gone);
       chat.files = list;
       if (!same) chat.touch();
     } catch (_) {
       // Fica a última leitura (um hub anterior pode não ter o método).
     } finally {
       chat._filesBusy = false;
+      if (chat._filesAgain) {
+        chat._filesAgain = false;
+        unawaited(refreshFiles(chat));
+      }
     }
   }
 

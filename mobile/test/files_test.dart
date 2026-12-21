@@ -90,6 +90,26 @@ void main() {
     expect(countFiles(list, 'created'), 1);
     expect(countFiles(list, 'modified'), 1);
     expect(countFiles(list, 'deleted'), 1);
+
+    // Um criado que já não existe conta como apagado.
+    final gone = [..._files()]..[1] = {..._files()[1], 'gone': true};
+    final g = gone.map(ConversationFile.fromJson).toList();
+    expect(g[1].gone, true);
+    expect(g[1].state, 'deleted');
+    expect(countFiles(g, 'created'), 0);
+    expect(countFiles(g, 'deleted'), 2);
+  });
+
+  test('temporários: as pastas de temporários do Windows, do macOS e do Linux', () {
+    bool temp(String path) => ConversationFile(path: path).temporary;
+    expect(temp(r'C:\Users\raflu\AppData\Local\Temp\claude\s\1\scratchpad\build-board.js'), true);
+    expect(temp(r'C:\WINDOWS\Temp\x.log'), true);
+    expect(temp('/tmp/porttest/a.sh'), true);
+    expect(temp('/var/tmp/x'), true);
+    expect(temp('/private/var/folders/ab/T/x'), true);
+    expect(temp(r'C:\git\controller\internal\hub\temp.go'), false);
+    expect(temp('/srv/tmp/x'), false);
+    expect(temp('/home/u/projeto/tmp/x'), false);
   });
 
   testWidgets('sem ficheiros (ou num hub sem o método) não há botão; o menu continua a ter a entrada', (tester) async {
@@ -164,6 +184,95 @@ void main() {
     await tester.pump(const Duration(seconds: 3));
     expect(find.text('caminho copiado'), findsNothing);
     expect(find.text('criado'), findsOneWidget);
+  });
+
+  testWidgets('com a folha aberta, os que já não existem vêm riscados; os temporários ficam à parte', (tester) async {
+    setSurface(tester, tablet);
+    final files = [
+      ..._files(),
+      {
+        'path': r'C:\git\OracleERP\Ui\src\old\Legacy.vue',
+        'machine': 'compilot',
+        'host': 'EUPTFWW069',
+        'action': 'created',
+        'last': _ago(const Duration(minutes: 30)),
+        'count': 1,
+        'engine': 'claude',
+      },
+      {
+        'path': r'C:\Users\raflu\AppData\Local\Temp\claude\scratchpad\build-board.js',
+        'machine': 'compilot',
+        'host': 'EUPTFWW069',
+        'action': 'created',
+        'last': _ago(const Duration(minutes: 40)),
+        'count': 1,
+        'engine': 'claude',
+      },
+      {
+        'path': '/tmp/porttest/listen.sh',
+        'machine': 'hub',
+        'host': 'RAFAELDELL',
+        'action': 'created',
+        'last': _ago(const Duration(minutes: 50)),
+        'count': 1,
+        'engine': 'agent',
+      },
+    ];
+    // O hub só sabe dizer quais faltam quando a app pergunta com exists.
+    final hub = demoHub()
+      ..on('session.files', (p, _) => [
+            for (final f in files)
+              {...f, if (p['exists'] == true && (f['path'] as String).contains(RegExp('Legacy|build-board'))) 'gone': true},
+          ]);
+    final app = (await tester.runAsync(() => openApp(hub)))!;
+    final chat = app.chats.forSession(app.session('s1')!);
+    await tester.pumpWidget(host(app, Scaffold(body: ChatView(chat: chat, onOpen: (_) {}, onClose: () {}))));
+    await settle(tester);
+    expect(hub.sent('session.files').every((p) => p['exists'] == null), true,
+        reason: 'sem a folha aberta não se pergunta às máquinas');
+    expect(chat.files!.where((f) => f.gone), isEmpty);
+
+    await tester.tap(find.byTooltip('Ficheiros alterados nesta conversa'));
+    await settle(tester);
+    expect(hub.sent('session.files').last['exists'], true);
+    expect(chat.filesOpen, 1);
+    // Legacy.vue foi criado e já não existe: riscado, como apagado.
+    final legacy = tester.widget<Text>(find.text('Legacy.vue'));
+    expect(legacy.style!.decoration, TextDecoration.lineThrough);
+    expect(find.text('apagado'), findsNWidgets(2));
+    expect(find.text('Apagados (3)'), findsOneWidget);
+    expect(find.text('Criados (2)'), findsOneWidget);
+    // Os temporários ficam num grupo fechado no fim.
+    expect(find.text('Temporários (2)'), findsOneWidget);
+    expect(find.text('build-board.js'), findsNothing);
+    expect(find.text('listen.sh'), findsNothing);
+    // A folha estica até cima, para o grupo aberto caber.
+    await tester.drag(find.text('FICHEIROS DESTA CONVERSA'), const Offset(0, -500));
+    await settle(tester);
+    await tester.tap(find.text('Temporários (2)'));
+    await settle(tester);
+    expect(find.text('build-board.js'), findsOneWidget);
+    expect(find.text('listen.sh'), findsOneWidget);
+    await shot(tester, 'tablet_files_apagados');
+
+    // Esconder os apagados: saem os três, e a escolha fica guardada.
+    await tester.tap(find.text('Esconder apagados'));
+    await settle(tester);
+    expect(find.text('Legacy.vue'), findsNothing);
+    expect(find.text('notas.md'), findsNothing);
+    expect(find.text('build-board.js'), findsNothing);
+    expect(find.text('Temporários (1)'), findsOneWidget);
+    expect(find.text('InvoiceList.vue'), findsOneWidget);
+    expect(app.settings.hideGoneFiles, true);
+    // Pedir os apagados mostra-os na mesma.
+    await tester.tap(find.text('Apagados (3)'));
+    await settle(tester);
+    expect(find.text('Legacy.vue'), findsOneWidget);
+    expect(find.text('InvoiceList.vue'), findsNothing);
+
+    Navigator.of(tester.element(find.text('Legacy.vue'))).pop();
+    await settle(tester);
+    expect(chat.filesOpen, 0);
   });
 
   testWidgets('folha sem ficheiros diz que a conversa ainda não mexeu em nenhum', (tester) async {

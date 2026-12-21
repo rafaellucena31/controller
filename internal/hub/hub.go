@@ -95,6 +95,8 @@ type Hub struct {
 	machines    *machineSet             // as máquinas ligadas agora (machines.go)
 	fileScopes  map[fileScopeKey]string // bilhetes de leitura para ver ficheiros (fileview.go)
 	turns       *turnLog                // o diário dos pedidos (turnlog.go)
+	done        doneLog                 // os pedidos acabados há pouco, para a app móvel (done.go)
+	exists      existCache              // se os ficheiros das listas ainda existem (fileexists.go)
 	guestRAM    sync.Map                // marcas de convidado que não se conseguiram gravar (inst/sessão)
 
 	conversations  map[conversationKey]*conversationLock
@@ -295,6 +297,9 @@ func (h *Hub) ServeConn(c net.Conn) {
 	lc.Handle("machine.watch", func(ctx context.Context, data []byte, stream func([]byte) error) ([]byte, error) {
 		return h.machineWatch(ctx, pr, data, stream)
 	})
+	lc.Handle("turn.watch", func(ctx context.Context, _ []byte, stream func([]byte) error) ([]byte, error) {
+		return h.turnWatch(ctx, pr, stream)
+	})
 	for _, m := range []string{"screen.start", "screen.frame", "screen.input", "screen.stop"} {
 		lc.Handle(m, func(ctx context.Context, data []byte, _ func([]byte) error) ([]byte, error) {
 			return h.screenCall(ctx, pr, m, data)
@@ -403,8 +408,9 @@ type Info struct {
 // memory.review.accept aceita "over" (a nota mudou depois da proposta);
 // "images" = as ferramentas show_image e screenshot mostram imagens na
 // conversa: evento compilot_image, "images" nas mensagens de session.history
-// e image.get para os bytes (ver images.go).
-var hubFeatures = []string{"attach.watch", "machines", "files.read", "files.raw", "turn.lookup", "memory.over", "images", "screen"}
+// e image.get para os bytes (ver images.go); "turn.done" = turn.watch dá os
+// pedidos acabados há pouco e chat.send aceita "instance" (ver done.go).
+var hubFeatures = []string{"attach.watch", "machines", "files.read", "files.raw", "turn.lookup", "memory.over", "images", "screen", "turn.done"}
 
 func (h *Hub) info(ctx context.Context, _ []byte, _ func([]byte) error) ([]byte, error) {
 	hn, _ := os.Hostname()
@@ -842,6 +848,10 @@ type ChatRequest struct {
 	// máquina nenhuma. Ver machines.go.
 	Machine      string `json:"machine,omitempty"`
 	MachineWrite bool   `json:"machine_write,omitempty"`
+	// Instance: a conversa é de outra instância. Só a app móvel que também se
+	// apresentou nessa instância o pode pedir, e só numa conversa que já
+	// existe (ver done.go).
+	Instance string `json:"instance,omitempty"`
 
 	// via e home só o hub os preenche: a máquina de Machine, e a máquina que
 	// fica na conversa (a de Machine ou a do COMPILOT que fez o pedido).
@@ -968,6 +978,14 @@ func (h *Hub) chatSend(ctx context.Context, lc *link.Conn, pr *peer, data []byte
 		return nil, err
 	}
 	inst := pr.Instance()
+	// Uma resposta a uma conversa de outra instância, vinda da app móvel que
+	// também lá está (a área «Concluídas»): corre nessa instância.
+	if req.Instance != "" && req.Instance != inst {
+		if req.Session == "" || !h.sameDevice(pr, req.Instance) {
+			return nil, errors.New("esta ligação não pode fazer pedidos nessa instância")
+		}
+		inst = req.Instance
+	}
 	self, kind := pr.Machine()
 	switch {
 	case req.Machine == MachineHub:
@@ -1247,6 +1265,9 @@ func (h *Hub) chatCancel(inst string, data []byte) ([]byte, error) {
 			return reply(map[string]bool{"cancelled": true})
 		}
 		return reply(map[string]bool{"cancelled": false})
+	}
+	if rt.run != nil {
+		rt.run.cancelled.Store(true)
 	}
 	rt.cancel()
 	return reply(map[string]bool{"cancelled": true})

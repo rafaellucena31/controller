@@ -3,6 +3,17 @@
 // (session.files); a app só a mostra. Tocar num ficheiro abre o conteúdo, que
 // o hub vai ler onde o ficheiro está (file_view.dart); com um hub anterior,
 // que não o sabe fazer, tocar copia o caminho.
+//
+// A lista é o diário do que as ferramentas escreveram: um ficheiro apagado
+// depois por um comando continuava lá como «criado». Com a folha aberta, o hub
+// pergunta onde cada um está se ainda existe, e os que faltam aparecem
+// riscados como apagados (um filtro esconde-os). Os das pastas de temporários
+// ficam à parte, num grupo fechado.
+//
+//   Todos (9)  Criados (4)  Alterados (2)  Apagados (3)   [Esconder apagados]
+//   InvoiceList.vue                alterado
+//   ~~notas.md~~                   apagado
+//   ▸ Temporários (3)
 
 import 'dart:async';
 
@@ -18,9 +29,10 @@ import 'file_view.dart';
 
 const _actionLabel = {'created': 'criado', 'modified': 'alterado', 'deleted': 'apagado'};
 
-/// Quantos ficheiros de cada tipo, para o resumo e para os filtros.
+/// Quantos ficheiros de cada tipo, para o resumo e para os filtros. Um que já
+/// não existe conta como apagado.
 int countFiles(List<ConversationFile> list, String action) =>
-    action == 'all' ? list.length : list.where((f) => f.action == action).length;
+    action == 'all' ? list.length : list.where((f) => f.state == action).length;
 
 Future<void> showFilesSheet(BuildContext context, Chat chat) => showModalBottomSheet<void>(
       context: context,
@@ -44,6 +56,7 @@ class _FilesSheet extends StatefulWidget {
 
 class _FilesSheetState extends State<_FilesSheet> {
   String _filter = 'all';
+  bool _showTemp = false;
   String _copied = '';
   Timer? _copiedTimer;
   Timer? _poll;
@@ -52,6 +65,7 @@ class _FilesSheetState extends State<_FilesSheet> {
   @override
   void initState() {
     super.initState();
+    widget.chat.filesOpen++;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) unawaited(_app.chats.refreshFiles(widget.chat));
     });
@@ -69,10 +83,29 @@ class _FilesSheetState extends State<_FilesSheet> {
 
   @override
   void dispose() {
+    widget.chat.filesOpen--;
     _copiedTimer?.cancel();
     _poll?.cancel();
     super.dispose();
   }
+
+  void _hideGone(bool hide) {
+    final s = _app.settings;
+    setState(() {
+      s.hideGoneFiles = hide;
+      if (hide && _filter == 'deleted') _filter = 'all';
+    });
+    unawaited(s.save().catchError((_) {}));
+  }
+
+  Widget _row(ConversationFile f) => _FileRow(
+        key: ValueKey('${f.machine}|${f.host}|${f.path}'),
+        file: f,
+        where: _where(f),
+        copied: _copied == f.path,
+        onTap: () => _app.hub.filesRead ? _open(f) : _copy(f.path),
+        onCopy: _app.hub.filesRead ? () => _copy(f.path) : null,
+      );
 
   Future<void> _copy(String path) async {
     await Clipboard.setData(ClipboardData(text: path));
@@ -91,9 +124,13 @@ class _FilesSheetState extends State<_FilesSheet> {
       listenable: widget.chat,
       builder: (context, _) {
         final all = widget.chat.files;
+        final hide = _app.settings.hideGoneFiles && _filter != 'deleted';
         final list = (all ?? const <ConversationFile>[])
-            .where((f) => _filter == 'all' || f.action == _filter)
+            .where((f) => (_filter == 'all' || f.state == _filter) && !(hide && f.state == 'deleted'))
             .toList();
+        final temp = list.where((f) => f.temporary).toList();
+        final kept = list.where((f) => !f.temporary).toList();
+        final removed = all == null ? 0 : countFiles(all, 'deleted');
         return ListView(
           controller: widget.scroll,
           // A folha vai até ao fundo do ecrã: o fim da lista tem de ficar
@@ -134,17 +171,37 @@ class _FilesSheetState extends State<_FilesSheet> {
                         showCheckmark: false,
                         onSelected: (_) => setState(() => _filter = f.$1),
                       ),
+                  if (removed > 0)
+                    FilterChip(
+                      label: const Text('Esconder apagados'),
+                      selected: hide,
+                      onSelected: _hideGone,
+                    ),
                 ]),
               ),
-              for (final f in list)
-                _FileRow(
-                  key: ValueKey('${f.machine}|${f.host}|${f.path}'),
-                  file: f,
-                  where: _where(f),
-                  copied: _copied == f.path,
-                  onTap: () => _app.hub.filesRead ? _open(f) : _copy(f.path),
-                  onCopy: _app.hub.filesRead ? () => _copy(f.path) : null,
+              for (final f in kept) _row(f),
+              if (list.isEmpty)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
+                  child: Text('Nenhum ficheiro com este filtro.', style: TextStyle(color: p.muted)),
                 ),
+              if (temp.isNotEmpty) ...[
+                InkWell(
+                  onTap: () => setState(() => _showTemp = !_showTemp),
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 10, 16, 10),
+                    child: Row(children: [
+                      Icon(_showTemp ? Icons.expand_more : Icons.chevron_right, size: 22, color: p.muted),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text('Temporários (${temp.length})',
+                            style: TextStyle(color: p.muted, fontSize: 14, fontWeight: FontWeight.w600)),
+                      ),
+                    ]),
+                  ),
+                ),
+                if (_showTemp) for (final f in temp) _row(f),
+              ],
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
                 child: Text(
@@ -191,7 +248,7 @@ class _FileRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = Palette.of(context);
-    final (icon, color) = switch (file.action) {
+    final (icon, color) = switch (file.state) {
       'created' => (Icons.add_circle_outline, p.ok),
       'deleted' => (Icons.remove_circle_outline, p.bad),
       _ => (Icons.edit_outlined, p.accent),
@@ -219,11 +276,11 @@ class _FileRow extends StatelessWidget {
                         color: p.text,
                         fontSize: 14.5,
                         fontWeight: FontWeight.w600,
-                        decoration: file.action == 'deleted' ? TextDecoration.lineThrough : null,
+                        decoration: file.state == 'deleted' ? TextDecoration.lineThrough : null,
                       )),
                 ),
                 const SizedBox(width: 8),
-                Tag(copied ? 'caminho copiado' : (_actionLabel[file.action] ?? file.action),
+                Tag(copied ? 'caminho copiado' : (_actionLabel[file.state] ?? file.state),
                     color: copied ? p.muted : color),
               ]),
               if (file.dir.isNotEmpty)

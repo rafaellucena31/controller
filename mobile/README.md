@@ -15,7 +15,7 @@ Flutter (Dart)  ──ws local──►  núcleo Go (dentro da app)  ──Noise
 | Ligação | Vários perfis; modo **Auto** (tenta o hub na rede local e, se não o alcançar, vai pelo relay), só rede local ou só relay; password só no cofre do sistema e só se pedires; religar sozinha, e os pedidos apanhados por uma queda continuam sozinhos |
 | Máquinas | Os computadores ligados ao hub, com nome e estado; as conversas aparecem separadas por máquina; os pedidos usam os ficheiros dela enquanto estiver online |
 | Conversas | Projetos, conversas, resposta a transmitir, ferramentas e agentes, anexos, fila, mensagens a meio do pedido, parar, bifurcar |
-| Ficheiros | Os ficheiros que a conversa criou, alterou ou apagou, com filtro; tocar num abre o conteúdo, lido pelo hub na máquina onde ele está; um PDF ou um Excel abrem-se noutra app |
+| Ficheiros | Os ficheiros que a conversa criou, alterou ou apagou, com filtro; os que entretanto deixaram de existir vêm riscados como apagados (há um filtro para os esconder) e os das pastas de temporários ficam num grupo fechado; tocar num abre o conteúdo, lido pelo hub na máquina onde ele está; um PDF ou um Excel abrem-se noutra app |
 | Opções | Modo (bypass, só leitura, plan), motor (Claude ou Codex), modelo e esforço |
 | Uso | Limites das contas e tamanho da conversa |
 | Controlo remoto | Ligar e desligar, abrir no claude.ai, acompanhar o que lá se escreve |
@@ -150,6 +150,25 @@ Na conversa, com o teclado físico:
   (a palavra que estava «em composição», sublinhada); a app apaga esse
   regresso durante um segundo e meio depois de enviar.
 
+### Ficheiros que já não existem e temporários
+
+A lista é o diário do que as ferramentas escreveram. Um ficheiro apagado depois
+por um comando (um `rm`, um build que refaz a pasta) continuava lá como
+«criado». Com a folha aberta, a app pede a lista com `exists` e o hub pergunta
+onde cada ficheiro está se ainda existe, sem ler o conteúdo:
+
+```
+Todos (6)  Criados (2)  Alterados (1)  Apagados (3)  [Esconder apagados]
+InvoiceList.vue     alterado
+~~Legacy.vue~~      apagado      ← criado pela conversa, já não existe
+▸ Temporários (2)                ← AppData\Local\Temp, Windows\Temp, /tmp…
+```
+
+- «Esconder apagados» fica guardado; «Apagados» mostra-os na mesma.
+- Uma máquina desligada, ou que não aceita outros dispositivos, fica por
+  saber: os ficheiros dela aparecem como estavam.
+- Precisa do hub novo; com um anterior, nada muda.
+
 ### Ver o conteúdo de um ficheiro
 
 Na lista «Ficheiros» de uma conversa, tocar num ficheiro abre-o:
@@ -227,10 +246,11 @@ Para quem tem um pedido a correr numa empresa e trabalha noutra entretanto:
 - **⇄** alterna com a máquina anterior. Está na barra por cima da lista e na
   linha da máquina da conversa (para quando a lista está escondida).
 - **O aviso** aparece quando um pedido acaba numa máquina que não é a que
-  estás a ver; «Ir» leva lá. A folha das máquinas diz quantos pedidos cada uma
-  tem a correr. Precisa de um hub que diga os pedidos a correr (`busy`); com um
-  anterior, o resto funciona e só o aviso não aparece.
-- O aviso só aparece com a app aberta (ver «Por fazer» no desenho).
+  estás a ver, com o nome da conversa; «Abrir» leva lá. A folha das máquinas
+  diz quantos pedidos cada uma tem a correr. Com um hub anterior (sem
+  `turn.done`) o aviso diz só a máquina («Um pedido acabou em …», com «Ir»).
+- Com a app atrás de outra janela chega a **notificação do sistema**; com a
+  app fechada de todo, não (ver «Por fazer» no desenho).
 
 ### Respostas por ver
 
@@ -242,9 +262,40 @@ Controller ●  ▾                          há respostas por ver noutros proje
 
 - A conversa cujo pedido acaba sem estar no ecrã (ou com a app atrás) fica
   com um **ponto verde**; sai quando a abres. O ponto sobe ao projeto (no
-  cabeçalho e na folha dos projetos) e à área «Conversas», com a conta.
+  cabeçalho e na folha dos projetos), e a conta vai para «Concluídas».
 - Vale para um pedido feito noutro dispositivo, se a app viu a conversa a
   correr. Fica guardado no dispositivo: fechar a app não o perde.
+
+### Concluídas
+
+Na barra lateral, logo abaixo de «Coworking» (no telemóvel, na barra de
+baixo). A conta verde é de conversas com resposta por ver, **das duas
+empresas**. Um toque abre um painel por cima do que estás a ver:
+
+```
+Concluídas 2                         Marcar tudo como visto  ×
+┌────────────────────────────────────────────────────────────┐
+│ ✓ [WS] Migração                                    2 min   │
+│   WS WSPTLWLB4M2W273 · Whitestar                           │
+│   Criei a migração 0042 e corri os testes.                 │  o princípio da resposta
+│   Faço o commit?                                           │  a pergunta com que acaba
+│   [ Continuar…                        ] ➤  Abrir           │
+└────────────────────────────────────────────────────────────┘
+```
+
+- **Continuar…**: escreves e Enter (ou ➤). O pedido segue para essa
+  conversa sem a abrires e sem trocares de empresa; o cartão sai e volta
+  quando esse pedido acabar.
+- **Abrir** leva à conversa (troca de máquina, ou de empresa, se for preciso).
+- A conta **desce** quando abres a conversa (pelo cartão, pela lista ou pela
+  notificação) e quando lhe respondes pelo cartão.
+- Cada pedido que acaba fora de vista dá uma **notificação do Android**, com
+  som (o título, a máquina e o princípio da resposta). Tocar nela abre a
+  conversa. Com a conversa à vista toca só o som. Da primeira vez o Android
+  pergunta se a app pode mostrar notificações. Tudo isto segue a opção
+  «Avisar quando um pedido acaba».
+- As conversas da outra empresa só aparecem com um hub que tenha `turn.done`,
+  e só para o aparelho que já entrou nas duas.
 
 ## Montar o ambiente (Windows)
 

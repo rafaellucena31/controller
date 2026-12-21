@@ -10,19 +10,42 @@ import 'theme.dart';
 String engineLabel(String engine) => engine == 'codex' ? 'Codex' : 'Claude';
 
 /// Nome de uma janela de uso: «5 h», «semana», …
+///
+/// `seven_day` é a semana de todos os modelos. `seven_day_overage_included`
+/// é a semana dos modelos de uma lista à parte que o Claude Code lê da API do
+/// uso (os «overage-included models»): nesta conta, o Fable.
 String windowLabel(String name) {
   const known = {
     'five_hour': '5 h',
     'seven_day': 'semana',
     'seven_day_opus': 'semana, Opus',
     'seven_day_sonnet': 'semana, Sonnet',
-    'seven_day_overage_included': 'semana, com o uso extra',
+    'seven_day_overage_included': 'semana, Fable',
   };
   final k = known[name];
   if (k != null) return k;
   final m = RegExp(r'^(\d+)_min$').firstMatch(name);
   if (m != null) return '${m[1]} min';
   return name.replaceAll('_', ' ');
+}
+
+/// O nome curto de uma janela, para o cabeçalho da conversa: «5 h»,
+/// «semana», «Fable», «Opus»…
+String windowShort(String name) => switch (name) {
+      'seven_day_opus' => 'Opus',
+      'seven_day_sonnet' => 'Sonnet',
+      'seven_day_overage_included' => 'Fable',
+      _ => windowLabel(name),
+    };
+
+/// As janelas pela ordem do cabeçalho: 5 h, a semana de todos os modelos, e
+/// depois as de modelos à parte.
+List<AccountWindow> headerWindows(List<AccountWindow> windows) {
+  int rank(String n) => switch (n) { 'five_hour' => 0, 'seven_day' => 1, _ => 2 };
+  return [...windows]..sort((a, b) {
+      final r = rank(a.name).compareTo(rank(b.name));
+      return r != 0 ? r : a.name.compareTo(b.name);
+    });
 }
 
 /// 950 → «950», 45 300 → «45k», 1 250 000 → «1.3M».
@@ -56,7 +79,8 @@ List<String> accountDetail(AccountUsage a) {
   return out;
 }
 
-/// «Claude 42%» — a janela mais gasta — com a cor do aviso.
+/// «Claude semana 47% · Fable 91%»: cada janela de uso com a sua
+/// percentagem e a cor do aviso dela.
 class AccountChip extends StatelessWidget {
   final AccountUsage account;
   const AccountChip(this.account, {super.key});
@@ -64,17 +88,31 @@ class AccountChip extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = Palette.of(context);
-    final worst = account.worst;
+    final name = engineLabel(account.engine);
     final rejected = account.status == 'rejected';
-    final color = rejected ? p.bad : (worst == null ? p.muted : usageColor(p, worst));
-    final text = rejected
-        ? '${engineLabel(account.engine)} esgotada'
-        : (worst == null ? '${engineLabel(account.engine)} sem dados' : '${engineLabel(account.engine)} ${worst.round()}%');
+    final windows = headerWindows(account.windows);
+    final Widget text;
+    if (rejected || windows.isEmpty) {
+      text = Text(rejected ? '$name esgotada' : '$name sem dados',
+          style: TextStyle(color: rejected ? p.bad : p.muted, fontSize: 12));
+    } else {
+      text = Text.rich(
+        TextSpan(children: [
+          TextSpan(text: '$name '),
+          for (final (i, w) in windows.indexed) ...[
+            if (i > 0) const TextSpan(text: ' · '),
+            TextSpan(
+                text: '${windowShort(w.name)} ${w.used.round()}%', style: TextStyle(color: usageColor(p, w.used))),
+          ],
+        ]),
+        style: TextStyle(color: p.muted, fontSize: 12),
+      );
+    }
     return Tooltip(
       message: accountDetail(account).join('\n'),
       triggerMode: TooltipTriggerMode.tap,
       showDuration: const Duration(seconds: 6),
-      child: Text(text, style: TextStyle(color: color, fontSize: 12)),
+      child: text,
     );
   }
 }

@@ -27,6 +27,9 @@ type conversationFile struct {
 	Last     time.Time `json:"last"`
 	Count    int       `json:"count"`
 	Engine   string    `json:"engine"`
+	// Gone: já não existe onde está (só em session.files com "exists"; ver
+	// fileexists.go). Falso também quando não se soube.
+	Gone bool `json:"gone,omitempty"`
 }
 
 // Só há um turno (ou processo vivo) por conversa. As ferramentas MCP
@@ -66,6 +69,8 @@ func (h *Hub) sessionFiles(inst string, data []byte) ([]byte, error) {
 	var req struct {
 		Session string `json:"session"`
 		Details bool   `json:"details"`
+		// Exists: perguntar onde cada ficheiro está se ainda existe (Gone).
+		Exists bool `json:"exists"`
 	}
 	if err := decode(data, &req); err != nil {
 		return nil, err
@@ -85,6 +90,9 @@ func (h *Hub) sessionFiles(inst string, data []byte) ([]byte, error) {
 			f.Info = hubFileInfo(f.Path)
 		}
 		out = append(out, f)
+	}
+	if req.Exists {
+		h.markGone(inst, s, out)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Last.Equal(out[j].Last) {

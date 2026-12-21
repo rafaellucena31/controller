@@ -7,6 +7,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:compilot_mobile/api/models.dart';
+import 'package:compilot_mobile/core/device.dart';
 import 'package:compilot_mobile/state/app_state.dart';
 import 'package:compilot_mobile/state/settings.dart';
 import 'package:compilot_mobile/ui/chat/chat_view.dart';
@@ -109,10 +110,11 @@ class TwoCompanies {
     await pump(5);
   }
 
-  Future<AppState> open({Profile? profile}) async {
+  Future<AppState> open({Profile? profile, Device? device}) async {
     await settings.load();
     final app = AppState(
         settings: settings,
+        device: device,
         startCore: (cfg) async {
           configs.add(Map<String, dynamic>.from(cfg));
           return cfg['instance'] == instB ? b : a;

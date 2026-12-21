@@ -1,5 +1,5 @@
 // A área «Remote»: as máquinas do hub, se estão ligadas, e o botão que abre o
-// ecrã de cada uma. Fica na calha logo abaixo de «Coworking».
+// ecrã de cada uma. Fica na calha abaixo de «Concluídas» (que está logo abaixo de «Coworking»).
 import 'dart:async';
 
 import 'package:compilot_mobile/api/models.dart';
@@ -67,7 +67,7 @@ bool _enabled(WidgetTester tester, Finder button) => tester.widget<FilledButton>
 void main() {
   setUpAll(loadFonts);
 
-  testWidgets('tablet: «Remote» fica na calha logo abaixo de «Coworking», e mostra as máquinas e o estado',
+  testWidgets('tablet: «Remote» fica na calha abaixo de «Concluídas», e mostra as máquinas e o estado',
       (tester) async {
     setSurface(tester, tablet);
     final hub = _three();
@@ -77,9 +77,9 @@ void main() {
 
     final rail = tester.widget<NavigationRail>(find.byType(NavigationRail));
     expect(rail.destinations.map((d) => (d.label as Text).data).toList(),
-        ['Conversas', 'Memória', 'Coworking', 'Remote', 'Definições', 'Ajuda']);
+        ['Conversas', 'Memória', 'Coworking', 'Concluídas', 'Remote', 'Definições', 'Ajuda']);
     // Por baixo, no ecrã, e não só na lista.
-    expect(tester.getCenter(find.text('Remote')).dy, greaterThan(tester.getCenter(find.text('Coworking')).dy));
+    expect(tester.getCenter(find.text('Remote')).dy, greaterThan(tester.getCenter(find.text('Concluídas')).dy));
     expect(tester.getCenter(find.text('Remote')).dy, lessThan(tester.getCenter(find.text('Definições')).dy));
     expect(find.byType(RemoteScreen), findsNothing);
 
@@ -129,7 +129,7 @@ void main() {
 
     final bar = tester.widget<NavigationBar>(find.byType(NavigationBar));
     expect(bar.destinations.map((d) => (d as NavigationDestination).label).toList(),
-        ['Conversas', 'Memória', 'Coworking', 'Remote', 'Definições', 'Ajuda']);
+        ['Conversas', 'Memória', 'Coworking', 'Concluídas', 'Remote', 'Definições', 'Ajuda']);
     await tester.tap(find.text('Remote'));
     await settle(tester);
     expect(find.byType(RemoteScreen), findsOneWidget);

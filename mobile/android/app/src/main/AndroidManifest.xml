@@ -3,6 +3,8 @@
     <uses-permission android:name="android.permission.INTERNET"/>
     <!-- Para saber quando a rede muda e confirmar logo a ligação ao hub. -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+    <!-- A notificação de um pedido que acabou (Android 13 e seguintes pedem licença). -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <application
         android:label="COMPILOT"
         android:name="${applicationName}"

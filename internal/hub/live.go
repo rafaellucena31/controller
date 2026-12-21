@@ -741,6 +741,7 @@ func (h *Hub) liveChat(ctx context.Context, lc *link.Conn, inst string, lv *live
 	}
 	select {
 	case res := <-o.done:
+		h.noteDone(inst, lv.project.ID, lv.id, uuid, "", res.Text, res.IsError)
 		h.cfg.Log.Printf("turno (controlo remoto): projeto=%s sessão=%s anexos=%d dur=%s erro=%v", lv.project.Name, lv.id, len(req.Attachments), time.Since(start).Round(time.Millisecond), res.IsError)
 		return reply(res)
 	case <-lv.done:

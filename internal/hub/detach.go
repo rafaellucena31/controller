@@ -65,13 +65,15 @@ type turnRun struct {
 	project  string
 	engine   string
 	window   atomic.Int64 // janela do Claude entre o evento result e a gravação no índice
-	prompt   string
-	started  time.Time
-	keep     bool // sobrevive à ligação e pode ser retomado
-	write    bool
-	by       string // dispositivo que o fez por um link de coworking (vazio = o COMPILOT)
-	via      string // a máquina cujas ferramentas usa, num pedido feito noutro dispositivo
-	home     string // a máquina da conversa (vazio = não se sabe aqui: vê-se no índice)
+	// cancelled: alguém o parou (chat.cancel). Não vai para os acabados (done.go).
+	cancelled atomic.Bool
+	prompt    string
+	started   time.Time
+	keep      bool // sobrevive à ligação e pode ser retomado
+	write     bool
+	by        string // dispositivo que o fez por um link de coworking (vazio = o COMPILOT)
+	via       string // a máquina cujas ferramentas usa, num pedido feito noutro dispositivo
+	home      string // a máquina da conversa (vazio = não se sabe aqui: vê-se no índice)
 	// base: quantas mensagens a conversa tinha antes deste pedido (-1 = não se
 	// sabe). session.history corta aí enquanto ele corre: o resto vem pelos eventos.
 	base  int
@@ -259,6 +261,7 @@ func (h *Hub) endRun(r *turnRun, res []byte, err error) {
 	}
 	json.Unmarshal(res, &out)
 	h.turns.end(r, out.SessionID, err)
+	h.noteRunDone(r, res, err)
 	r.finish(res, err)
 	h.cowork.bump()
 	h.machines.bump() // a máquina da conversa tem menos um pedido a correr

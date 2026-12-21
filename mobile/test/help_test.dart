@@ -29,7 +29,7 @@ void main() {
 
     final rail = tester.widget<NavigationRail>(find.byType(NavigationRail));
     expect(rail.destinations.map((d) => (d.label as Text).data).toList(),
-        ['Conversas', 'Memória', 'Coworking', 'Remote', 'Definições', 'Ajuda']);
+        ['Conversas', 'Memória', 'Coworking', 'Concluídas', 'Remote', 'Definições', 'Ajuda']);
     expect(tester.getCenter(find.text('Ajuda')).dy, greaterThan(tester.getCenter(find.text('Definições')).dy));
     expect(find.byType(HelpScreen), findsNothing);
 
@@ -68,7 +68,7 @@ void main() {
 
     final bar = tester.widget<NavigationBar>(find.byType(NavigationBar));
     expect(bar.destinations.map((d) => (d as NavigationDestination).label).toList(),
-        ['Conversas', 'Memória', 'Coworking', 'Remote', 'Definições', 'Ajuda']);
+        ['Conversas', 'Memória', 'Coworking', 'Concluídas', 'Remote', 'Definições', 'Ajuda']);
     await tester.tap(find.text('Ajuda'));
     await settle(tester);
     expect(find.byType(HelpScreen), findsOneWidget);

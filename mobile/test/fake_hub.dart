@@ -138,4 +138,43 @@ class FakeDevice implements Device {
     if (screenError != null) throw screenError!;
     screens.add(screen);
   }
+
+  /// Quantas vezes se pediu licença para notificações.
+  int asked = 0;
+
+  /// As notificações mostradas (a última de cada conversa) e as tiradas.
+  final Map<String, (String, String, String)> notices = {};
+  final List<String> noticeLog = [];
+  final List<String> cancelled = [];
+  int sounds = 0;
+  void Function(String key)? noticeTap;
+  String? launchNotice;
+
+  @override
+  Future<void> askNotifications() async => asked++;
+
+  @override
+  Future<void> notify(String key, {required String title, required String text, String detail = ''}) async {
+    notices[key] = (title, text, detail);
+    noticeLog.add(key);
+  }
+
+  @override
+  Future<void> cancelNotice(String key) async {
+    notices.remove(key);
+    cancelled.add(key);
+  }
+
+  @override
+  Future<void> sound() async => sounds++;
+
+  @override
+  set onNotice(void Function(String key) handler) => noticeTap = handler;
+
+  @override
+  Future<String?> takeNotice() async {
+    final k = launchNotice;
+    launchNotice = null;
+    return k;
+  }
 }

@@ -424,7 +424,7 @@ void main() {
   testWidgets('cabeçalho: uso das contas e da conversa, e o coworking com quem está ligado', (tester) async {
     final hub = demoHub();
     await openChat(tester, hub, 's1');
-    expect(find.text('Claude 42%'), findsOneWidget);
+    expect(find.text('Claude 5 h 42% · semana 17%', findRichText: true), findsOneWidget);
     expect(find.textContaining('Conversa 45k / 200k (23%)'), findsOneWidget);
     expect(find.byTooltip('Coworking'), findsOneWidget);
     expect(find.descendant(of: find.byType(Badge), matching: find.text('1')), findsOneWidget);

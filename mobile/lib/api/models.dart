@@ -100,6 +100,79 @@ class HubInfo {
 
   /// O hub passa o ecrã de uma máquina a outro dispositivo (screen.*).
   bool get screen => features.contains('screen');
+
+  /// O hub dá os pedidos acabados há pouco (turn.watch) e aceita chat.send
+  /// numa conversa de outra instância em que a app também está.
+  bool get turnDone => features.contains('turn.done');
+}
+
+/// Um pedido que acabou, como o hub o dá em turn.watch: o que a área
+/// «Concluídas» mostra de uma conversa (também das de outra instância).
+class DoneTurn {
+  final String instance;
+  final String project;
+  final String projectName;
+  final String session;
+
+  /// Distingue este pedido do seguinte na mesma conversa.
+  final String turn;
+
+  /// A máquina da conversa (o id), [hubMachine] ou ''.
+  final String machine;
+  final String title;
+  final String engine;
+  final DateTime? ended;
+  final bool error;
+
+  /// O princípio da resposta, em texto corrido, e a pergunta com que ela
+  /// acaba (se acabar numa que não caiba já no princípio).
+  final String summary;
+  final String question;
+
+  const DoneTurn({
+    required this.instance,
+    required this.session,
+    this.project = '',
+    this.projectName = '',
+    this.turn = '',
+    this.machine = '',
+    this.title = '',
+    this.engine = '',
+    this.ended,
+    this.error = false,
+    this.summary = '',
+    this.question = '',
+  });
+
+  factory DoneTurn.fromJson(Json j) => DoneTurn(
+        instance: str(j['instance']),
+        project: str(j['project']),
+        projectName: str(j['project_name']),
+        session: str(j['session']),
+        turn: str(j['turn']),
+        machine: str(j['machine']),
+        title: str(j['title']),
+        engine: str(j['engine']),
+        ended: parseTime(j['ended']),
+        error: j['error'] == true,
+        summary: str(j['summary']),
+        question: str(j['question']),
+      );
+
+  Json toJson() => {
+        'instance': instance,
+        'project': project,
+        if (projectName.isNotEmpty) 'project_name': projectName,
+        'session': session,
+        'turn': turn,
+        if (machine.isNotEmpty) 'machine': machine,
+        if (title.isNotEmpty) 'title': title,
+        if (engine.isNotEmpty) 'engine': engine,
+        if (ended != null) 'ended': ended!.toUtc().toIso8601String(),
+        if (error) 'error': true,
+        if (summary.isNotEmpty) 'summary': summary,
+        if (question.isNotEmpty) 'question': question,
+      };
 }
 
 /// O que o hub sabe de um pedido (chat.lookup).
@@ -450,6 +523,10 @@ class ConversationFile {
   /// claude | codex | agent
   final String engine;
 
+  /// Já não existe onde está, apagado por outra via (um comando, um build).
+  /// Só o diz um hub que o saiba, quando a app pede com exists.
+  final bool gone;
+
   const ConversationFile({
     required this.path,
     this.machine = '',
@@ -459,7 +536,21 @@ class ConversationFile {
     this.last,
     this.count = 0,
     this.engine = '',
+    this.gone = false,
   });
+
+  /// Como está agora: um ficheiro que já não existe conta como apagado.
+  String get state => gone ? 'deleted' : action;
+
+  /// Numa pasta de temporários (a do sistema, a do utilizador, /tmp): são
+  /// os rascunhos das ferramentas, que a lista mostra à parte.
+  bool get temporary {
+    final p = '/${path.replaceAll(r'\', '/').toLowerCase()}';
+    return const ['/appdata/local/temp/', '/windows/temp/', '/var/folders/'].any(p.contains) ||
+        p.startsWith('//tmp/') ||
+        p.startsWith('//var/tmp/') ||
+        p.startsWith('//private/tmp/');
+  }
 
   bool get onHub => machine == 'hub';
 
@@ -483,6 +574,7 @@ class ConversationFile {
         last: parseTime(j['last']),
         count: intOf(j['count']),
         engine: str(j['engine']),
+        gone: j['gone'] == true,
       );
 }
 

@@ -94,6 +94,15 @@ class Profile {
   final Set<String> unseen;
   final Set<String> awaiting;
 
+  /// O último pedido acabado de cada conversa, como o hub o deu (turn.watch):
+  /// o que a área «Concluídas» mostra, e por onde se sabe que um pedido já foi
+  /// contado. Guarda também os das conversas de outras instâncias.
+  final Map<String, DoneTurn> done;
+
+  /// Desde quando se contam os pedidos acabados (UTC, ISO 8601; '' = ainda
+  /// não começou): os que acabaram antes não ficam por ver.
+  String doneSince;
+
   /// Guardar a password e o token no cofre do dispositivo.
   bool remember;
 
@@ -113,10 +122,13 @@ class Profile {
     Map<String, Place>? places,
     Set<String>? unseen,
     Set<String>? awaiting,
+    Map<String, DoneTurn>? done,
+    this.doneSince = '',
     this.remember = false,
   })  : places = places ?? {},
         unseen = unseen ?? {},
-        awaiting = awaiting ?? {};
+        awaiting = awaiting ?? {},
+        done = done ?? {};
 
   static String placeKey(String instance, String machine) => '$instance|$machine';
 
@@ -148,6 +160,8 @@ class Profile {
         },
         unseen: {if (j['unseen'] is List) ...(j['unseen'] as List).whereType<String>()},
         awaiting: {if (j['awaiting'] is List) ...(j['awaiting'] as List).whereType<String>()},
+        done: {for (final d in listOf(j['done'], DoneTurn.fromJson)) if (d.session.isNotEmpty) d.session: d},
+        doneSince: str(j['done_since']),
         remember: j['remember'] == true,
       );
 
@@ -167,6 +181,8 @@ class Profile {
         if (places.isNotEmpty) 'places': {for (final e in places.entries) e.key: e.value.toJson()},
         if (unseen.isNotEmpty) 'unseen': unseen.toList(),
         if (awaiting.isNotEmpty) 'awaiting': awaiting.toList(),
+        if (done.isNotEmpty) 'done': [for (final d in done.values) d.toJson()],
+        if (doneSince.isNotEmpty) 'done_since': doneSince,
         'remember': remember,
       };
 
@@ -311,6 +327,9 @@ class AppSettings extends ChangeNotifier {
   /// barra das sugestões.
   bool keyboardSuggestions = true;
 
+  /// Na lista dos ficheiros de uma conversa, esconder os apagados.
+  bool hideGoneFiles = false;
+
   ChatOptions options = ChatOptions();
 
   Future<void> load() async {
@@ -332,6 +351,7 @@ class AppSettings extends ChangeNotifier {
         listHidden = j['listHidden'] == true;
         fullScreen = j['fullScreen'] == true;
         keyboardSuggestions = j['keyboardSuggestions'] != false;
+        hideGoneFiles = j['hideGoneFiles'] == true;
         options = ChatOptions.fromJson(asJson(j['options']));
       } catch (_) {
         // Preferências ilegíveis: começa de novo em vez de não abrir.
@@ -369,6 +389,7 @@ class AppSettings extends ChangeNotifier {
           'listHidden': listHidden,
           'fullScreen': fullScreen,
           'keyboardSuggestions': keyboardSuggestions,
+          'hideGoneFiles': hideGoneFiles,
           'options': options.toJson(),
         }));
     notifyListeners();

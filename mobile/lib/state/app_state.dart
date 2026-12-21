@@ -13,6 +13,7 @@ import '../core/agent_client.dart';
 import '../core/core_session.dart';
 import 'chat_store.dart';
 import '../core/device.dart';
+import 'done_store.dart';
 import 'settings.dart';
 
 class AppState extends ChangeNotifier {
@@ -27,6 +28,7 @@ class AppState extends ChangeNotifier {
       : _startCore = startCore ?? NativeCoreSession.start,
         device = device ?? NoDevice() {
     chats = ChatStore(this);
+    done = DoneStore(this);
     fullScreen = FullScreen(this.device)..setting = settings.fullScreen;
     // Outro Wi-Fi, dados móveis, a rede voltou: não se espera pelo próximo
     // ping para saber se a ligação ao hub ainda serve.
@@ -34,6 +36,9 @@ class AppState extends ChangeNotifier {
   }
 
   late final ChatStore chats;
+
+  /// A área «Concluídas»: as respostas por ver de todas as instâncias.
+  late final DoneStore done;
 
   /// O ecrã inteiro: a opção das Definições e as páginas que o pedem.
   late final FullScreen fullScreen;
@@ -299,6 +304,17 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> _watchDone(HubApi a, int epoch) async {
+    try {
+      await a.watchDone((list) {
+        if (api != a || linkEpoch != epoch) return;
+        done.onList(list);
+      });
+    } catch (_) {
+      // A ligação caiu: a lista volta com a próxima.
+    }
+  }
+
   Future<void> forgetMachine(Machine m) async {
     await api!.forgetMachine(m.id);
     if (machineId == m.id) machineId = '';
@@ -546,6 +562,7 @@ class AppState extends ChangeNotifier {
       hub = v;
       notifyListeners();
       if (v.machines) unawaited(_watchMachines(a, epoch));
+      if (v.turnDone) unawaited(_watchDone(a, epoch));
     }).catchError((_) {}).whenComplete(ready.complete));
     unawaited(a.codexInfo().then((v) {
       if (stale()) return;

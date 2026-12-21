@@ -13,8 +13,6 @@ import (
 
 	"app/internal/hub"
 	"app/internal/screen"
-
-	"github.com/coder/websocket"
 )
 
 // fakeScreen faz de ecrã e de rato/teclado da máquina.
@@ -540,91 +538,56 @@ func TestScreenErrors(t *testing.T) {
 	}
 }
 
-// Com o COMPILOT, a partilha vive do aviso: sem interface ligada acaba e não
-// recomeça. Um agent sem interface (--machine-screen) não depende dela.
-func TestScreenNeedsTheWarning(t *testing.T) {
+// A partilha não depende da janela do COMPILOT: a opção fica na máquina, e
+// quem vê continua a ver (e pode começar outra sessão) com a janela fechada.
+func TestScreenWithoutTheWindow(t *testing.T) {
 	r := newScreenRig(t)
 	id := r.start(r.phone)
 	r.status(true, "Tablet")
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	// windows espera até a máquina ter n janelas da interface ligadas.
-	windows := func(n int) {
-		t.Helper()
-		for until := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
-			r.pc.mu.Lock()
-			got := len(r.pc.subs)
-			r.pc.mu.Unlock()
-			if got == n {
-				time.Sleep(50 * time.Millisecond) // o que a saída de uma janela desencadeia
-				return
-			}
-			if time.Now().After(until) {
-				t.Fatalf("janelas da interface: %d, queria %d", got, n)
-			}
-		}
-	}
-	// Com duas janelas, fechar uma não acaba a partilha: a outra mostra o aviso.
-	second, _, err := websocket.Dial(ctx, r.pcUI.url, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	windows(2)
-	second.CloseNow()
-	windows(1)
-	if e := r.ask(r.phone, "screen.frame", map[string]any{"session": id}, nil); e != "" {
-		t.Fatalf("com uma janela ainda aberta: %q", e)
-	}
 	r.pcUI.ws.CloseNow()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		e := r.ask(r.phone, "screen.frame", map[string]any{"session": id}, nil)
-		if e == errScreenNoUI.Error() {
+	for until := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		r.pc.mu.Lock()
+		got := len(r.pc.subs)
+		r.pc.mu.Unlock()
+		if got == 0 {
+			time.Sleep(50 * time.Millisecond) // o que a saída da janela desencadeasse
 			break
 		}
-		if e != "" || time.Now().After(deadline) {
-			t.Fatalf("sem interface: %q", e)
+		if time.Now().After(until) {
+			t.Fatalf("a janela da interface não saiu: %d", got)
 		}
-		time.Sleep(10 * time.Millisecond)
 	}
-	if e := r.ask(r.phone, "screen.start", nil, nil); e != errScreenNoUI.Error() {
-		t.Fatalf("começar sem interface: %q", e)
+	if e := r.ask(r.phone, "screen.frame", map[string]any{"session": id}, nil); e != "" {
+		t.Fatalf("imagem com a janela fechada: %q", e)
 	}
-	// A sessão acabou mesmo na máquina (não ficou só à espera de se calar).
+	if e := r.ask(r.phone, "screen.input", map[string]any{"session": id, "events": []screen.Event{{Type: "move"}}}, nil); e != "" || len(r.fake.sent) != 1 {
+		t.Fatalf("rato com a janela fechada: %q, %d envios", e, len(r.fake.sent))
+	}
 	r.pc.mu.Lock()
-	share, over, why := r.pc.share, r.pc.shareOver, r.pc.shareWhy
+	share := r.pc.share
 	r.pc.mu.Unlock()
-	if share != nil || over != id || why != errScreenNoUI {
-		t.Fatalf("sessão depois de a interface sair: %v, acabada %q por %v", share, over, why)
+	if share == nil {
+		t.Fatal("a sessão acabou com a saída da janela")
 	}
-	// A razão é só para quem via: outro número de sessão não a fica a saber.
+	// E começa-se outra sem janela nenhuma.
+	if e := r.ask(r.phone, "screen.stop", map[string]any{"session": id}, nil); e != "" {
+		t.Fatalf("parar: %q", e)
+	}
+	id = r.start(r.phone)
+	if e := r.ask(r.phone, "screen.frame", map[string]any{"session": id}, nil); e != "" {
+		t.Fatalf("sessão nova sem janela: %q", e)
+	}
+
+	// Acabada na máquina, a razão é só para quem via: outro número de sessão
+	// não a fica a saber.
+	r.pc.endScreen("", errScreenEnded)
+	if e := r.ask(r.phone, "screen.frame", map[string]any{"session": id}, nil); e != errScreenEnded.Error() {
+		t.Fatalf("depois de parada na máquina: %q", e)
+	}
 	if _, err := r.pc.screenOf("inventada"); err != errScreenOver {
 		t.Fatalf("sessão inventada: %v", err)
 	}
 	if _, err := r.pc.screenOf(""); err != errScreenOver {
 		t.Fatalf("sem sessão: %v", err)
-	}
-	if e := r.ask(r.phone, "screen.input", map[string]any{"session": id, "events": []screen.Event{{Type: "move"}}}, nil); e != errScreenNoUI.Error() || len(r.fake.sent) != 0 {
-		t.Fatalf("rato sem interface: %q", e)
-	}
-
-	// A opção dada no arranque (sem interface que a tenha escolhido).
-	r.pc.mu.Lock()
-	r.pc.screenUI = false
-	r.pc.mu.Unlock()
-	id = r.start(r.phone)
-	if e := r.ask(r.phone, "screen.frame", map[string]any{"session": id}, nil); e != "" {
-		t.Fatalf("agent sem interface: %q", e)
-	}
-	// E uma interface que apareça e se vá embora não lhe acaba a sessão.
-	third, _, err := websocket.Dial(ctx, r.pcUI.url, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	windows(1)
-	third.CloseNow()
-	windows(0)
-	if e := r.ask(r.phone, "screen.frame", map[string]any{"session": id}, nil); e != "" {
-		t.Fatalf("agent sem interface, depois de uma passar: %q", e)
 	}
 }

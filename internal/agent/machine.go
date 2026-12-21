@@ -51,7 +51,6 @@ func (s *Server) setMachine(params json.RawMessage) error {
 		drop, s.via = s.via, nil // deixou de aceitar: os bilhetes dados acabam já
 	}
 	screenOff := s.Machine == nil || !s.Machine.Screen
-	s.screenUI = true
 	s.folders, s.defRoot = p.Folders, p.Root
 	s.mu.Unlock()
 	if screenOff {

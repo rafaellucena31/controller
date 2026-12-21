@@ -434,10 +434,7 @@ type Server struct {
 	share     *screenShare
 	shareOver string
 	shareWhy  error
-	// screenUI: a opção do ecrã veio de uma interface (o COMPILOT), e então só
-	// vale enquanto houver uma ligada para mostrar o aviso.
-	screenUI bool
-	route    string // por onde foi a ligação atual (RouteDirect ou RouteRelay)
+	route     string // por onde foi a ligação atual (RouteDirect ou RouteRelay)
 	// want: o utilizador quer estar ligado (ligou e não desligou). Se a ligação
 	// cair com want, retryLoop volta a tentar até retryCancel ser chamado.
 	want        bool
@@ -625,11 +622,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	defer func() {
 		s.mu.Lock()
 		delete(s.subs, u)
-		blind := s.screenUI && len(s.subs) == 0
 		s.mu.Unlock()
-		if blind {
-			s.endScreen("", errScreenNoUI) // já ninguém mostra o aviso
-		}
 	}()
 	u.send(s.statusEvent())
 	u.send(s.adminEvent())

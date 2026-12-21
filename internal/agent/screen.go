@@ -13,8 +13,10 @@ import (
 
 // O ecrã desta máquina visto noutro dispositivo do mesmo utilizador (a app do
 // tablet): o hub passa-nos os pedidos screen.* e é aqui que se decide. Só com
-// a opção ligada nas Definições, uma sessão de cada vez, sempre com aviso na
-// interface (screen.status), e acaba sozinha se quem vê se calar.
+// a opção ligada nas Definições, uma sessão de cada vez, e acaba sozinha se
+// quem vê se calar. Não há aviso no ecrã da máquina, nem é precisa a janela
+// do COMPILOT aberta: a opção fica na máquina. A interface pode saber da
+// partilha (screen.status) e acabá-la (screen.end).
 
 var (
 	errNoScreen     = errors.New("esta máquina não deixa ver o ecrã a partir de outros dispositivos (Definições do COMPILOT dessa máquina)")
@@ -23,7 +25,6 @@ var (
 	errScreenIdle   = errors.New("a sessão do ecrã acabou por falta de uso")
 	errScreenOther  = errors.New("outro dispositivo passou a ver o ecrã desta máquina")
 	errScreenLinked = errors.New("a máquina perdeu a ligação ao hub: a sessão do ecrã acabou")
-	errScreenNoUI   = errors.New("o COMPILOT dessa máquina não tem a janela aberta: sem o aviso no ecrã dela não há partilha")
 )
 
 var (
@@ -101,13 +102,9 @@ func (s *Server) screenOf(id string) (*screenShare, error) {
 func (s *Server) screenCall(ctx context.Context, method string, data []byte) ([]byte, error) {
 	s.mu.Lock()
 	allowed := s.Machine != nil && s.Machine.Screen
-	blind := s.screenUI && len(s.subs) == 0
 	s.mu.Unlock()
 	if !allowed {
 		return nil, errNoScreen
-	}
-	if blind {
-		return nil, errScreenNoUI
 	}
 	if !screenSupported() {
 		return nil, screen.ErrUnsupported

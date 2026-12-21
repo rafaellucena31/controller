@@ -113,6 +113,10 @@ class HubApi {
         if (raw) 'raw': true,
       })));
 
+  /// Um bloco dos bytes de uma imagem mostrada numa conversa (hubs com images).
+  Future<ImageBlock> imageBlock(String id, int offset) async =>
+      ImageBlock.fromJson(asJson(await rpc.call<dynamic>('image.get', {'id': id, 'offset': offset})));
+
   // --- pedidos ---
 
   /// Envia um pedido. [params] é o ChatRequest do hub; [onChunk] recebe cada

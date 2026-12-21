@@ -20,6 +20,12 @@ class ToolPart extends Part {
   ToolPart(this.id, this.name, [this.detail = '']);
 }
 
+/// Uma imagem que o modelo mostrou: um ficheiro da máquina ou um print dela.
+class ImagePart extends Part {
+  final ChatImage image;
+  ImagePart(this.image);
+}
+
 /// Um agente lançado pelo modelo; os dados estão em [AgentBook].
 class AgentPart extends Part {
   final String id;
@@ -87,7 +93,12 @@ ChatMsg fromHistory(HistoryMessage m) {
     final text = m.text.replaceAllMapped(RegExp(r'<file name="([^"]*)">[\s\S]*?</file>'), (x) => '[anexo: ${x[1]}]');
     return ChatMsg.user(text.trim());
   }
-  return ChatMsg.assistant(m.text);
+  // As imagens foram mostradas antes de o modelo escrever esta resposta.
+  return ChatMsg('assistant', parts: [
+    for (final i in m.images)
+      if (i.id.isNotEmpty) ImagePart(i),
+    if (m.text.isNotEmpty) TextPart(m.text),
+  ]);
 }
 
 final _mcpPrefix = RegExp(r'^mcp__[^_]+(?:_[^_]+)*__');
@@ -338,6 +349,13 @@ class AgentBook {
 void applyClaudeEvent(ChatMsg reply, Json ev, AgentBook agents) {
   if (agents.handle(ev)) return;
   final type = ev['type'];
+  if (type == 'compilot_image') {
+    // Ao retomar um pedido os eventos repetem-se: cada imagem entra uma vez.
+    final img = ChatImage.fromJson(asJson(ev['image']));
+    if (img.id.isEmpty || reply.parts.any((p) => p is ImagePart && p.image.id == img.id)) return;
+    reply.parts.add(ImagePart(img));
+    return;
+  }
   if (type == 'stream_event') {
     final e = asJson(ev['event']);
     switch (e['type']) {

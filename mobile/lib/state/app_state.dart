@@ -7,6 +7,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 
 import '../api/hub_api.dart';
+import '../api/image_fetch.dart';
 import '../api/models.dart';
 import '../core/agent_client.dart';
 import '../core/core_session.dart';
@@ -32,6 +33,9 @@ class AppState extends ChangeNotifier {
   }
 
   late final ChatStore chats;
+
+  /// As imagens das conversas já descarregadas do hub.
+  final images = ChatImages();
 
   CoreSession? _core;
   HubApi? api;

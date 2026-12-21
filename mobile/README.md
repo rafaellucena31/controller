@@ -55,6 +55,25 @@ conversa, se ele estiver ligado ao hub.
 O que a máquina aceita escolhe-se nela: Definições → Conversas → «Esta
 máquina» (nada, só leitura, ou leitura e escrita). A omissão é só leitura.
 
+### Imagens na conversa
+
+Pede-se ao modelo («tira um print do ecrã», «mostra-me o diagrama.png») e a
+imagem aparece dentro da resposta:
+
+```
+modelo ── screenshot / show_image ──► máquina da conversa ──► hub ──► app (a imagem na resposta)
+```
+
+- A captura do ecrã é da **máquina da conversa** (o PC com o COMPILOT), não do
+  telemóvel. Só há capturas em pedidos com escrita, e a máquina tem de aceitar
+  «leitura e escrita» de outros dispositivos; mostrar um ficheiro de imagem
+  basta «só leitura».
+- Tocar na imagem abre-a em ecrã inteiro, com zoom por gestos; o ícone do
+  cabeçalho abre-a noutra app (galeria, partilha).
+- As imagens ficam no hub com a conversa: voltam a aparecer ao reabri-la, e
+  saem quando a conversa é apagada. Precisa de um hub com `images` e do
+  COMPILOT da máquina atualizado.
+
 ### Ver o conteúdo de um ficheiro
 
 Na lista «Ficheiros» de uma conversa, tocar num ficheiro abre-o:

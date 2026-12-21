@@ -11,6 +11,7 @@ import '../../api/models.dart';
 import '../../state/chat_model.dart';
 import '../common.dart';
 import '../theme.dart';
+import 'image_view.dart';
 
 class MessageView extends StatelessWidget {
   final ChatMsg msg;
@@ -149,6 +150,8 @@ class _Reply extends StatelessWidget {
           children.add(Md(msg.streaming && last ? '${part.text}▍' : part.text));
         case ToolPart():
           children.add(_ToolLine(part));
+        case ImagePart():
+          children.add(ImageTile(part.image, key: ValueKey('img-${part.image.id}')));
         case AgentPart():
           final a = agents.find(part.id);
           if (a != null) children.add(AgentCard(agent: a));
@@ -160,7 +163,7 @@ class _Reply extends StatelessWidget {
         const SizedBox(width: 8),
         Text('A pensar…', style: TextStyle(color: p.muted, fontSize: 13.5)),
       ]));
-    } else if (msg.streaming && msg.parts.last is! TextPart) {
+    } else if (msg.streaming && msg.parts.last is! TextPart && msg.parts.last is! ImagePart) {
       children.add(Padding(
         padding: const EdgeInsets.only(top: 4),
         child: Text('▍', style: TextStyle(color: p.muted)),
@@ -187,6 +190,129 @@ class _Reply extends StatelessWidget {
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: children),
     );
   }
+}
+
+/// Uma imagem que o modelo mostrou. O espaço fica reservado pelas dimensões,
+/// para a conversa não saltar quando os bytes chegam; tocar abre-a inteira.
+class ImageTile extends StatefulWidget {
+  final ChatImage image;
+  const ImageTile(this.image, {super.key});
+
+  @override
+  State<ImageTile> createState() => _ImageTileState();
+}
+
+class _ImageTileState extends State<ImageTile> {
+  Uint8List? _bytes;
+  String _error = '';
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _load());
+  }
+
+  Future<void> _load() async {
+    // Dois pedidos seguidos não fazem mal: a cache só descarrega uma vez.
+    if (!mounted || _bytes != null) return;
+    final app = context.getInheritedWidgetOfExactType<AppScope>()?.notifier;
+    final api = app?.api;
+    if (app == null || api == null) {
+      setState(() => _error = 'Sem ligação ao hub.');
+      return;
+    }
+    final have = app.images.peek(widget.image);
+    if (have != null) {
+      setState(() => _bytes = have);
+      return;
+    }
+    setState(() => _error = '');
+    try {
+      final b = await app.images.get(api, widget.image);
+      if (mounted) setState(() => _bytes = b);
+    } catch (e) {
+      if (mounted) setState(() => _error = errorText(e));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = Palette.of(context);
+    final img = widget.image;
+    final bytes = _bytes;
+    return LayoutBuilder(builder: (context, box) {
+      // Cabe na largura da conversa e não passa de meio ecrã de altura.
+      final maxH = (MediaQuery.sizeOf(context).height * 0.5).clamp(160.0, 520.0);
+      var w = box.maxWidth.isFinite ? box.maxWidth.clamp(120.0, 640.0) : 640.0;
+      if (img.width > 0 && img.width < w) w = img.width.toDouble().clamp(120.0, w);
+      var h = w / img.aspect;
+      if (h > maxH) {
+        h = maxH;
+        w = h * img.aspect;
+      }
+      final Widget inside;
+      if (bytes != null) {
+        inside = Image.memory(bytes,
+            width: w,
+            height: h,
+            fit: BoxFit.contain,
+            gaplessPlayback: true,
+            filterQuality: FilterQuality.medium,
+            errorBuilder: (_, __, ___) => _Notice(icon: Icons.broken_image_outlined, text: 'Não consegui mostrar ${img.name}', color: p.bad));
+      } else if (_error.isNotEmpty) {
+        inside = _Notice(icon: Icons.error_outline, text: _error, color: p.bad, action: 'Tentar outra vez', onAction: _load);
+      } else {
+        inside = const Center(child: SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2)));
+      }
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 6),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Material(
+            color: p.panel2,
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10), side: BorderSide(color: p.line)),
+            clipBehavior: Clip.antiAlias,
+            child: InkWell(
+              onTap: bytes == null
+                  ? null
+                  : () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => ImagePage(image: img, bytes: bytes))),
+              child: SizedBox(width: w, height: h, child: inside),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.only(top: 3, left: 2),
+            child: Text(
+              [if (img.name.isNotEmpty) img.name, if (img.width > 0) '${img.width} × ${img.height}', if (img.host.isNotEmpty) img.host].join(' · '),
+              style: TextStyle(color: p.muted, fontSize: 11.5),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+        ]),
+      );
+    });
+  }
+}
+
+class _Notice extends StatelessWidget {
+  final IconData icon;
+  final String text;
+  final Color color;
+  final String action;
+  final VoidCallback? onAction;
+  const _Notice({required this.icon, required this.text, required this.color, this.action = '', this.onAction});
+
+  @override
+  Widget build(BuildContext context) => Center(
+        child: Padding(
+          padding: const EdgeInsets.all(10),
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            Icon(icon, size: 20, color: color),
+            const SizedBox(height: 6),
+            Text(text, textAlign: TextAlign.center, maxLines: 3, overflow: TextOverflow.ellipsis, style: TextStyle(color: color, fontSize: 12.5)),
+            if (onAction != null) TextButton(onPressed: onAction, child: Text(action)),
+          ]),
+        ),
+      );
 }
 
 /// Uma ferramenta que o modelo chamou: nome e o essencial, numa linha.

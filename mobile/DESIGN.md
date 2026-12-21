@@ -101,6 +101,31 @@ app ◄── {kind: text|binary|missing, data, eof, encoding, max, from} ──
   (`ACTION_VIEW`; sem app para o tipo, `ACTION_SEND`). O canal nativo é
   `compilot/device` (`lib/core/device.dart`, `MainActivity.kt`).
 
+### Imagens na conversa
+
+O modelo mostra uma imagem com as ferramentas `show_image` e `screenshot` da
+máquina; o hub guarda-a e avisa a conversa:
+
+```
+hub ── {"type":"compilot_image","image":{id,name,media_type,size,width,height,time,host}} ──► app
+app ── image.get {id, offset} ──► hub ──► {id, offset, size, data, eof}   (blocos de 256 KiB)
+app ── session.history ──► mensagens com "images" (as mostradas antes de cada resposta)
+```
+
+- **O evento só traz a ficha**, nunca os bytes: a conversa não pesa mais por
+  ter imagens, e um pedido retomado repete os eventos sem repetir downloads.
+  `ChatModel` junta um `ImagePart` à resposta em curso, uma vez por id.
+- **O espaço fica reservado** pelas dimensões da ficha (`ImageTile`), para a
+  lista não saltar quando os bytes chegam.
+- **Os bytes ficam em memória** (`ChatImages`, `lib/api/image_fetch.dart`): um
+  download por imagem mesmo com vários pedidos ao mesmo tempo, 64 MiB no total
+  (as mais antigas saem), e um erro não fica guardado, para «Tentar outra vez».
+- **Ecrã inteiro** (`ImagePage`): `InteractiveViewer` até 8×; «Abrir noutra
+  app» escreve os bytes num ficheiro da cache e usa o mesmo canal
+  `compilot/device` dos ficheiros.
+- O id traz a instância de quem a guardou; o hub recusa ids de outra instância.
+- Hubs que o sabem fazer anunciam `images`.
+
 ### Duas máquinas ao mesmo tempo
 
 Uma ligação é de uma só instância, por isso estar em duas empresas é alternar.

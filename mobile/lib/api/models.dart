@@ -431,9 +431,74 @@ class HistoryMessage {
   final String text;
   final DateTime? time;
 
-  const HistoryMessage(this.role, this.text, [this.time]);
+  /// As imagens mostradas antes desta resposta (hubs com images).
+  final List<ChatImage> images;
 
-  factory HistoryMessage.fromJson(Json j) => HistoryMessage(str(j['role']), str(j['text']), parseTime(j['time']));
+  const HistoryMessage(this.role, this.text, [this.time, this.images = const []]);
+
+  factory HistoryMessage.fromJson(Json j) =>
+      HistoryMessage(str(j['role']), str(j['text']), parseTime(j['time']), listOf(j['images'], ChatImage.fromJson));
+}
+
+/// Uma imagem que o modelo mostrou na conversa: um ficheiro da máquina
+/// (show_image) ou uma captura do ecrã dela (screenshot). Os bytes ficam no
+/// hub e vêm por image.get.
+class ChatImage {
+  final String id;
+  final String name;
+  final String mediaType;
+  final int size;
+  final int width; // 0 = não se sabe
+  final int height;
+  final DateTime? time;
+
+  /// A máquina de onde veio.
+  final String host;
+
+  const ChatImage({
+    required this.id,
+    this.name = '',
+    this.mediaType = '',
+    this.size = 0,
+    this.width = 0,
+    this.height = 0,
+    this.time,
+    this.host = '',
+  });
+
+  factory ChatImage.fromJson(Json j) => ChatImage(
+        id: str(j['id']),
+        name: str(j['name']),
+        mediaType: str(j['media_type']),
+        size: intOf(j['size']),
+        width: intOf(j['width']),
+        height: intOf(j['height']),
+        time: parseTime(j['time']),
+        host: str(j['host']),
+      );
+
+  /// Largura a dividir pela altura; sem dimensões, a de um ecrã.
+  double get aspect => width > 0 && height > 0 ? width / height : 16 / 10;
+}
+
+/// Um bloco dos bytes de uma imagem (image.get).
+class ImageBlock {
+  final Uint8List data;
+  final int offset;
+  final int size;
+  final bool eof;
+
+  const ImageBlock({required this.data, this.offset = 0, this.size = 0, this.eof = true});
+
+  factory ImageBlock.fromJson(Json j) {
+    Uint8List data;
+    try {
+      data = base64Decode(str(j['data']));
+    } on FormatException {
+      data = Uint8List(0);
+    }
+    return ImageBlock(data: data, offset: intOf(j['offset']), size: intOf(j['size']), eof: j['eof'] == true);
+  }
 }
 
 class TurnResult {

@@ -51,6 +51,9 @@ type liveSession struct {
 	ctlSeq   int
 	busy     bool
 	quitting bool // o fim foi pedido (não é uma falha)
+	// stopped: alguém parou o turno em curso; o resultado dele não vai para
+	// as «Concluídas» (quem o parou já sabe).
+	stopped bool
 }
 
 // watcher recebe os eventos da conversa numa ligação ao COMPILOT.
@@ -356,6 +359,9 @@ func (lv *liveSession) announce(prompt, by string) {
 
 // interrupt para o turno em curso, sem esperar.
 func (lv *liveSession) interrupt() {
+	lv.mu.Lock()
+	lv.stopped = true
+	lv.mu.Unlock()
 	go lv.control(map[string]any{"subtype": "interrupt"}, 15*time.Second)
 }
 
@@ -508,6 +514,9 @@ func (lv *liveSession) event(line []byte) {
 	lv.mu.Lock()
 	o := lv.owner
 	if ev.Type == "user" && ev.IsReplay {
+		if !lv.busy {
+			lv.stopped = false // um turno novo: um interrupt antigo não conta
+		}
 		lv.busy = true
 		lv.tools.mem.seen(ev.UUID)
 		if o != nil && !o.seen && ev.UUID == o.uuid {
@@ -521,11 +530,13 @@ func (lv *liveSession) event(line []byte) {
 			ws = append(ws, w)
 		}
 	}
+	stopped := false
 	if ev.Type == "result" {
 		lv.busy = false
 		if toOwner {
 			lv.owner = nil
 		}
+		stopped, lv.stopped = lv.stopped, false
 		lv.tools.mem.endTurn() // ainda com lv.mu: um turno novo não começa antes
 	}
 	lv.mu.Unlock()
@@ -537,6 +548,20 @@ func (lv *liveSession) event(line []byte) {
 		lv.mu.Unlock()
 		if err := lv.h.cfg.Store.touchClaude(lv.id, lv.project.ID, "", "", claudeWindow(line, model)); err != nil {
 			lv.h.cfg.Log.Printf("gravar índice: %v", err)
+		}
+		// O pedido acabado vai para as «Concluídas» aqui, e não no chat.send
+		// que o fez: quem o pediu pode já se ter ido (a app trocou de empresa,
+		// o COMPILOT fechou) ou ter sido o claude.ai.
+		if !stopped {
+			turn := ev.UUID
+			if toOwner {
+				turn = o.uuid
+			}
+			if turn == "" {
+				turn = NewSessionID()
+			}
+			lv.h.noteDone(lv.project.Instance, lv.project.ID, lv.id, turn, "", ev.Result, ev.IsError)
+			lv.h.machines.bump()
 		}
 	}
 	if toOwner && o.emit(line) != nil {
@@ -778,7 +803,6 @@ func (h *Hub) liveChat(ctx context.Context, lc *link.Conn, inst string, lv *live
 	}
 	select {
 	case res := <-o.done:
-		h.noteDone(inst, lv.project.ID, lv.id, uuid, "", res.Text, res.IsError)
 		h.cfg.Log.Printf("turno (controlo remoto): projeto=%s sessão=%s anexos=%d dur=%s erro=%v", lv.project.Name, lv.id, len(req.Attachments), time.Since(start).Round(time.Millisecond), res.IsError)
 		return reply(res)
 	case <-lv.done:

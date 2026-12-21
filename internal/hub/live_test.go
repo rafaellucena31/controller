@@ -291,6 +291,82 @@ func TestRemoteNeedsLiveBackend(t *testing.T) {
 // como o /model do Claude Code: o processo recebe um set_model e não é
 // relançado. A troca fica no índice, para quando o hub o voltar a ligar; um
 // convidado não a faz, e uma recusa do Claude chega a quem pediu.
+// Um pedido em controlo remoto vai para as «Concluídas» quando o processo
+// acaba o turno, mesmo que a app que o fez já se tenha ido (trocou de
+// empresa a meio); um turno parado não vai.
+func TestRemoteTurnDoneAfterLeaving(t *testing.T) {
+	st, _ := OpenStore(t.TempDir())
+	h := New(Config{PSK: testPSK, Store: st, Backend: fakeCLI(t)})
+	t.Cleanup(h.StopRemote)
+	const a, b = "instancia-a-0001", "instancia-b-0002"
+	const tel = "maq-tel-0001"
+	phoneA := dialMachine(t, h, a, Machine{ID: tel, Name: "Tel", Kind: KindMobile}, false)
+	phoneB := dialMachine(t, h, b, Machine{ID: tel, Name: "Tel", Kind: KindMobile}, false)
+	var p Project
+	if err := call(t, phoneA.lc, "project.create", map[string]string{"name": "QUOTE"}, &p, nil); err != nil {
+		t.Fatal(err)
+	}
+	s, err := st.AddSession(NewSessionID(), p.ID, "conversa")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := call(t, phoneA.lc, "remote.set", RemoteRequest{Session: s.ID, Enabled: true}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	lv := h.liveOf(s.ID, a)
+	if lv == nil {
+		t.Fatal("sem processo vivo")
+	}
+	onB := watchDone(t, phoneB.lc)
+	onB.until(t, "começa vazia", func(l []FinishedTurn) bool { return len(l) == 0 })
+
+	// A app pede e vai-se antes do fim, como quando troca de empresa.
+	ctx, leave := context.WithCancel(context.Background())
+	errc := make(chan error, 1)
+	go func() {
+		_, err := h.liveChat(ctx, phoneA.lc, a, lv, ChatRequest{Project: p.ID, Session: s.ID, Prompt: "demorar: olá"}, func([]byte) error { return nil })
+		errc <- err
+	}()
+	time.Sleep(200 * time.Millisecond)
+	leave()
+	if err := <-errc; err == nil {
+		t.Fatal("o chat.send não saiu com a app")
+	}
+	got := onB.until(t, "o fim do pedido, já sem a app", func(l []FinishedTurn) bool { return hasSession(l, s.ID) != nil })
+	e := hasSession(got, s.ID)
+	if e.Instance != a || e.Project != p.ID || e.Summary != "eco: olá" || e.Turn == "" || e.Error {
+		t.Fatalf("entrada = %+v", e)
+	}
+
+	// Um pedido parado a meio não conta: a entrada fica a do anterior.
+	go func() {
+		_, err := h.liveChat(context.Background(), phoneA.lc, a, lv, ChatRequest{Project: p.ID, Session: s.ID, Prompt: "demorar: pára"}, func([]byte) error { return nil })
+		errc <- err
+	}()
+	time.Sleep(200 * time.Millisecond)
+	var res map[string]bool
+	if err := call(t, phoneA.lc, "chat.cancel", map[string]string{"session": s.ID}, &res, nil); err != nil || !res["cancelled"] {
+		t.Fatalf("chat.cancel = %v, %v", res, err)
+	}
+	<-errc
+	deadline := time.Now().Add(3 * time.Second)
+	for lv.isBusy() && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if x := hasSession(h.done.recent(time.Now()), s.ID); x == nil || x.Turn != e.Turn {
+		t.Fatalf("o parado entrou nas Concluídas: %+v", x)
+	}
+
+	// O seguinte, até ao fim com a app, conta.
+	if _, err := h.liveChat(context.Background(), phoneA.lc, a, lv, ChatRequest{Project: p.ID, Session: s.ID, Prompt: "e agora?"}, func([]byte) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	onB.until(t, "o pedido seguinte", func(l []FinishedTurn) bool {
+		x := hasSession(l, s.ID)
+		return x != nil && x.Turn != e.Turn && x.Summary == "eco: e agora?"
+	})
+}
+
 func TestRemoteSwitchesModel(t *testing.T) {
 	h, lc, st, s := liveHub(t)
 	if err := call(t, lc, "remote.set", RemoteRequest{Session: s.ID, Enabled: true, Model: "fable"}, nil, nil); err != nil {

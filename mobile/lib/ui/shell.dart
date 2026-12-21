@@ -16,8 +16,12 @@
 //
 // Várias máquinas (duas empresas, por exemplo): ao trocar de máquina reabre-se
 // a conversa que lá estava aberta, e um pedido que acabe numa conversa que não
-// está à vista fica nas «Concluídas», com uma notificação do sistema e, se for
-// noutra máquina, um aviso com um botão para a abrir.
+// está à vista fica nas «Concluídas». Com a app à frente, toca o som e, se for
+// noutra máquina, aparece um aviso com um botão para a abrir; a notificação do
+// sistema só vai com a app atrás (ou o ecrã desligado):
+//
+//   pedido acabou ──► app à frente? ── sim ──► som + aviso (outra máquina) + conta
+//                                  └─ não ──► notificação do sistema + conta
 
 import 'dart:async';
 
@@ -99,9 +103,10 @@ class _ShellState extends State<Shell> {
     return app.byMachine && chat.machine.isNotEmpty && chat.machine != app.machineId;
   }
 
-  /// Um pedido feito aqui acabou: vibra (num aparelho que vibre) e, com a
-  /// conversa à vista, toca o som de notificação; senão avisa. A notificação do
-  /// sistema vem do hub (turn.watch); um hub sem isso, avisa-se daqui.
+  /// Um pedido feito aqui acabou: vibra (num aparelho que vibre) e, com a app
+  /// à frente, toca o som de notificação e avisa se a conversa não está à
+  /// vista. A notificação do sistema (só com a app atrás) vem do hub
+  /// (turn.watch); um hub sem isso, avisa-se daqui.
   void _onTurnDone(Chat chat, bool ok) {
     if (!mounted || !(_app?.settings.notify ?? false)) return;
     final app = _app!;
@@ -110,13 +115,13 @@ class _ShellState extends State<Shell> {
     if (away) _turnDone[chat.machine] = DateTime.now();
     _ownDone[chat.key] = DateTime.now();
     final visible = _tab == 0 && _chat == chat;
-    if (visible && app.chats.foreground) {
+    if (app.chats.foreground) {
       unawaited(app.device.sound().catchError((_) {}));
-      return;
+      if (visible) return;
     }
     final name = !away ? '' : (chat.machine == hubMachine ? 'Hub' : app.machine(chat.machine)?.name ?? 'outra máquina');
     final where = name.isEmpty ? '' : ' ($name)';
-    if (!app.hub.turnDone && !chat.isNew) {
+    if (!app.hub.turnDone && !chat.isNew && !app.chats.foreground) {
       app.done.post(chat.key,
           title: chat.title.isEmpty ? 'Pedido concluído' : chat.title,
           text: [ok ? 'Concluído' : 'Acabou com erro', name].where((s) => s.isNotEmpty).join(' · '));
@@ -155,9 +160,10 @@ class _ShellState extends State<Shell> {
   }
 
   /// O hub diz que um pedido acabou numa conversa que não está à vista (desta
-  /// instância ou de outra): notificação do sistema (com som) e, se a conversa
-  /// for de outra máquina, um aviso com «Abrir». Um que acabou há muito (a app
-  /// esteve fechada) fica só nas «Concluídas».
+  /// instância ou de outra). Com a app atrás: notificação do sistema (com som).
+  /// Com a app à frente: o som e, se a conversa for de outra máquina, um aviso
+  /// com «Abrir». Um que acabou há muito (a app esteve fechada) fica só nas
+  /// «Concluídas».
   void _onDone(DoneTurn d, bool here) {
     if (!mounted || !(_app?.settings.notify ?? false)) return;
     final app = _app!;
@@ -165,13 +171,18 @@ class _ShellState extends State<Shell> {
     if (ended != null && DateTime.now().difference(ended).inMinutes >= 5) return;
     final it = DoneItem.of(d);
     final where = doneWhere(app, it);
-    app.done.post(d.session,
-        title: d.title.isEmpty ? 'Pedido concluído' : d.title,
-        text: [d.error ? 'Acabou com erro' : 'Concluído', where].where((s) => s.isNotEmpty).join(' · '),
-        detail: [d.summary, d.question].where((s) => s.isNotEmpty).join('\n'));
     // Um pedido feito aqui já deu o seu aviso (_onTurnDone), com o nome da conversa.
     final mine = _ownDone[d.session];
-    if (mine != null && DateTime.now().difference(mine).inSeconds < 15) return;
+    final told = mine != null && DateTime.now().difference(mine).inSeconds < 15;
+    if (!app.chats.foreground) {
+      app.done.post(d.session,
+          title: d.title.isEmpty ? 'Pedido concluído' : d.title,
+          text: [d.error ? 'Acabou com erro' : 'Concluído', where].where((s) => s.isNotEmpty).join(' · '),
+          detail: [d.summary, d.question].where((s) => s.isNotEmpty).join('\n'));
+      return;
+    }
+    if (told) return;
+    unawaited(app.device.sound().catchError((_) {}));
     final away = !here || (app.byMachine && d.machine.isNotEmpty && d.machine != app.machineId);
     if (!away) return; // na máquina à vista: o ponto na lista e a conta chegam
     final title = d.title.isEmpty ? 'uma conversa' : '«${d.title}»';

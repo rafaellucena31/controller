@@ -110,6 +110,11 @@ func fakeLiveClaude() {
 					{"type": "text", "text": "shown to the user: x.png"},
 				}}}}})
 		}
+		// "demorar: X": o turno leva um bocado (para quem pediu se ir antes do fim).
+		if slow, ok := strings.CutPrefix(text, "demorar: "); ok {
+			text = slow
+			time.Sleep(700 * time.Millisecond)
+		}
 		out.Encode(map[string]any{"type": "stream_event", "event": map[string]any{"type": "content_block_delta", "delta": map[string]any{"type": "text_delta", "text": "eco: " + text}}})
 		out.Encode(map[string]any{"type": "result", "subtype": "success", "result": "eco: " + text, "session_id": "s"})
 	}

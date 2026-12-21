@@ -196,8 +196,9 @@ void main() {
 
     await tester.runAsync(() => f.push([done(instB, 'b1')]));
     await notice(tester);
-    // A notificação do sistema (com som) e o aviso na app, com «Abrir».
-    expect(dev.notices['b1'], ('[WS] Migração', 'Concluído · $wsName', 'Criei a migração 0042 e corri os testes.\nFaço o commit?'));
+    // Com a app à frente: o som e o aviso na app, com «Abrir»; sem notificação do sistema.
+    expect(dev.noticeLog, isEmpty);
+    expect(dev.sounds, 1);
     expect(find.text('Pedido concluído em «[WS] Migração» ($wsName).'), findsOneWidget);
     final badge = tester.widget<Badge>(find.descendant(of: rail, matching: find.byType(Badge)));
     expect((badge.label! as Text).data, '1');
@@ -224,12 +225,18 @@ void main() {
     expect(app.instance, instA, reason: 'responder não muda de empresa');
     expect(app.done.count, 0);
     expect(app.profile!.unseen, isEmpty);
-    expect(dev.cancelled, contains('b1'), reason: 'a notificação sai');
+    expect(dev.cancelled, isEmpty, reason: 'com a app à frente não houve notificação');
     expect(inPanel(find.textContaining('Nada por ver.')), findsOneWidget);
     expect(find.descendant(of: rail, matching: find.byType(Badge)), findsNothing);
 
-    // O pedido acaba: o cartão volta, com a resposta nova.
+    // O pedido acaba com a app atrás: o cartão volta, com a resposta nova, e
+    // vai a notificação do sistema (com som).
+    app.chats.foreground = false;
     await tester.runAsync(() => f.push([done(instB, 'b1', turn: 't2', summary: 'Commit feito.', question: '')]));
+    await notice(tester);
+    expect(dev.notices['b1'], ('[WS] Migração', 'Concluído · $wsName', 'Commit feito.'));
+    expect(dev.sounds, 1, reason: 'o som é o da notificação');
+    app.chats.foreground = true;
     await notice(tester);
     expect(inPanel(find.text('Commit feito.')), findsOneWidget);
     await tester.runAsync(app.close);
@@ -263,7 +270,11 @@ void main() {
     final app = (await tester.runAsync(() => t.open(device: dev)))!;
     await tester.pumpWidget(host(app, const Shell()));
     await breathe(tester);
+    app.chats.foreground = false; // acabou com a app atrás: há notificação
     await tester.runAsync(() => f.push([done(instB, 'b1')]));
+    await notice(tester);
+    expect(dev.notices, contains('b1'));
+    app.chats.foreground = true;
     await tester.tap(find.text('Concluídas'));
     await notice(tester);
     await tester.tap(inPanel(find.text('Abrir')));
@@ -376,6 +387,35 @@ void main() {
     await tester.runAsync(app.close);
   });
 
+  testWidgets('um pedido feito aqui que acaba fora de vista, com a app à frente: som, aviso e conta; sem notificação', (tester) async {
+    setSurface(tester, tablet);
+    final t = TwoCompanies();
+    final f = Feed(t);
+    final dev = device();
+    final reply = Completer<Json>();
+    t.a.on('chat.send', (p, emit) => reply.future);
+    final app = (await tester.runAsync(() => t.open(device: dev)))!;
+    await tester.pumpWidget(host(app, const Shell()));
+    await breathe(tester);
+    await tester.tap(find.text('[ALS] Corrigir o build'));
+    await breathe(tester);
+    await tester.enterText(find.byType(TextField).last, 'corre os testes');
+    await tester.pump();
+    await tester.tap(find.byIcon(Icons.arrow_upward));
+    await breathe(tester);
+    await tester.tap(find.text('Memória'));
+    await notice(tester);
+    reply.complete({'session_id': 'a1', 'text': 'feito', 'is_error': false});
+    await breathe(tester);
+    await tester.runAsync(() => f.push([done(instA, 'a1', project: 'p1', machine: alsId)]));
+    await notice(tester);
+    expect(dev.sounds, 1);
+    expect(dev.noticeLog, isEmpty);
+    expect(app.done.count, 1);
+    expect(find.text('Pedido concluído em «[ALS] Corrigir o build».'), findsOneWidget);
+    await tester.runAsync(app.close);
+  });
+
   testWidgets('um hub sem turn.watch: o pedido feito aqui que acaba fora de vista dá a notificação daqui', (tester) async {
     setSurface(tester, tablet);
     final t = TwoCompanies();
@@ -393,6 +433,7 @@ void main() {
     await breathe(tester);
     await tester.tap(find.text('Memória'));
     await notice(tester);
+    app.chats.foreground = false;
     reply.complete({'session_id': 'a1', 'text': 'feito', 'is_error': false});
     await breathe(tester);
     expect(dev.notices['a1'], ('[ALS] Corrigir o build', 'Concluído', ''));

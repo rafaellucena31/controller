@@ -241,9 +241,10 @@ show(conversa) / a app volta à frente com ela aberta ────────�
 ### A área «Concluídas»
 
 ```
-endRun / liveChat (hub) ─► h.done (24 h, 200, o último de cada conversa) ─► turn.watch
+endRun / resultado do processo vivo (hub) ─► h.done (24 h, 200, o último de cada conversa) ─► turn.watch
 turn.watch ─► DoneStore.onList ─► pedido novo? ─► no ecrã, com a app à frente? ─ não ─► unseen + done
-                                                        └─ onDone ─► notificação (+ aviso, se for de outra máquina)
+                                                        └─ onDone ─► app atrás: notificação
+                                                                     app à frente: som (+ aviso, se for de outra máquina)
 cartão: «Continuar…» ─► desta instância: ChatStore.send   │  de outra: chat.send {instance} (detach)
         «Abrir»      ─► desta: _openThere                 │  de outra: places[inst|máquina] + selectMachine
 ```
@@ -251,7 +252,9 @@ cartão: «Continuar…» ─► desta instância: ChatStore.send   │  de outr
 - **O hub guarda os pedidos acabados** (`internal/hub/done.go`), só em
   memória: o princípio da resposta (sem markdown nem código) e a pergunta
   com que acaba. O título, o projeto e a máquina vêm do índice na hora de
-  enviar. Um cancelado não entra.
+  enviar. Um cancelado não entra. No controlo remoto conta o `result` do
+  processo, e não o fim do `chat.send`: a app que fez o pedido pode ter
+  trocado de empresa a meio (a ligação fecha-se e o turno continua no hub).
 - **A outra instância só vai para a app móvel que também lá está** (o mesmo
   id de aparelho, apresentado nas duas): o título de uma empresa não chega ao
   computador da outra. A mesma regra deixa `chat.send` com `instance`
@@ -264,7 +267,9 @@ cartão: «Continuar…» ─► desta instância: ChatStore.send   │  de outr
 - **Os cartões** (`DoneStore.items`): os desta instância com o título da
   lista dela; os de outra com o que o hub disse. Uma conversa desta instância
   que já não está na lista (apagada) não aparece.
-- **Notificação**: uma por conversa (a etiqueta é o id), com o som do canal
+- **Notificação**: só com a app atrás (`ChatStore.foreground` falso, ou seja,
+  fora de `resumed`); com ela à frente, o som do aparelho e o aviso chegam.
+  Uma por conversa (a etiqueta é o id), com o som do canal
   «Pedidos concluídos». Sai quando a conversa é vista (`ChatStore._see`).
   Um pedido que acabou há mais de 5 min (a app esteve fechada) fica só no
   cartão. Tocar nela chama `notice` (ou `takeNotice`, se a app arrancou por

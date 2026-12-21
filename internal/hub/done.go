@@ -4,7 +4,10 @@ package hub
 // princípio da resposta, para quem trabalha em duas empresas ao mesmo tempo
 // saber o que acabou na outra sem trocar de ligação.
 //
-//	endRun / liveChat ─► h.done.add ─► h.machines.bump ─► turn.watch volta a enviar a lista
+//	endRun / resultado do processo vivo ─► h.done.add ─► h.machines.bump ─► turn.watch volta a enviar a lista
+//
+// No controlo remoto conta o resultado que o processo dá, e não o fim do
+// chat.send: quem fez o pedido pode já se ter ido (a app trocou de empresa).
 //
 // O hub guarda-os só em memória: no máximo doneMax, durante doneKeep, e só o
 // último de cada conversa. O título, o projeto e a máquina vêm do índice na

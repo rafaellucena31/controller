@@ -289,11 +289,14 @@ Concluídas 2                         Marcar tudo como visto  ×
 - **Abrir** leva à conversa (troca de máquina, ou de empresa, se for preciso).
 - A conta **desce** quando abres a conversa (pelo cartão, pela lista ou pela
   notificação) e quando lhe respondes pelo cartão.
-- Cada pedido que acaba fora de vista dá uma **notificação do Android**, com
-  som (o título, a máquina e o princípio da resposta). Tocar nela abre a
-  conversa. Com a conversa à vista toca só o som. Da primeira vez o Android
-  pergunta se a app pode mostrar notificações. Tudo isto segue a opção
-  «Avisar quando um pedido acaba».
+- A **notificação do Android** (com som: o título, a máquina e o princípio
+  da resposta) só vem com a app atrás ou o ecrã desligado. Tocar nela abre a
+  conversa. Com a app à frente não há notificação: toca o som, a conta sobe
+  e, se a conversa for de outra máquina ou empresa, aparece o aviso com
+  «Abrir». Da primeira vez o Android pergunta se a app pode mostrar
+  notificações. Tudo isto segue a opção «Avisar quando um pedido acaba».
+- Um pedido em **controlo remoto** conta quando o Claude o acaba, mesmo que a
+  app já tenha trocado de empresa entretanto (o hub tem de ter esta versão).
 - As conversas da outra empresa só aparecem com um hub que tenha `turn.done`,
   e só para o aparelho que já entrou nas duas.
 

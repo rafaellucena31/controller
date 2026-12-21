@@ -97,6 +97,9 @@ class HubInfo {
 
   /// memory.review.accept aceita uma proposta por cima de uma nota que mudou.
   bool get memoryOver => features.contains('memory.over');
+
+  /// O hub passa o ecrã de uma máquina a outro dispositivo (screen.*).
+  bool get screen => features.contains('screen');
 }
 
 /// O que o hub sabe de um pedido (chat.lookup).
@@ -195,6 +198,10 @@ class Machine {
   /// que ainda não o diz).
   final int busy;
 
+  /// A máquina deixa ver e controlar o ecrã dela a partir de outros
+  /// dispositivos da mesma instância.
+  final bool screen;
+
   const Machine({
     required this.id,
     required this.name,
@@ -206,6 +213,7 @@ class Machine {
     this.self = false,
     this.seen,
     this.busy = 0,
+    this.screen = false,
   });
 
   bool get isDesktop => kind != 'mobile';
@@ -225,6 +233,58 @@ class Machine {
       self: j['self'] == true,
       seen: seen != null && seen.year > 2000 ? seen : null,
       busy: intOf(j['busy']),
+      screen: j['screen'] == true,
+    );
+  }
+}
+
+/// O começo de uma sessão de ecrã (screen.start).
+class ScreenStart {
+  final String session;
+  final int screenW;
+  final int screenH;
+  const ScreenStart({required this.session, this.screenW = 0, this.screenH = 0});
+
+  factory ScreenStart.fromJson(Json j) =>
+      ScreenStart(session: str(j['session']), screenW: intOf(j['screen_w']), screenH: intOf(j['screen_h']));
+}
+
+/// Uma imagem do ecrã de uma máquina (screen.frame). Sem mudança desde a que
+/// já se tem, vem sem bytes.
+class ScreenFrame {
+  final bool changed;
+
+  /// O resumo da imagem: vai no pedido seguinte, para só vir outra se mudar.
+  final int sum;
+  final int width;
+  final int height;
+
+  /// O tamanho verdadeiro do ecrã (a imagem vem reduzida).
+  final int screenW;
+  final int screenH;
+
+  /// JPEG.
+  final Uint8List data;
+
+  ScreenFrame(
+      {this.changed = false, this.sum = 0, this.width = 0, this.height = 0, this.screenW = 0, this.screenH = 0, Uint8List? data})
+      : data = data ?? Uint8List(0);
+
+  factory ScreenFrame.fromJson(Json j) {
+    Uint8List bytes;
+    try {
+      bytes = base64Decode(str(j['data']));
+    } on FormatException {
+      bytes = Uint8List(0);
+    }
+    return ScreenFrame(
+      changed: j['changed'] == true,
+      sum: intOf(j['sum']),
+      width: intOf(j['width']),
+      height: intOf(j['height']),
+      screenW: intOf(j['screen_w']),
+      screenH: intOf(j['screen_h']),
+      data: bytes,
     );
   }
 }

@@ -53,6 +53,32 @@ class HubApi {
   /// Tira da lista uma máquina desligada.
   Future<void> forgetMachine(String id) => rpc.call<dynamic>('machine.forget', {'machine': id});
 
+  // --- o ecrã de uma máquina (hubs com screen) ---
+
+  /// Começa a ver o ecrã de [machine]. A máquina mostra um aviso enquanto durar.
+  Future<ScreenStart> screenStart(String machine) async =>
+      ScreenStart.fromJson(await _map('screen.start', {'machine': machine}));
+
+  /// A imagem do ecrã. Com [have] (o resumo da que já se tem), espera até
+  /// [waitMs] por uma mudança e, sem ela, responde sem imagem.
+  Future<ScreenFrame> screenFrame(String machine, String session,
+          {int? have, int side = 1600, int quality = 60, int waitMs = 1500}) async =>
+      ScreenFrame.fromJson(await _map('screen.frame', {
+        'machine': machine,
+        'session': session,
+        if (have != null) 'have': have,
+        'side': side,
+        'quality': quality,
+        'wait_ms': waitMs,
+      }));
+
+  /// Rato e teclado: os eventos de internal/screen (click, wheel, key, text…).
+  Future<void> screenInput(String machine, String session, List<Json> events) =>
+      rpc.call<dynamic>('screen.input', {'machine': machine, 'session': session, 'events': events});
+
+  Future<void> screenStop(String machine, String session) =>
+      rpc.call<dynamic>('screen.stop', {'machine': machine, 'session': session});
+
   // --- projetos ---
 
   Future<List<Project>> projects() async => listOf(await rpc.call<dynamic>('project.list'), Project.fromJson);

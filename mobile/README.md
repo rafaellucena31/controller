@@ -74,6 +74,42 @@ modelo ── screenshot / show_image ──► máquina da conversa ──► h
   saem quando a conversa é apagada. Precisa de um hub com `images` e do
   COMPILOT da máquina atualizado.
 
+### Ver e controlar o ecrã da máquina
+
+Para destravar o que precisa de ti sem saíres da app: uma autenticação no
+browser da máquina, um diálogo à espera, um instalador parado.
+
+```
+app (toques, teclado, rato) ──► hub ──► máquina: mexe o rato e o teclado
+app (imagem do ecrã)        ◄── hub ◄── máquina: captura o ecrã quando muda
+```
+
+- Entra-se pelo ícone do monitor: na linha da máquina, no cabeçalho da
+  conversa, ou na folha «Máquinas». Só aparece numa máquina ligada, desta
+  instância, que o permita (Definições do COMPILOT dela → Conversas → «Esta
+  máquina» → «Deixar ver e controlar o ecrã…», desligado por omissão).
+- A máquina mostra um aviso por cima de tudo enquanto durar, com «Parar».
+  Sair da página (ou mandar a app para segundo plano) acaba a sessão.
+- **Dedos**: toque = clique; dois toques = duplo clique; toque longo = botão
+  direito; arrastar = deslocar a página (roda); com a mão ✋ ligada, arrastar
+  é arrastar com o botão do rato (mover uma janela, selecionar texto); dois
+  dedos aproximam e movem a vista, sem mexer na máquina (o dedo que fica
+  no ecrã ao largar o outro também não).
+- **Teclado do ecrã** (ícone do teclado): com «Ao vivo» cada letra segue
+  logo, apagar apaga lá, e o «enviar» do teclado é o Enter; sem «Ao vivo»
+  escreve-se a linha e manda-se com «Enviar» ou «Enviar + Enter». Há as
+  teclas que o tablet não tem (Esc, Tab, setas, F5…) e Ctrl, Alt, Shift e
+  Win, que ficam seguradas até à tecla seguinte: Ctrl e depois «v» cola. O
+  olho esconde o que se escreve (passwords).
+- **Rato e teclado físicos** ligados ao tablet funcionam diretamente: o rato
+  mexe, carrega, larga e roda; o teclado escreve e faz atalhos (Ctrl+C,
+  Shift+Tab), com o painel do teclado fechado.
+- «Mais nitidez» (no menu) pede a imagem maior e com mais qualidade: melhor
+  para ler texto pequeno, mais lento pelo relay.
+- Limites: só máquinas Windows, só o ecrã principal; o ecrã de bloqueio do
+  Windows e as janelas de administrador não se deixam controlar. Precisa de
+  um hub com `screen` e do COMPILOT da máquina atualizado.
+
 ### Ver o conteúdo de um ficheiro
 
 Na lista «Ficheiros» de uma conversa, tocar num ficheiro abre-o:
@@ -253,6 +289,9 @@ $d = "$env:TEMP\compilot-devhub"
     --instance dev-instancia-0001 --machine-id maq-dev-0001 --machine-name "PC de teste" `
     --machine-share write --root C:\uma\pasta --unrestricted
 ```
+
+Com `--machine-screen` a máquina de faz-de-conta também mostra o ecrã (o deste
+PC, sem aviso): serve para experimentar «Ver o ecrã» na app.
 
 Numa conversa dessa máquina, `ficheiros` lista a pasta e `escreve` grava lá o
 `nota-da-app.txt`, pelas ferramentas da máquina (ou explica porque não pôde).

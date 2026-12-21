@@ -126,6 +126,50 @@ app ── session.history ──► mensagens com "images" (as mostradas antes 
 - O id traz a instância de quem a guardou; o hub recusa ids de outra instância.
 - Hubs que o sabem fazer anunciam `images`.
 
+### O ecrã da máquina
+
+Ver o ecrã de uma máquina e mexer-lhe o rato e o teclado, para o que precisa
+de uma pessoa. O hub só passa os pedidos; quem decide é a máquina.
+
+```
+app ── screen.start {machine} ──► hub ──► máquina ──► {session, screen_w, screen_h}
+app ── screen.frame {session, have, side, quality, wait_ms} ──► {changed, sum, data (JPEG)}
+app ── screen.input {session, events} ──► rato e teclado (SendInput)
+app ── screen.stop  {session}
+```
+
+- **Uma imagem de cada vez, e só quando muda.** A app manda o resumo da que já
+  tem (`have`); a máquina captura, compara e espera até 2 s por uma mudança.
+  O pedido seguinte só sai quando este chega: é isso que regula o ritmo numa
+  rede lenta, sem filas nem imagens atrasadas. Enquanto a app pede imagens, a
+  sessão está viva; calada 30 s, a máquina acaba-a.
+- **As contas ficam fora da interface** (`lib/ui/screen/screen_view.dart`):
+  `ScreenView` encaixa a imagem na área, com zoom e deslocamento locais, e dá
+  o ponto do ecrã (0..1) debaixo de um dedo; `ScreenInputQueue` junta
+  movimentos seguidos e soma a roda, para a rede lenta não acumular eventos;
+  `WheelMeter` dá dentes inteiros (há aplicações que só entendem esses);
+  `liveTyping` transforma o que mudou na caixa em teclas; `hardwareKeyEvents`
+  decide o que uma tecla física manda.
+- **Dedos e rato são caminhos diferentes** (`screen_page.dart`): os dedos
+  passam por um `GestureDetector` (toque, dois toques, toque longo, escala);
+  o rato físico por um `Listener`, que manda `move`/`down`/`up`/`wheel` tal
+  como acontecem. Dois toques esperam 300 ms pelo segundo para mandar um
+  `double` de uma vez: dois cliques soltos dependiam da demora da rede.
+- **O clique é de onde o dedo pousou**, não de onde o gesto foi reconhecido
+  (uns pontos depois): o `Listener` guarda o primeiro ponto.
+- **Depois de dois dedos, o que sobra não mexe na máquina**: ao largar um
+  dedo depois de aproximar, o outro ainda está no ecrã; só volta a deslocar
+  ou a arrastar depois de saírem todos.
+- **O que se escreve pode ser uma password**: a caixa não tem correção nem
+  sugestões, há um olho para a esconder, e o texto não entra em registo
+  nenhum (nem na app, nem no hub, nem na máquina).
+- **Em segundo plano a sessão para** e o aviso sai da máquina; ao voltar
+  recomeça. Um erro (a máquina parou a partilha, a opção foi desligada) fica
+  à vista com «Tentar outra vez»: a app não insiste sozinha.
+- Do lado da máquina: `internal/screen` (captura GDI com o cursor, plano do
+  `SendInput`), `internal/agent/screen.go` (a sessão, o aviso, os fins) e
+  `internal/hub/screen.go` (o encaminhamento e as recusas).
+
 ### Duas máquinas ao mesmo tempo
 
 Uma ligação é de uma só instância, por isso estar em duas empresas é alternar.
@@ -246,6 +290,9 @@ O núcleo corre sem ferramentas (`tools.New(nil, nil)`), como o `--serve` sem
 | `scripts/mobile-dev-hub.ps1` | Arranca um hub isolado em `127.0.0.1:5611` com o Claude de faz-de-conta; com `-Relay`, também um relay de teste. |
 | `internal/hub/machines.go` | As máquinas no hub: presença, lista, bilhetes e as ferramentas de um pedido «a partir de» uma máquina. |
 | `internal/agent/machine.go` | O lado do computador: o que partilha e os bilhetes que dá. |
+| `internal/screen/` | O ecrã de uma máquina: captura (JPEG, só quando muda) e rato/teclado (`SendInput`). Windows. |
+| `internal/agent/screen.go`, `internal/hub/screen.go` | A sessão de ecrã na máquina (opção, aviso, fins) e o encaminhamento no hub. |
+| `mobile/lib/ui/screen/` | `screen_page.dart` (a página) e `screen_view.dart` (as contas: encaixe, pontos, fila de eventos). |
 | `mobile/lib/core/` | `native.dart` (FFI), `agent_client.dart` (protocolo), `core_session.dart`. |
 | `mobile/lib/api/` | `hub_api.dart` e `memory_api.dart`: os métodos do hub com tipos. |
 | `mobile/lib/state/` | `app_state.dart` (ligação, projetos, conversas), `chat_store.dart` (pedidos, fila, retoma), `settings.dart`. |

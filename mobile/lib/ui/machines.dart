@@ -14,6 +14,7 @@ import 'package:flutter/material.dart';
 import '../api/models.dart';
 import '../state/app_state.dart';
 import 'common.dart';
+import 'screen/screen_page.dart';
 import 'theme.dart';
 
 /// «online», ou «offline · há 2 h».
@@ -250,20 +251,31 @@ class _MachineSheet extends StatelessWidget {
                     ].join(' · '),
                     style: TextStyle(color: p.muted, fontSize: 12),
                   ),
-                  trailing: !m.online && m.instance == app.instance
+                  trailing: canSeeScreen(app, m)
                       ? IconButton(
-                          tooltip: 'Esquecer esta máquina',
-                          icon: const Icon(Icons.close, size: 18),
-                          onPressed: () async {
-                            final ok = await confirm(context,
-                                title: 'Esquecer «${m.name}»?',
-                                message: 'Sai da lista das máquinas. As conversas dela ficam no hub, e ela volta a '
-                                    'aparecer se o COMPILOT dela se ligar.',
-                                ok: 'Esquecer');
-                            if (ok && context.mounted) await guard(context, () => app.forgetMachine(m));
+                          tooltip: 'Ver o ecrã de «${m.name}»',
+                          icon: const Icon(Icons.desktop_windows_outlined, size: 20),
+                          onPressed: () {
+                            // A folha fecha-se; o ecrã abre por cima da app.
+                            final nav = Navigator.of(context);
+                            nav.pop();
+                            nav.push(MaterialPageRoute<void>(builder: (_) => ScreenPage(app: app, machine: m)));
                           },
                         )
-                      : null,
+                      : !m.online && m.instance == app.instance
+                          ? IconButton(
+                              tooltip: 'Esquecer esta máquina',
+                              icon: const Icon(Icons.close, size: 18),
+                              onPressed: () async {
+                                final ok = await confirm(context,
+                                    title: 'Esquecer «${m.name}»?',
+                                    message: 'Sai da lista das máquinas. As conversas dela ficam no hub, e ela volta a '
+                                        'aparecer se o COMPILOT dela se ligar.',
+                                    ok: 'Esquecer');
+                                if (ok && context.mounted) await guard(context, () => app.forgetMachine(m));
+                              },
+                            )
+                          : null,
                   onTap: () => _pick(context, m),
                 ),
               ListTile(
@@ -351,6 +363,16 @@ class MachineLine extends StatelessWidget {
             style: const TextStyle(fontSize: 12.5),
           ),
         ),
+        // Destravar à distância o que está à espera no ecrã da máquina.
+        if (m != null && canSeeScreen(app, m))
+          IconButton(
+            tooltip: 'Ver o ecrã de «${m.name}»',
+            icon: Icon(Icons.desktop_windows_outlined, size: 18, color: p.muted),
+            onPressed: () => openScreen(context, m),
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints.tightFor(width: 40, height: 28),
+            style: IconButton.styleFrom(tapTargetSize: MaterialTapTargetSize.shrinkWrap),
+          ),
         // Com a lista escondida (ou no telemóvel) é por aqui que se alterna.
         const MachineSwitchBack(withName: true),
       ]),

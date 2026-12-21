@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
-import { hubAddressError, LOCK_BACKGROUNDS, LOCK_REVEAL_CLICKS, machineDisplayName, MAX_MACHINE_NAME, NOTIFY_SOUNDS, screenViewer, type MachineShare, type AgentState, type AppearanceInfo, type CompilotApi, type CopilotInfo, type Executor, type PublicSettings, type SettingsPatch } from '../shared';
+import { hubAddressError, LOCK_BACKGROUNDS, LOCK_REVEAL_CLICKS, machineDisplayName, MAX_MACHINE_NAME, NOTIFY_SOUNDS, type MachineShare, type AgentState, type AppearanceInfo, type CompilotApi, type CopilotInfo, type Executor, type PublicSettings, type SettingsPatch } from '../shared';
 import { AgentClient, fetchImage, imageCache, type AdminStatus, type AttachResult, type CodexInfo, type ExtractConfig, type ExtractInfo, type HistoryMessage, type LinkStatus, type Plan, type Project, type Session, type TurnResult } from './agent';
 import { settleAgents, toolDetail, toolName, type AgentRun } from './agents';
 import { AgentsBadge, AgentsCtx } from './agents-ui';
@@ -16,6 +16,7 @@ import { MemoryLinks, MemoryView, useMemoryReview } from './memory';
 import { PlansView } from './plans';
 import { moveInLists, patchSession, restoreExpanded, shortPath, unlistedChats, withExpanded, type ProjectSessions } from './projects';
 import { playNotifySound } from './sound';
+import { clearUnseen, dropUnseenProject, markUnseen, moveUnseen, parseUnseen, projectUnseen, type Unseen } from './unseen';
 import { trackUsage, UsageLine, useSessionUsage } from './usage';
 import './styles.css';
 import { FilesButton, FilesPanel } from './files';
@@ -997,7 +998,7 @@ function SettingsPage(props: {
           <input type="checkbox" checked={machineScreen} onChange={(e) => setMachineScreen(e.target.checked)} />
           Deixar ver e controlar o ecrã desta máquina a partir da app móvel
         </label>
-        <p className="hint">Para destravar à distância o que precisa de ti: uma autenticação, um diálogo à espera. Na app móvel, a máquina ganha «Ver o ecrã»: vês o ecrã principal e mexes o rato e o teclado. Enquanto alguém vê, fica aqui um aviso por cima de tudo, com «Parar». Pode fazê-lo quem tem a password do link e o código desta instância, e só com o COMPILOT aberto e ligado ao hub. O ecrã de bloqueio do Windows e as janelas de administrador ficam de fora. Só no Windows, por agora.</p>
+        <p className="hint">Para destravar à distância o que precisa de ti: uma autenticação, um diálogo à espera. Na app móvel, a máquina aparece em «Remote»: vês o ecrã principal e mexes o rato e o teclado. Não aparece nenhum aviso neste ecrã enquanto alguém vê; para o impedir, desliga esta opção. Pode fazê-lo quem tem a password do link e o código desta instância, e só com o COMPILOT a correr e ligado ao hub. O ecrã de bloqueio do Windows e as janelas de administrador ficam de fora. Só no Windows, por agora.</p>
 
         <h3>Modelo e esforço por omissão</h3>
         <p className="hint">Usados quando o compositor está em «omissão», nos pedidos, nos planos e no controlo remoto. Vazio deixa o Claude Code escolher. Escolher outro valor no compositor (ou /model, /effort) continua a mandar.</p>
@@ -1466,8 +1467,26 @@ function App() {
   // Conta as propostas em «Por rever» (definida mais abaixo, com o cliente).
   const refreshPending = useRef<() => void>(() => {});
 
-  /** Um pedido foi respondido: toca o aviso, se estiver ligado nas Definições. */
-  function answered() {
+  // Conversas com uma resposta que ainda não se viu: ponto verde na lista, que sobe ao projeto.
+  const [unseen, setUnseenState] = useState<Unseen>(() => parseUnseen(localStorage.getItem('compilot.unseen')));
+  const setUnseen = useCallback((fn: (u: Unseen) => Unseen) => {
+    setUnseenState((u) => {
+      const next = fn(u);
+      if (next !== u) {
+        try {
+          localStorage.setItem('compilot.unseen', JSON.stringify(next));
+        } catch {
+          // sem espaço para guardar: a marca vale até fechar a janela
+        }
+      }
+      return next;
+    });
+  }, []);
+
+  /** O pedido da conversa key foi respondido: fica por ver se ela não estiver à frente, e toca o aviso, se estiver ligado nas Definições. */
+  function answered(key: string, pid: string) {
+    // Uma conversa que não chegou a ganhar id no hub não fica na lista: não há onde pôr o ponto.
+    if (!isTemp(key)) setUnseen((u) => markUnseen(u, key, pid, viewKeyRef.current === key && document.hasFocus()));
     refreshPending.current();
     const st = settingsRef.current;
     if (!st?.notifySound) return;
@@ -1588,6 +1607,15 @@ function App() {
   viewKeyRef.current = viewKey;
   const current = chats.current.get(viewKey);
   const messages = current?.msgs ?? NO_MSGS;
+  // A conversa aberta, com a janela à frente, está vista.
+  useEffect(() => {
+    const see = () => {
+      if (document.hasFocus()) setUnseen((u) => clearUnseen(u, viewKeyRef.current));
+    };
+    see();
+    window.addEventListener('focus', see);
+    return () => window.removeEventListener('focus', see);
+  }, [viewKey, setUnseen]);
   // Numa conversa longa só se desenham as últimas mensagens: desenhá-las todas
   // de uma vez prendia a janela (nem as teclas entravam). As anteriores vêm a pedido.
   // O número fica preso à conversa: ao trocar volta logo a PAGE, já no primeiro desenho.
@@ -1714,17 +1742,13 @@ function App() {
         c.onEvent = (name, data) => {
           if (name === 'link.status') setLink(data);
           else if (name === 'admin.status') setAdmin(data);
-          else if (name === 'screen.status') void window.compilot.screenBanner(screenViewer(data));
           else for (const fn of planSubs.current) fn(name, data);
         };
         c.onClose = () => {
           setClient(null);
           setLink((l) => ({ ...l, connected: false, reconnecting: false }));
-          void window.compilot.screenBanner(null);
         };
         setClient(c);
-        // Uma partilha que já vinha de trás (a página foi recarregada).
-        c.call('screen.status').then((st) => window.compilot.screenBanner(screenViewer(st))).catch(() => {});
       })
       .catch(fail);
     return () => {
@@ -1918,12 +1942,6 @@ function App() {
       .catch(fail);
   }, [client, machineId, machineLabel, hostName, machineShare, machineVisible, machineScreen, folders, firstRoot, fail]);
 
-  // O «Parar» do aviso que fica por cima de tudo enquanto outro dispositivo vê o ecrã.
-  useEffect(() => {
-    if (!client) return;
-    return window.compilot.onScreenStop(() => void client.call('screen.end').catch(fail));
-  }, [client, fail]);
-
   // Modelo e esforço de cada pedido: os do compositor ou, em «omissão», os das
   // Definições; vazio deixa o Claude Code escolher.
   const model = options.model || settings?.defaultModel || '';
@@ -2036,6 +2054,7 @@ function App() {
       await client.call('session.delete', { session: s.id });
       setLists(prev => moveInLists(prev, s));
       chats.current.delete(s.id);
+      setUnseen((u) => clearUnseen(u, s.id));
       if (s.id === viewKeyRef.current) openChat(s.project, null);
       loadSessions(s.project);
     } catch (err) {
@@ -2051,6 +2070,7 @@ function App() {
       const rest = projects.filter((x) => x.id !== p.id);
       setProjects(rest);
       listRequests.current.delete(p.id);
+      setUnseen((u) => dropUnseenProject(u, p.id));
       setLists(prev => {
         const next = new Map(prev);
         next.delete(p.id);
@@ -2209,6 +2229,7 @@ function App() {
       chats.current.delete(old);
       chats.current.set(id, c);
       run.key = id;
+      setUnseen((u) => moveUnseen(u, old, id));
       if (viewKeyRef.current === old) {
         viewKeyRef.current = id;
         setSessionId(id);
@@ -2262,7 +2283,7 @@ function App() {
           rekey(plan.sessao);
         }
         setFocusPlan({ root, id: plan.id });
-        answered();
+        answered(run.key, pid);
         if (inView()) setSettingsAt('planos');
         else note(`Plano «${plan.titulo}» pronto em Planos, à espera de aprovação.`);
       } catch (e) {
@@ -2335,8 +2356,8 @@ function App() {
         res = await followTurn(track, { write: req.write, root: req.root }, onEvent, waiting, true);
       }
       update((m) => closeReply(m, res.text, res.is_error));
-      answered();
       if (res.session_id) rekey(res.session_id);
+      answered(run.key, pid);
     } catch (e) {
       update((m) => ({ ...m, streaming: false, note: undefined, error: errText(e) }));
       if (!inView()) fail(e);
@@ -2464,7 +2485,7 @@ function App() {
       const root = folders[pid] || settings?.roots[0] || '';
       const res = await followTurn(track, { write: info.write || undefined, root: root || undefined }, onEvent, waitNote(update), false);
       update((m) => closeReply(m, res.text, res.is_error));
-      answered();
+      answered(sid, pid);
     } catch (e) {
       skipTurns.current.add(info.turn);
       update((m) => ({ ...m, streaming: false, note: undefined, error: errText(e) }));
@@ -2573,7 +2594,7 @@ function App() {
           if (i >= 0 && msgs[i].role === 'assistant') msgs[i] = closeReply(msgs[i], ev.result ?? '', !!ev.is_error);
           return { ...ch, msgs, busy: false, remoteTurn: false, hubSession: null, canInject: false, agents: settleAgents(ch.agents, true) };
         });
-        answered();
+        answered(sid, pid);
         loadSessions(pid);
         drain();
       } else {
@@ -2738,6 +2759,7 @@ function App() {
     try {
       await c.call('session.move', { session: sid, project: to });
       patchChat(sid, chat => ({ ...chat, project: to }));
+      setUnseen((u) => moveUnseen(u, sid, sid, to));
       setLists(prev => moveInLists(prev, s, to));
       note(`Conversa movida para «${projects.find((p) => p.id === to)?.name ?? 'outro projeto'}».`);
       if (sid === viewKeyRef.current) {
@@ -2928,6 +2950,7 @@ function App() {
               <IconPlus />
             </button>
             {[...chats.current.values()].some((c) => active(c)) && <span className="running" title="Há conversas a correr" />}
+            {Object.keys(unseen).length > 0 && <span className="unseen" title="Há respostas por ver" />}
           </aside>
         )}
         <aside className="side" hidden={!sideOpen}>
@@ -3006,6 +3029,7 @@ function App() {
                         }
                       }}
                     >
+                      {projectUnseen(unseen, p.id) > 0 && <span className="unseen" title={projectUnseen(unseen, p.id) === 1 ? 'Tem 1 resposta por ver' : `Tem ${projectUnseen(unseen, p.id)} respostas por ver`} />}
                       <span className="title">{p.name}</span>
                       {(p.id !== projectId || !expanded.has(p.id)) && projectActive(p.id) && <span className="running" title="Tem conversas a correr" />}
                     </button>
@@ -3053,6 +3077,7 @@ function App() {
                             setDropOn(null);
                           }}
                         >
+                          {s.id in unseen && <span className="unseen" title="Resposta por ver" />}
                           <span className="title">{s.title || 'Conversa'}</span>
                           {s.engine === 'codex' && (
                             <span className="engine-mark" title="Conversa com o Codex">

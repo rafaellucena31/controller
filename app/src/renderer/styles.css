@@ -415,6 +415,18 @@ button.icon-btn.on {
   font-size: 12px;
   flex-shrink: 0;
 }
+/* Conversa (ou projeto) com uma resposta que ainda não se viu. */
+.unseen {
+  display: inline-block;
+  flex-shrink: 0;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--ok);
+}
+.side.rail .unseen {
+  margin-top: 6px;
+}
 /* Conversa (ou projeto) com um pedido a correr ou na fila. */
 .running {
   display: inline-block;

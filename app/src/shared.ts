@@ -276,13 +276,6 @@ export interface FileText {
   version: string;
 }
 
-/** Quem está a ver o ecrã desta máquina, pelo que o agent diz em screen.status; null = ninguém. */
-export function screenViewer(status: unknown): string | null {
-  const st = status as { active?: unknown; viewer?: unknown } | null;
-  if (!st || st.active !== true) return null;
-  return typeof st.viewer === 'string' && st.viewer.trim() ? st.viewer : 'outro dispositivo';
-}
-
 export interface CompilotApi {
   sessionFiles(session: string, details?: boolean): Promise<ConversationFile[]>;
   fileInfo(session: string, path: string): Promise<FileInfo>;
@@ -315,10 +308,6 @@ export interface CompilotApi {
   onArtifactRefresh(cb: (url: string) => void): () => void;
   /** Abre o browser que navega pelo hub (e vai a url, se houver). */
   openBrowser(url?: string): Promise<void>;
-  /** O aviso «Ecrã partilhado com …» por cima de tudo; null tira-o. */
-  screenBanner(viewer: string | null): Promise<void>;
-  /** O «Parar» do aviso. */
-  onScreenStop(cb: () => void): () => void;
   /** Define, muda ou (com next vazio) tira a password de bloqueio. current é a atual, se houver. */
   setLockPassword(current: string, next: string): Promise<PublicSettings>;
   /** Bloqueia a janela. */

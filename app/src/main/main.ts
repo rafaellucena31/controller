@@ -14,7 +14,6 @@ import { createInterface } from 'node:readline';
 import { initPinned, stopPinned, syncPinned, taskbarIcon } from './pinned';
 import { deleteEnv, listEnv, revealEnv, setEnv } from './envvars';
 import { confirmFileClose, registerFiles } from './files-ipc';
-import { hideScreenBanner, isScreenBanner, showScreenBanner } from './screen-banner';
 import { browserSettingsChanged, browserTitleChanged, initBrowser, openBrowser, stopBrowser } from './browser';
 import { hubAddressError, ICON_PRESETS, LOCK_BACKGROUNDS, MAX_MACHINE_NAME, NOTIFY_SOUNDS, type MachineShare, type AgentState, type AppearanceInfo, type ArtifactPayload, type CopilotInfo, type Executor, type HubMode, type LockImage, type PublicSettings, type SettingsPatch, type UnlockResult } from '../shared';
 
@@ -318,8 +317,7 @@ let lockWaitUntil = 0;
 const hiddenByLock = new Set<BrowserWindow>();
 
 function hideForLock(w: BrowserWindow): void {
-  // O aviso do ecrã partilhado fica à vista mesmo com o COMPILOT bloqueado.
-  if (w === win || isScreenBanner(w) || w.isDestroyed() || !w.isVisible()) return;
+  if (w === win || w.isDestroyed() || !w.isVisible()) return;
   hiddenByLock.add(w);
   w.hide();
 }
@@ -920,16 +918,8 @@ function createWindow(): void {
     // Bloqueado, as ferramentas de programador não abrem: tiravam o ecrã de bloqueio.
     if (input.type === 'keyDown' && input.key === 'F12' && !settings.locked) win?.webContents.toggleDevTools();
   });
-  // O aviso do ecrã partilhado vive do que a página diz: sem ela (fechada,
-  // recarregada ou caída) sai, e o agent acaba a partilha por não ter interface.
-  const page = win.webContents;
-  page.on('did-start-loading', () => {
-    if (!page.isDestroyed() && page.isLoadingMainFrame()) hideScreenBanner();
-  });
-  page.on('render-process-gone', hideScreenBanner);
   win.on('closed', () => {
     win = null;
-    hideScreenBanner();
   });
 }
 
@@ -1075,11 +1065,6 @@ if (!app.requestSingleInstanceLock()) {
     // Bloqueado, nada abre: nem o browser nem a janela de um artefacto que acabe de ser publicado.
     ipcMain.handle('browser:open', (_e, url?: string) => {
       if (!settings.locked) openBrowser(typeof url === 'string' ? url : undefined);
-    });
-    ipcMain.handle('screen:banner', (e, viewer: unknown) => {
-      if (e.sender !== win?.webContents) return;
-      if (typeof viewer !== 'string') return hideScreenBanner();
-      showScreenBanner(viewer, () => win?.webContents.send('screen:stop'));
     });
     ipcMain.handle('artifact:show', (_e, a: ArtifactPayload) => {
       if (!settings.locked) showArtifact(a);

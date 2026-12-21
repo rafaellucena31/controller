@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
-import { hubAddressError, LOCK_BACKGROUNDS, LOCK_REVEAL_CLICKS, machineDisplayName, MAX_MACHINE_NAME, NOTIFY_SOUNDS, type MachineShare, type AgentState, type AppearanceInfo, type CompilotApi, type CopilotInfo, type Executor, type PublicSettings, type SettingsPatch } from '../shared';
+import { hubAddressError, LOCK_BACKGROUNDS, LOCK_REVEAL_CLICKS, machineDisplayName, MAX_MACHINE_NAME, NOTIFY_SOUNDS, screenViewer, type MachineShare, type AgentState, type AppearanceInfo, type CompilotApi, type CopilotInfo, type Executor, type PublicSettings, type SettingsPatch } from '../shared';
 import { AgentClient, fetchImage, imageCache, type AdminStatus, type AttachResult, type CodexInfo, type ExtractConfig, type ExtractInfo, type HistoryMessage, type LinkStatus, type Plan, type Project, type Session, type TurnResult } from './agent';
 import { settleAgents, toolDetail, toolName, type AgentRun } from './agents';
 import { AgentsBadge, AgentsCtx } from './agents-ui';
@@ -693,6 +693,7 @@ function SettingsPage(props: {
   const [machineName, setMachineName] = useState(s.machineName ?? '');
   const [machineShare, setMachineShare] = useState<MachineShare>(s.machineShare ?? 'read');
   const [machineVisible, setMachineVisible] = useState(s.machineVisible !== false);
+  const [machineScreen, setMachineScreen] = useState(s.machineScreen === true);
   const [defaultModel, setDefaultModel] = useState(s.defaultModel ?? '');
   // «outro…»: um modelo escrito à mão (um id completo, por exemplo).
   const [otherModel, setOtherModel] = useState(() => !!s.defaultModel && !MODELS.includes(s.defaultModel));
@@ -843,6 +844,7 @@ function SettingsPage(props: {
         machineName,
         machineShare,
         machineVisible,
+        machineScreen,
         defaultModel,
         defaultEffort,
         hubMode,
@@ -991,6 +993,11 @@ function SettingsPage(props: {
           <input type="checkbox" checked={machineVisible} onChange={(e) => setMachineVisible(e.target.checked)} />
           Aparecer na lista de máquinas de quem se liga ao hub com outra instância (leva o código desta instância)
         </label>
+        <label className="check">
+          <input type="checkbox" checked={machineScreen} onChange={(e) => setMachineScreen(e.target.checked)} />
+          Deixar ver e controlar o ecrã desta máquina a partir da app móvel
+        </label>
+        <p className="hint">Para destravar à distância o que precisa de ti: uma autenticação, um diálogo à espera. Na app móvel, a máquina ganha «Ver o ecrã»: vês o ecrã principal e mexes o rato e o teclado. Enquanto alguém vê, fica aqui um aviso por cima de tudo, com «Parar». Pode fazê-lo quem tem a password do link e o código desta instância, e só com o COMPILOT aberto e ligado ao hub. O ecrã de bloqueio do Windows e as janelas de administrador ficam de fora. Só no Windows, por agora.</p>
 
         <h3>Modelo e esforço por omissão</h3>
         <p className="hint">Usados quando o compositor está em «omissão», nos pedidos, nos planos e no controlo remoto. Vazio deixa o Claude Code escolher. Escolher outro valor no compositor (ou /model, /effort) continua a mandar.</p>
@@ -1707,13 +1714,17 @@ function App() {
         c.onEvent = (name, data) => {
           if (name === 'link.status') setLink(data);
           else if (name === 'admin.status') setAdmin(data);
+          else if (name === 'screen.status') void window.compilot.screenBanner(screenViewer(data));
           else for (const fn of planSubs.current) fn(name, data);
         };
         c.onClose = () => {
           setClient(null);
           setLink((l) => ({ ...l, connected: false, reconnecting: false }));
+          void window.compilot.screenBanner(null);
         };
         setClient(c);
+        // Uma partilha que já vinha de trás (a página foi recarregada).
+        c.call('screen.status').then((st) => window.compilot.screenBanner(screenViewer(st))).catch(() => {});
       })
       .catch(fail);
     return () => {
@@ -1897,14 +1908,21 @@ function App() {
   const machineLabel = machineDisplayName(settings?.machineName ?? '', sessionPrefix, settings?.hostName ?? '');
   const machineShare = settings?.machineShare ?? '';
   const machineVisible = settings?.machineVisible !== false;
+  const machineScreen = settings?.machineScreen === true;
   const hostName = settings?.hostName ?? '';
   const firstRoot = settings?.roots[0] ?? '';
   useEffect(() => {
     if (!client || !machineId) return;
     client
-      .call('ui.machine', { id: machineId, name: machineLabel, host: hostName, kind: 'desktop', share: machineShare, visible: machineVisible, folders, root: firstRoot })
+      .call('ui.machine', { id: machineId, name: machineLabel, host: hostName, kind: 'desktop', share: machineShare, visible: machineVisible, screen: machineScreen, folders, root: firstRoot })
       .catch(fail);
-  }, [client, machineId, machineLabel, hostName, machineShare, machineVisible, folders, firstRoot, fail]);
+  }, [client, machineId, machineLabel, hostName, machineShare, machineVisible, machineScreen, folders, firstRoot, fail]);
+
+  // O «Parar» do aviso que fica por cima de tudo enquanto outro dispositivo vê o ecrã.
+  useEffect(() => {
+    if (!client) return;
+    return window.compilot.onScreenStop(() => void client.call('screen.end').catch(fail));
+  }, [client, fail]);
 
   // Modelo e esforço de cada pedido: os do compositor ou, em «omissão», os das
   // Definições; vazio deixa o Claude Code escolher.

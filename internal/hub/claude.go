@@ -386,6 +386,9 @@ type Message struct {
 	Text string `json:"text"`
 	// Time é quando a mensagem foi escrita (vazio nos registos antigos).
 	Time time.Time `json:"time,omitzero"`
+	// Images são as imagens mostradas ao utilizador antes desta resposta
+	// (só em session.history; ver images.go).
+	Images []ImageRef `json:"images,omitempty"`
 }
 
 // History lê as mensagens de texto de uma sessão a partir do armazenamento do

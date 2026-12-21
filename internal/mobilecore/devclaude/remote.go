@@ -162,6 +162,76 @@ func (c *mcpClient) invoke(name string, args obj) (string, bool, error) {
 	return b.String(), r.IsError, nil
 }
 
+// imageAsk diz que ferramenta de imagem o pedido quer: "print" tira uma captura
+// do ecrã ("todos" apanha todos os monitores) e "imagem <caminho>" mostra um
+// ficheiro da máquina.
+func imageAsk(prompt string) (string, obj) {
+	words := strings.Fields(prompt)
+	for i, w := range words {
+		switch strings.ToLower(strings.Trim(w, ".,:;!?")) {
+		case "print":
+			return "screenshot", obj{"all": strings.Contains(strings.ToLower(prompt), "todos")}
+		case "imagem":
+			if i+1 < len(words) {
+				return "show_image", obj{"path": strings.Join(words[i+1:], " ")}
+			}
+		}
+	}
+	return "", nil
+}
+
+// imageScript chama uma ferramenta de imagem da máquina e conta o que o modelo
+// recebeu: o texto e, se o hub a deu, a imagem (quem a mostra ao utilizador é
+// o hub, com o evento compilot_image).
+func imageScript(tool string, args obj, call func(name string, input obj)) string {
+	c, err := openRemote()
+	if errors.Is(err, errNoRemote) {
+		return "Não consigo fazer isso agora: " + whyNoRemote() + "."
+	}
+	if err != nil {
+		return "Não consegui falar com as ferramentas da máquina: " + err.Error()
+	}
+	defer c.close()
+	names, err := c.tools()
+	if err != nil {
+		return "Não consegui listar as ferramentas da máquina: " + err.Error()
+	}
+	has := false
+	for _, n := range names {
+		has = has || n == tool
+	}
+	if !has {
+		return "Neste pedido a máquina não me dá a ferramenta `" + tool + "` (as capturas do ecrã pedem escrita)."
+	}
+	call("mcp__remote__"+tool, args)
+	res, err := c.call("tools/call", obj{"name": tool, "arguments": args})
+	if err != nil {
+		return "A máquina não respondeu: " + err.Error()
+	}
+	var r struct {
+		Content []struct {
+			Type     string `json:"type"`
+			Text     string `json:"text"`
+			Data     string `json:"data"`
+			MimeType string `json:"mimeType"`
+		} `json:"content"`
+		IsError bool `json:"isError"`
+	}
+	json.Unmarshal(res, &r)
+	var text, got string
+	for _, p := range r.Content {
+		if p.Type == "image" {
+			got = fmt.Sprintf(" Eu recebi-a em %s, com %d KB.", p.MimeType, len(p.Data)*3/4/1024)
+		} else {
+			text += p.Text
+		}
+	}
+	if r.IsError {
+		return "A máquina respondeu com erro: " + text
+	}
+	return "Aqui está." + got + "\n\n`" + strings.TrimSpace(text) + "`"
+}
+
 // whyNoRemote explica, a partir do que o hub disse ao modelo, porque o pedido
 // não tem as ferramentas da máquina.
 func whyNoRemote() string {

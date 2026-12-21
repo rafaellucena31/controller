@@ -38,6 +38,10 @@ type fileLog struct {
 	session string // vazio enquanto o fork não tem id definitivo
 	entries map[string]conversationFile
 	pending map[string]fileUse
+	// images são as imagens mostradas na conversa e emit leva o aviso de cada
+	// uma a quem acompanha o pedido (ver images.go).
+	images []ImageRef
+	emit   func([]byte)
 }
 
 func (h *Hub) filePath(id string) string {
@@ -55,6 +59,7 @@ func (h *Hub) forgetFiles(id string) {
 	if err := os.Remove(h.filePath(id)); err != nil && !os.IsNotExist(err) {
 		h.cfg.Log.Printf("apagar registo de ficheiros: %v", err)
 	}
+	h.forgetImages(id)
 }
 
 func (h *Hub) sessionFiles(inst string, data []byte) ([]byte, error) {
@@ -94,6 +99,7 @@ func (h *Hub) readFiles(p Project, s Session) (*fileLog, error) {
 	l := &fileLog{hub: h, project: p, entries: map[string]conversationFile{}, pending: map[string]fileUse{}}
 	unlock := h.lockFiles(s.ID)
 	b, err := os.ReadFile(h.filePath(s.ID))
+	l.images = h.readImages(s.ID)
 	unlock()
 	switch {
 	case err == nil:
@@ -185,6 +191,7 @@ func (l *fileLog) finish(id string) {
 	if l.session != id {
 		l.session = id
 		l.save()
+		l.saveImages()
 	}
 }
 

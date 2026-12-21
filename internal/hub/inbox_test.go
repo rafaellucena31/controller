@@ -94,6 +94,14 @@ func fakeLiveClaude() {
 				fmt.Println(line)
 			}
 		}
+		// "ver imagem": o resultado de uma ferramenta com os bytes de uma imagem lá dentro.
+		if text == "ver imagem" {
+			out.Encode(map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": []map[string]any{{
+				"type": "tool_result", "tool_use_id": "toolu_vivo", "content": []map[string]any{
+					{"type": "image", "source": map[string]any{"type": "base64", "media_type": "image/png", "data": strings.Repeat("QUJD", 2000)}},
+					{"type": "text", "text": "shown to the user: x.png"},
+				}}}}})
+		}
 		out.Encode(map[string]any{"type": "stream_event", "event": map[string]any{"type": "content_block_delta", "delta": map[string]any{"type": "text_delta", "text": "eco: " + text}}})
 		out.Encode(map[string]any{"type": "result", "subtype": "success", "result": "eco: " + text, "session_id": "s"})
 	}

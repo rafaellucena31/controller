@@ -54,6 +54,7 @@ func (g *guest) register() {
 	g.lc.Handle("guest.inject", plain(g.inject))
 	g.lc.Handle("guest.cancel", plain(g.cancel))
 	g.lc.Handle("guest.file", func(ctx context.Context, data []byte, _ func([]byte) error) ([]byte, error) { return g.file(ctx, data) })
+	g.lc.Handle("guest.image", plain(g.image))
 }
 
 var (
@@ -349,6 +350,9 @@ func (g *guest) history(out *outbox) (last string, err error) {
 		if msgs == nil {
 			msgs = []Message{}
 		}
+		// As imagens que o modelo mostrou vêm nas respostas, como no COMPILOT; as
+		// do pedido em curso chegam com os eventos dele.
+		msgs = withImages(msgs, g.h.sessionImages(s.ID), run != nil && !ended)
 		return last, out.pushJSON(map[string]any{"type": "cowork_history", "messages": msgs})
 	}
 }
@@ -519,6 +523,27 @@ var guestFileOps = map[string]string{
 	"list": "list_dir", "stat": tools.TransferPrefix + "stat", "read": tools.TransferPrefix + "read",
 	"begin": tools.TransferPrefix + "begin", "write": tools.TransferPrefix + "write",
 	"commit": tools.TransferPrefix + "commit", "abort": tools.TransferPrefix + "abort",
+}
+
+// image dá um bloco de uma imagem que o modelo mostrou na conversa do link
+// (como image.get). Só as desta conversa: o link não abre as outras do dono.
+func (g *guest) image(data []byte) ([]byte, error) {
+	var req struct {
+		ID string `json:"id"`
+	}
+	if err := decode(data, &req); err != nil {
+		return nil, err
+	}
+	s, _, err := g.place()
+	if err != nil {
+		return nil, err
+	}
+	for _, img := range g.h.sessionImages(s.ID) {
+		if img.ID == req.ID {
+			return g.h.imageGet(g.s.Instance, data)
+		}
+	}
+	return nil, errors.New("imagem desconhecida")
 }
 
 func (g *guest) file(ctx context.Context, data []byte) ([]byte, error) {

@@ -309,6 +309,7 @@ func (h *Hub) ServeConn(c net.Conn) {
 	lc.Handle("session.file", func(ctx context.Context, data []byte, _ func([]byte) error) ([]byte, error) {
 		return h.sessionFile(ctx, pr.Instance(), data)
 	})
+	lc.Handle("image.get", with(h.imageGet))
 	lc.Handle("session.usage", with(h.sessionUsage))
 	lc.Handle("session.delete", with(h.sessionDelete))
 	lc.Handle("session.rename", with(h.sessionRename))
@@ -394,8 +395,11 @@ type Info struct {
 // "files.raw" = também os bytes de um que não é de texto, para abrir noutra
 // app; "turn.lookup" = chat.send aceita "key", chat.lookup diz o que foi feito
 // de um pedido e chat.attach diz "last" (ver turnlog.go); "memory.over" =
-// memory.review.accept aceita "over" (a nota mudou depois da proposta).
-var hubFeatures = []string{"attach.watch", "machines", "files.read", "files.raw", "turn.lookup", "memory.over"}
+// memory.review.accept aceita "over" (a nota mudou depois da proposta);
+// "images" = as ferramentas show_image e screenshot mostram imagens na
+// conversa: evento compilot_image, "images" nas mensagens de session.history
+// e image.get para os bytes (ver images.go).
+var hubFeatures = []string{"attach.watch", "machines", "files.read", "files.raw", "turn.lookup", "memory.over", "images"}
 
 func (h *Hub) info(ctx context.Context, _ []byte, _ func([]byte) error) ([]byte, error) {
 	hn, _ := os.Hostname()
@@ -528,7 +532,7 @@ func (h *Hub) sessionHistory(inst string, data []byte) ([]byte, error) {
 	if msgs == nil {
 		msgs = []Message{}
 	}
-	return reply(msgs)
+	return reply(withImages(msgs, h.sessionImages(s.ID), run != nil))
 }
 
 // messages lê o que já foi dito numa conversa.
@@ -774,10 +778,20 @@ func (h *Hub) projectDelete(inst string, data []byte) ([]byte, error) {
 	return reply(map[string]any{"deleted": true, "sessions": len(sessions)})
 }
 
-// removeTranscript apaga o registo de uma conversa no armazenamento do Claude Code.
+// removeTranscript apaga o registo de uma conversa no armazenamento do Claude
+// Code: o ficheiro da conversa e a pasta com o mesmo nome, onde o Claude Code
+// guarda os resultados grandes das ferramentas (as imagens que o modelo viu,
+// por exemplo) e as conversas dos agentes.
 func removeTranscript(projectDir, sessionID string) {
-	if home, err := os.UserHomeDir(); err == nil {
-		os.Remove(filepath.Join(home, ".claude", "projects", encodeDir(projectDir), sessionID+".jsonl"))
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return
+	}
+	dir := filepath.Join(home, ".claude", "projects", encodeDir(projectDir))
+	os.Remove(filepath.Join(dir, sessionID+".jsonl"))
+	// Só com um id em forma de UUID: um nome vazio ou com pontos apagava a pasta errada.
+	if codexThreadRe.MatchString(sessionID) {
+		os.RemoveAll(filepath.Join(dir, sessionID))
 	}
 }
 
@@ -889,10 +903,12 @@ func agentTools(ctx context.Context, lc *link.Conn, scope string, copies bool) (
 	}
 	lctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	var ask []byte
+	// "images": este hub sabe entregar imagens ao utilizador (ver images.go).
+	q := map[string]any{"images": true}
 	if scope != "" {
-		ask, _ = json.Marshal(map[string]string{"scope": scope})
+		q["scope"] = scope
 	}
+	ask, _ := json.Marshal(q)
 	out, err := lc.Call(lctx, "tool.list", ask, nil)
 	if err != nil {
 		return nil, nil
@@ -1063,6 +1079,7 @@ func (h *Hub) chat(ctx context.Context, lc *link.Conn, inst string, req ChatRequ
 		}
 	}
 	sess.changes = h.trackFiles(p, t.SessionID, EngineClaude, req.Fork)
+	sess.changes.watch(run.emit)
 	sess.mem = h.chatMemory(p, memID, EngineClaude, req, t.PermissionMode, initial)
 	if req.by != "" {
 		sess.mem.taint(guestOf(req), "")
@@ -1106,7 +1123,7 @@ func (h *Hub) chat(ctx context.Context, lc *link.Conn, inst string, req ChatRequ
 			if window := claudeWindow(ev, t.Model); window > 0 {
 				run.window.Store(int64(window))
 			}
-			run.emit(ev)
+			run.emit(lightEvent(ev))
 		})
 		sess.endCopies()
 		sess.mem.close()

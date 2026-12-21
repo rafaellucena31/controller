@@ -60,7 +60,16 @@ func fakeCodex(out string) {
 		fmt.Println(`{"type":"item.completed","item":{"type":"file_change","status":"completed","changes":[{"path":"nota.txt","kind":"add"}]}}`)
 	}
 	if string(prompt) == "criar nota remota" {
-		if err := fakeCodexRemoteWrite(); err != nil {
+		if err := fakeCodexRemote(
+			`{"name":"write_file","arguments":{"path":"nota.txt","content":"olá"}}`,
+			`{"name":"edit_file","arguments":{"path":"nota.txt","old_string":"olá","new_string":"olá mundo"}}`,
+		); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+	}
+	if strings.HasSuffix(string(prompt), "mostrar imagem remota") {
+		if err := fakeCodexRemote(`{"name":"show_image","arguments":{"path":"logo.png"}}`); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
@@ -81,8 +90,9 @@ func fakeCodex(out string) {
 	}
 }
 
-// O Codex falso usa a ponte MCP que recebeu para esta conversa.
-func fakeCodexRemoteWrite() error {
+// O Codex falso usa a ponte MCP que recebeu para esta conversa: faz as
+// chamadas pela ordem dada (os params de tools/call).
+func fakeCodexRemote(calls ...string) error {
 	for _, arg := range os.Args {
 		addr, ok := strings.CutPrefix(arg, "mcp_servers.remote.args=['--mcp-bridge','")
 		if !ok {
@@ -96,10 +106,7 @@ func fakeCodexRemoteWrite() error {
 		c.SetDeadline(time.Now().Add(5 * time.Second))
 		fmt.Fprintln(c, os.Getenv(EnvMCPToken))
 		dec := json.NewDecoder(c)
-		for i, params := range []string{
-			`{"name":"write_file","arguments":{"path":"nota.txt","content":"olá"}}`,
-			`{"name":"edit_file","arguments":{"path":"nota.txt","old_string":"olá","new_string":"olá mundo"}}`,
-		} {
+		for i, params := range calls {
 			fmt.Fprintf(c, `{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":%s}`+"\n", i+1, params)
 			var reply struct {
 				Result *struct{ IsError bool }

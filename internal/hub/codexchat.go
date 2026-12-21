@@ -283,6 +283,7 @@ func (h *Hub) codexChat(ctx context.Context, lc *link.Conn, inst string, p Proje
 		return nil, err
 	}
 	x.changes = h.trackFiles(p, id, EngineCodex, false)
+	x.changes.watch(run.emit)
 	if list, n := agentTools(tctx, lc, req.Scope, files != nil); len(n) > 0 {
 		sess := &mcpSession{tools: list, files: files, patient: req.Detach, wait: req.wait}
 		sess.changes = x.changes

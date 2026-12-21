@@ -333,21 +333,40 @@ func (t Target) registerTools(lc *link.Conn) {
 	lc.Handle("tool.list", func(_ context.Context, data []byte, _ func([]byte) error) ([]byte, error) {
 		var ask struct {
 			Scope string `json:"scope"`
+			// Images: o hub sabe entregar imagens ao utilizador. Um hub
+			// anterior não o diz e fica sem as ferramentas que as mostram.
+			Images bool `json:"images"`
 		}
 		json.Unmarshal(data, &ask)
 		specs := []tools.Spec{}
 		if set := t.toolSet(ask.Scope); set != nil {
 			specs = append(specs, set.List()...)
+			if ask.Images {
+				specs = append(specs, set.ImageSpecs()...)
+			}
 		}
 		return json.Marshal(specs)
 	})
-	lc.Handle("tool.invoke", func(ctx context.Context, data []byte, _ func([]byte) error) ([]byte, error) {
+	lc.Handle("tool.invoke", func(ctx context.Context, data []byte, stream func([]byte) error) ([]byte, error) {
 		var call hub.ToolCall
 		if err := json.Unmarshal(data, &call); err != nil {
 			return nil, errors.New("pedido de ferramenta mal formado")
 		}
 		res := hub.ToolResult{Text: "no tools are available on this machine", IsError: true}
-		if set := t.toolSet(call.Scope); set != nil {
+		if set := t.toolSet(call.Scope); set != nil && tools.IsImageTool(call.Name) {
+			var img *tools.Image
+			if res.Text, img, res.IsError = set.InvokeImage(ctx, call.Name, call.Arguments); img != nil {
+				// Os bytes seguem aos blocos, antes da resposta: uma mensagem
+				// só com a imagem inteira prendia o ping da ligação.
+				for off := 0; off < len(img.Data); off += tools.TransferBlock {
+					if err := stream(img.Data[off:min(off+tools.TransferBlock, len(img.Data))]); err != nil {
+						return nil, err
+					}
+				}
+				res.Host, _ = os.Hostname()
+				res.Images = []hub.ToolImage{{Name: img.Name, MediaType: img.MediaType, Size: len(img.Data), Width: img.Width, Height: img.Height}}
+			}
+		} else if set != nil {
 			res.Text, res.IsError = set.Invoke(ctx, call.Name, call.Arguments)
 			if !res.IsError && (call.Name == "write_file" || call.Name == "edit_file") {
 				res.Host, _ = os.Hostname()

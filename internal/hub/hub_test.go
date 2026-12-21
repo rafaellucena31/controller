@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -524,7 +525,7 @@ func TestHistoryParsing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(msgs) != 2 || msgs[0] != (Message{Role: "user", Text: "primeira pergunta", Time: time.Date(2026, 12, 16, 9, 30, 0, 0, time.UTC)}) || msgs[1] != (Message{Role: "assistant", Text: "primeira resposta"}) {
+	if !reflect.DeepEqual(msgs, []Message{{Role: "user", Text: "primeira pergunta", Time: time.Date(2026, 12, 16, 9, 30, 0, 0, time.UTC)}, {Role: "assistant", Text: "primeira resposta"}}) {
 		t.Fatalf("mensagens %+v", msgs)
 	}
 	if msgs, err := History(proj, "nao-existe"); err != nil || msgs != nil {

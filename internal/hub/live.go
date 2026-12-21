@@ -108,6 +108,7 @@ func (h *Hub) startLive(lc *link.Conn, scope string, p Project, sessionID, title
 		done: make(chan struct{}), watchers: map[*link.Conn]*watcher{}, ctl: map[string]chan ctlReply{},
 	}
 	lv.tools.changes = h.trackFiles(p, sessionID, EngineClaude, false)
+	lv.tools.changes.watch(lv.event)
 	lv.tools.mem = h.chatMemory(p, sessionID, EngineClaude, ChatRequest{Memory: conf.Memory}, mode, nil)
 	targs, cleanup, names, err := h.turnArgs(ctx, lc, scope, p.Dir, lv.tools, lv.event, mode)
 	if err != nil {
@@ -403,7 +404,7 @@ func (lv *liveSession) read() {
 		if line = bytes.TrimSpace(line); len(line) > 0 {
 			lv.tools.changes.claude(line, false)
 			lv.h.accounts.seeClaude(line)
-			lv.event(line)
+			lv.event(lightEvent(line))
 		}
 		if err != nil {
 			break

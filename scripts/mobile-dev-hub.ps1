@@ -26,6 +26,8 @@
 #       --machine-share write --root C:\uma\pasta --unrestricted
 # No devclaude, um pedido com «ficheiros» lista a pasta da máquina e com
 # «escreve» grava lá um ficheiro, pelas ferramentas dela.
+# «print» tira uma captura do ecrã da máquina e «imagem logo.png» mostra esse
+# ficheiro da pasta dela; as duas aparecem dentro da conversa.
 param(
     [switch]$Reset,
     [switch]$Lan,

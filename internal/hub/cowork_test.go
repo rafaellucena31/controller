@@ -889,3 +889,96 @@ func TestCoworkCreateListenerFailure(t *testing.T) {
 		t.Fatal("reserva mantida após falha do registo")
 	}
 }
+
+// Quem entra por um link vê as imagens que o modelo mostrou nessa conversa, e
+// só essas: as de outra conversa do dono não lhe são dadas.
+func TestCoworkImages(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HOME", home)
+	be := &stepBackend{step: make(chan string), dead: make(chan struct{})}
+	r := newCoworkRig(t, be)
+	own := r.owner(t.TempDir())
+	s := r.session(own)
+	p, _ := r.st.Project(s.Project, cwInst)
+	elsewhere, err := r.st.AddSession(NewSessionID(), p.ID, "outra conversa")
+	if err != nil {
+		t.Fatal(err)
+	}
+	png := testPNG(t, 40, 30)
+	ref, ok := r.h.trackFiles(p, s.ID, EngineClaude, false).shown(ToolImage{Name: "print.png", Data: png}, "PC", "")
+	if !ok {
+		t.Fatal("shown")
+	}
+	private, ok := r.h.trackFiles(p, elsewhere.ID, EngineClaude, false).shown(ToolImage{Name: "privada.png", Data: testPNG(t, 8, 8)}, "PC", "")
+	if !ok {
+		t.Fatal("shown")
+	}
+	dir := filepath.Join(home, ".claude", "projects", encodeDir(p.Dir))
+	os.MkdirAll(dir, 0700)
+	os.WriteFile(filepath.Join(dir, s.ID+".jsonl"), []byte(strings.Join([]string{
+		`{"type":"user","timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":"tira um print"}}`,
+		`{"type":"assistant","timestamp":"2026-01-01T00:00:05Z","message":{"role":"assistant","content":[{"type":"text","text":"aqui está"}]}}`,
+	}, "\n")), 0600)
+
+	// Um link só de ver chega: as imagens fazem parte da conversa. Com ela
+	// parada, a imagem sem resposta a seguir fica na última resposta.
+	view := r.create(own, s.ID, ShareView)
+	g, seen := r.enter(view, "tablet")
+	seen.wait(t, `"cowork_history"`)
+	if !seen.has(`"id":"`+ref.ID+`"`) || !seen.has(`"name":"print.png"`) || seen.has(private.ID) {
+		t.Fatalf("histórico do convidado: %v", seen.list)
+	}
+	var block struct {
+		Offset int64  `json:"offset"`
+		Size   int64  `json:"size"`
+		Data   []byte `json:"data"`
+		EOF    bool   `json:"eof"`
+	}
+	if err := call(t, g, "guest.image", map[string]any{"id": ref.ID, "offset": 0}, &block, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(block.Data, png) || block.Size != int64(len(png)) || !block.EOF {
+		t.Errorf("bloco: %d de %d bytes, eof=%v", len(block.Data), block.Size, block.EOF)
+	}
+	if err := call(t, g, "guest.image", map[string]any{"id": ref.ID, "offset": 10}, &block, nil); err != nil || block.Offset != 10 || !bytes.Equal(block.Data, png[10:]) {
+		t.Errorf("a meio: %v, offset %d, %d bytes", err, block.Offset, len(block.Data))
+	}
+	for _, id := range []string{private.ID, "", "../" + ref.ID, strings.Repeat("0", len(ref.ID))} {
+		if err := call(t, g, "guest.image", map[string]any{"id": id, "offset": 0}, nil, nil); err == nil || err.Error() != "imagem desconhecida" {
+			t.Errorf("imagem %q a um convidado = %v", id, err)
+		}
+	}
+	// Quem entra com um pedido a correr: a imagem sem resposta a seguir é desse
+	// pedido e chega com os eventos dele, não no histórico (senão via-se duas vezes).
+	res := make(chan error, 1)
+	go func() {
+		res <- call(t, own, "chat.send", ChatRequest{Project: s.Project, Session: s.ID, Prompt: "outro", Detach: true}, nil, nil)
+	}()
+	be.step <- "um"
+	_, late := r.enter(view, "telemóvel")
+	late.wait(t, `"cowork_history"`)
+	late.wait(t, `"text":"um"`)
+	if late.has(ref.ID) {
+		t.Errorf("com um pedido a correr, a imagem veio no histórico: %v", late.list)
+	}
+	close(be.step)
+	if err := <-res; err != nil {
+		t.Fatal(err)
+	}
+	seen.wait(t, `"cowork_end"`)
+	// Acabado o pedido, a conversa está parada outra vez: a imagem volta ao histórico.
+	_, after := r.enter(view, "portátil")
+	after.wait(t, `"cowork_history"`)
+	if !after.has(`"id":"` + ref.ID + `"`) {
+		t.Errorf("depois de o pedido acabar, a imagem não veio no histórico: %v", after.list)
+	}
+
+	// A conversa apagada leva as imagens: o link deixa de as dar.
+	if err := call(t, own, "session.delete", map[string]string{"session": s.ID}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := call(t, g, "guest.image", map[string]any{"id": ref.ID, "offset": 0}, nil, nil); err == nil {
+		t.Error("a imagem de uma conversa apagada ainda é dada")
+	}
+}

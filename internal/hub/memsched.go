@@ -233,7 +233,7 @@ func (h *Hub) forkStart(p Project, s Session, msgs []Message) int {
 			continue
 		}
 		n := 0
-		for n < len(msgs) && n < len(other) && msgs[n] == other[n] {
+		for n < len(msgs) && n < len(other) && msgs[n].Role == other[n].Role && msgs[n].Text == other[n].Text && msgs[n].Time == other[n].Time {
 			n++
 		}
 		best = max(best, n)

@@ -31,6 +31,8 @@ type ui struct {
 	t  *testing.T
 	ws *websocket.Conn
 	id uint64
+	// url é o endereço do WebSocket local, para abrir outra janela da interface.
+	url string
 }
 
 func (u *ui) read() uiOut {

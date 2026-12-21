@@ -29,7 +29,7 @@ func openUI(t *testing.T, ctx context.Context, s *Server) *ui {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { ws.CloseNow() })
-	u := &ui{t: t, ws: ws}
+	u := &ui{t: t, ws: ws, url: "ws://" + addr + "/ui?token=" + token}
 	if _, f := u.do("link.connect", nil); f.Error != "" {
 		t.Fatalf("link.connect: %s", f.Error)
 	}
@@ -59,6 +59,7 @@ func TestMachineEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	waitGoodbyes(t, st, "instancia-a-0001")
 	h := hub.New(hub.Config{PSK: testPSK, Store: st, Backend: echoBackend{}})
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -67,7 +68,7 @@ func TestMachineEndToEnd(t *testing.T) {
 	defer ln.Close()
 	go h.Serve(ln)
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	t.Cleanup(cancel) // antes da espera pelas despedidas, que corre no fim
 	const inst = "instancia-a-0001"
 
 	base, code := t.TempDir(), t.TempDir()

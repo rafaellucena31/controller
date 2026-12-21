@@ -60,6 +60,9 @@ type Target struct {
 	// Grant responde a machine.grant: o hub pede um bilhete das ferramentas
 	// desta máquina para um pedido feito noutro dispositivo. nil = recusa.
 	Grant func(data []byte) ([]byte, error)
+	// Screen responde aos pedidos screen.* (ver o ecrã desta máquina noutro
+	// dispositivo). nil = recusa.
+	Screen func(ctx context.Context, method string, data []byte) ([]byte, error)
 }
 
 // directWait é quanto se espera pela ligação direta quando o relay não chega
@@ -330,6 +333,14 @@ func (t Target) registerTools(lc *link.Conn) {
 		}
 		return t.Grant(data)
 	})
+	for _, m := range []string{"screen.start", "screen.frame", "screen.input", "screen.stop"} {
+		lc.Handle(m, func(ctx context.Context, data []byte, _ func([]byte) error) ([]byte, error) {
+			if t.Screen == nil {
+				return nil, errNoScreen
+			}
+			return t.Screen(ctx, m, data)
+		})
+	}
 	lc.Handle("tool.list", func(_ context.Context, data []byte, _ func([]byte) error) ([]byte, error) {
 		var ask struct {
 			Scope string `json:"scope"`
@@ -418,7 +429,15 @@ type Server struct {
 	folders map[string]string // projeto -> pasta principal nesta máquina
 	defRoot string            // a pasta dos projetos sem pasta própria
 	via     []func()          // bilhetes dados a pedidos de outros dispositivos
-	route   string            // por onde foi a ligação atual (RouteDirect ou RouteRelay)
+	// share é a sessão em que outro dispositivo vê o ecrã desta máquina
+	// (screen.go); shareOver e shareWhy, a última que acabou e porquê.
+	share     *screenShare
+	shareOver string
+	shareWhy  error
+	// screenUI: a opção do ecrã veio de uma interface (o COMPILOT), e então só
+	// vale enquanto houver uma ligada para mostrar o aviso.
+	screenUI bool
+	route    string // por onde foi a ligação atual (RouteDirect ou RouteRelay)
 	// want: o utilizador quer estar ligado (ligou e não desligou). Se a ligação
 	// cair com want, retryLoop volta a tentar até retryCancel ser chamado.
 	want        bool
@@ -606,7 +625,11 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	defer func() {
 		s.mu.Lock()
 		delete(s.subs, u)
+		blind := s.screenUI && len(s.subs) == 0
 		s.mu.Unlock()
+		if blind {
+			s.endScreen("", errScreenNoUI) // já ninguém mostra o aviso
+		}
 	}()
 	u.send(s.statusEvent())
 	u.send(s.adminEvent())
@@ -653,6 +676,7 @@ func (s *Server) connect(ctx context.Context) error {
 	defer cancel()
 	t := s.Target
 	t.Grant = s.grantMachine
+	t.Screen = s.screenCall
 	s.mu.Lock()
 	said := s.Machine
 	if said != nil {
@@ -825,6 +849,7 @@ func (s *Server) drop(lc *link.Conn) bool {
 	s.lc = nil
 	s.mu.Unlock()
 	lc.Close()
+	s.endScreen("", errScreenLinked) // sem o hub ninguém a está a ver
 	s.broadcastStatus()
 	return true
 }
@@ -921,6 +946,14 @@ func (s *Server) handle(u *uiConn, m uiMsg) {
 			return
 		}
 		ok(map[string]bool{"ok": true})
+		return
+	case "screen.status":
+		ok(s.screenStatus())
+		return
+	case "screen.end":
+		// O «Parar» do aviso que a interface mostra enquanto alguém vê o ecrã.
+		s.endScreen("", errScreenEnded)
+		ok(s.screenStatus())
 		return
 	case "ui.prefix":
 		// O prefixo dos títulos: a interface manda-o ao ligar e quando muda.

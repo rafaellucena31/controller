@@ -10,6 +10,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -42,6 +43,7 @@ func main() {
 	machineID := flag.String("machine-id", "", "com --serve e --instance: apresenta esta máquina ao hub com este id (8 a 64 letras, dígitos ou hífenes); a interface pode mudá-lo")
 	machineName := flag.String("machine-name", "", "com --machine-id: o nome da máquina (omissão: o nome na rede)")
 	machineShare := flag.String("machine-share", "", "com --machine-id: o que aceita de pedidos feitos noutros dispositivos: read, write ou nada")
+	machineScreen := flag.Bool("machine-screen", false, "com --machine-id: deixa os outros dispositivos da mesma instância ver e controlar o ecrã desta máquina (só Windows; sem o COMPILOT aberto não há aviso no ecrã)")
 	instance := flag.String("instance", os.Getenv("CONTROLLER_INSTANCE"), "código da instância: só vê os projetos e conversas criados com o mesmo código (ou CONTROLLER_INSTANCE)")
 
 	var roots, checks multi
@@ -152,18 +154,11 @@ func main() {
 		}
 		s := &agent.Server{Target: t, Log: log.New(os.Stderr, "", log.LstdFlags), DefaultExecutor: *executor, CopilotCmd: strings.Fields(*copilotCmd), Unrestricted: *unrestricted}
 		if *machineID != "" {
-			if !hub.ValidInstance(*machineID) {
-				fail("--machine-id inválido: 8 a 64 letras, dígitos ou hífenes")
+			m, err := flagMachine(*machineID, *machineName, *machineShare, *machineScreen)
+			if err != nil {
+				fail("%v", err)
 			}
-			if *machineShare != "" && *machineShare != hub.ShareRead && *machineShare != hub.ShareWrite {
-				fail("--machine-share tem de ser read, write ou nada")
-			}
-			host, _ := os.Hostname()
-			name := *machineName
-			if name == "" {
-				name = host
-			}
-			s.Machine = &hub.Machine{ID: *machineID, Name: name, Host: host, Kind: hub.KindDesktop, Share: *machineShare, Visible: true}
+			s.Machine = m
 		}
 		if t.Relay.Enabled() {
 			s.AdminRelay = t.Relay
@@ -315,6 +310,21 @@ func main() {
 }
 
 // call faz um pedido ao hub e termina o programa se falhar.
+// flagMachine é a máquina que as opções --machine-* descrevem.
+func flagMachine(id, name, share string, screen bool) (*hub.Machine, error) {
+	if !hub.ValidInstance(id) {
+		return nil, errors.New("--machine-id inválido: 8 a 64 letras, dígitos ou hífenes")
+	}
+	if share != "" && share != hub.ShareRead && share != hub.ShareWrite {
+		return nil, errors.New("--machine-share tem de ser read, write ou nada")
+	}
+	host, _ := os.Hostname()
+	if name == "" {
+		name = host
+	}
+	return &hub.Machine{ID: id, Name: name, Host: host, Kind: hub.KindDesktop, Share: share, Visible: true, Screen: screen}, nil
+}
+
 func call(ctx context.Context, lc *link.Conn, method string, req, resp any, onChunk func([]byte)) {
 	var data []byte
 	if req != nil {

@@ -55,7 +55,11 @@ type Machine struct {
 	// Visible: a máquina aparece, com o código da sua instância, a ligações de
 	// outras instâncias que peçam machine.list com "all". É a própria máquina
 	// que o decide: sem isto, o código da instância não sai dela.
-	Visible  bool      `json:"visible,omitempty"`
+	Visible bool `json:"visible,omitempty"`
+	// Screen: a máquina deixa outro dispositivo da mesma instância ver e
+	// controlar o ecrã dela (screen.go). É a própria máquina que o decide, e
+	// é ela que volta a conferir em cada pedido.
+	Screen   bool      `json:"screen,omitempty"`
 	Instance string    `json:"instance,omitempty"`
 	Seen     time.Time `json:"seen"` // a última vez que esteve ligada
 
@@ -108,6 +112,7 @@ func (m *Machine) clean() error {
 	}
 	if m.Kind == KindMobile {
 		m.Share = "" // não tem ferramentas para emprestar
+		m.Screen = false
 	}
 	m.Online, m.Self = false, false
 	return nil

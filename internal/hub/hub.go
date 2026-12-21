@@ -295,6 +295,11 @@ func (h *Hub) ServeConn(c net.Conn) {
 	lc.Handle("machine.watch", func(ctx context.Context, data []byte, stream func([]byte) error) ([]byte, error) {
 		return h.machineWatch(ctx, pr, data, stream)
 	})
+	for _, m := range []string{"screen.start", "screen.frame", "screen.input", "screen.stop"} {
+		lc.Handle(m, func(ctx context.Context, data []byte, _ func([]byte) error) ([]byte, error) {
+			return h.screenCall(ctx, pr, m, data)
+		})
+	}
 	// with dá a cada pedido a instância da ligação.
 	with := func(fn func(string, []byte) ([]byte, error)) link.Handler {
 		return func(_ context.Context, data []byte, _ func([]byte) error) ([]byte, error) {
@@ -399,7 +404,7 @@ type Info struct {
 // "images" = as ferramentas show_image e screenshot mostram imagens na
 // conversa: evento compilot_image, "images" nas mensagens de session.history
 // e image.get para os bytes (ver images.go).
-var hubFeatures = []string{"attach.watch", "machines", "files.read", "files.raw", "turn.lookup", "memory.over", "images"}
+var hubFeatures = []string{"attach.watch", "machines", "files.read", "files.raw", "turn.lookup", "memory.over", "images", "screen"}
 
 func (h *Hub) info(ctx context.Context, _ []byte, _ func([]byte) error) ([]byte, error) {
 	hn, _ := os.Hostname()

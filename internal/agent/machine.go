@@ -50,8 +50,13 @@ func (s *Server) setMachine(params json.RawMessage) error {
 	if s.Machine == nil || s.Machine.Share == "" {
 		drop, s.via = s.via, nil // deixou de aceitar: os bilhetes dados acabam já
 	}
+	screenOff := s.Machine == nil || !s.Machine.Screen
+	s.screenUI = true
 	s.folders, s.defRoot = p.Folders, p.Root
 	s.mu.Unlock()
+	if screenOff {
+		s.endScreen("", errScreenEnded) // desligado nas Definições: quem via deixa de ver já
+	}
 	for _, release := range drop {
 		release()
 	}

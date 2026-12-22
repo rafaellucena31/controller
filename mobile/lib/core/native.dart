@@ -1,8 +1,9 @@
 // Ponte FFI para o núcleo Go (cmd/controller-mobile, compilado como c-shared).
 //
-// Expõe três funções em C:
+// Expõe quatro funções em C (há um núcleo por hub ligado):
 //   CoreStart(configJSON) -> JSON {"url","token"} ou {"error"}
-//   CoreStop()
+//   CoreStop(token)   para esse núcleo; os outros continuam
+//   CoreStopAll()
 //   CoreFree(ptr)   liberta a string devolvida por CoreStart
 //
 // Ver mobile/DESIGN.md para como compilar a biblioteca por plataforma.
@@ -15,8 +16,10 @@ import 'package:ffi/ffi.dart';
 
 typedef _CoreStartC = Pointer<Utf8> Function(Pointer<Utf8>);
 typedef _CoreStartDart = Pointer<Utf8> Function(Pointer<Utf8>);
-typedef _CoreStopC = Void Function();
-typedef _CoreStopDart = void Function();
+typedef _CoreStopC = Void Function(Pointer<Utf8>);
+typedef _CoreStopDart = void Function(Pointer<Utf8>);
+typedef _CoreStopAllC = Void Function();
+typedef _CoreStopAllDart = void Function();
 typedef _CoreFreeC = Void Function(Pointer<Utf8>);
 typedef _CoreFreeDart = void Function(Pointer<Utf8>);
 
@@ -32,10 +35,18 @@ class NativeCore {
   late final _CoreStopDart _stop;
   late final _CoreFreeDart _free;
 
+  static bool _swept = false;
+
   NativeCore._(this._lib) {
     _start = _lib.lookupFunction<_CoreStartC, _CoreStartDart>('CoreStart');
     _stop = _lib.lookupFunction<_CoreStopC, _CoreStopDart>('CoreStop');
     _free = _lib.lookupFunction<_CoreFreeC, _CoreFreeDart>('CoreFree');
+    if (!_swept) {
+      // O sistema pode recriar a app sem matar o processo: os núcleos da
+      // anterior ficariam ligados sem ninguém do outro lado.
+      _swept = true;
+      _lib.lookupFunction<_CoreStopAllC, _CoreStopAllDart>('CoreStopAll')();
+    }
   }
 
   factory NativeCore.open() {
@@ -73,5 +84,10 @@ class NativeCore {
     return CoreHandle(m['url'] as String, m['token'] as String);
   }
 
-  void stop() => _stop();
+  /// Para o núcleo que [start] devolveu com este [token].
+  void stop(String token) {
+    final p = token.toNativeUtf8();
+    _stop(p);
+    calloc.free(p);
+  }
 }

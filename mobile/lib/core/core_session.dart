@@ -16,8 +16,9 @@ typedef CoreStarter = Future<CoreSession> Function(Map<String, String> config);
 
 class NativeCoreSession implements CoreSession {
   final NativeCore _native;
+  final String _token;
   final AgentClient _client;
-  NativeCoreSession._(this._native, this._client);
+  NativeCoreSession._(this._native, this._token, this._client);
 
   /// Arranca o núcleo com a configuração (mobilecore.Config) e liga-se a ele.
   /// Lança o erro do núcleo se a configuração não servir.
@@ -25,9 +26,9 @@ class NativeCoreSession implements CoreSession {
     final native = NativeCore.open();
     final handle = native.start(config);
     try {
-      return NativeCoreSession._(native, await AgentClient.connect(handle.url, handle.token));
+      return NativeCoreSession._(native, handle.token, await AgentClient.connect(handle.url, handle.token));
     } catch (_) {
-      native.stop();
+      native.stop(handle.token);
       rethrow;
     }
   }
@@ -42,6 +43,6 @@ class NativeCoreSession implements CoreSession {
   @override
   void close() {
     _client.close();
-    _native.stop();
+    _native.stop(_token);
   }
 }

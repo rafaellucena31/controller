@@ -22,6 +22,10 @@
 //
 //   pedido acabou ──► app à frente? ── sim ──► som + aviso (outra máquina) + conta
 //                                  └─ não ──► notificação do sistema + conta
+//
+// Vários hubs ligados: a moldura mostra um (há uma por hub), mas trata dos
+// avisos de todos, e a conta das «Concluídas» é a soma. Abrir uma conversa de
+// outro hub passa a app para ele.
 
 import 'dart:async';
 
@@ -32,6 +36,7 @@ import '../api/models.dart';
 import '../state/app_state.dart';
 import '../state/chat_store.dart';
 import '../state/done_store.dart';
+import '../state/hubs.dart';
 import '../state/settings.dart';
 import 'chat/chat_view.dart';
 import 'common.dart';
@@ -53,6 +58,7 @@ class Shell extends StatefulWidget {
 
 class _ShellState extends State<Shell> {
   int _tab = 0;
+  HubSet? _hubs;
   Chat? _chat;
   AppState? _app;
 
@@ -78,9 +84,14 @@ class _ShellState extends State<Shell> {
     final app = AppScope.read(context);
     if (_app != app) {
       _app = app;
-      app.chats.onTurnDone = _onTurnDone;
-      app.onMachineDone = _onMachineDone;
-      app.done.onDone = _onDone;
+      _hubs?.removeListener(_onHubs);
+      final hubs = _hubs = app.hubs;
+      hubs
+        ..onTurnDone = _onTurnDone
+        ..onMachineDone = _onMachineDone
+        ..onDone = _onDone
+        ..addListener(_onHubs);
+      _tab = hubs.takeTab() ?? _tab;
       app.device.onNotice = _onNotice;
       unawaited(app.device.takeNotice().then((k) {
         if (k != null) _onNotice(k);
@@ -91,11 +102,25 @@ class _ShellState extends State<Shell> {
 
   @override
   void dispose() {
-    if (_app?.chats.onTurnDone == _onTurnDone) _app?.chats.onTurnDone = null;
-    if (_app?.onMachineDone == _onMachineDone) _app?.onMachineDone = null;
-    if (_app?.done.onDone == _onDone) _app?.done.onDone = null;
+    final hubs = _hubs;
+    if (hubs != null) {
+      hubs.removeListener(_onHubs);
+      // A moldura do hub seguinte pode já ter posto os dela.
+      if (hubs.onTurnDone == _onTurnDone) hubs.onTurnDone = null;
+      if (hubs.onMachineDone == _onMachineDone) hubs.onMachineDone = null;
+      if (hubs.onDone == _onDone) hubs.onDone = null;
+    }
     super.dispose();
   }
+
+  /// Mudou alguma coisa num dos hubs: a conta das «Concluídas» é de todos.
+  void _onHubs() {
+    if (!mounted || _hubs?.current != _app) return; // esta moldura vai sair
+    setState(() => _tab = _hubs?.takeTab() ?? _tab);
+  }
+
+  /// O nome do hub, se houver mais do que um ligado.
+  String _hubName(AppState app) => app.hubs.several ? app.profile?.label ?? '' : '';
 
   /// A conversa é de uma máquina que não é a que se está a ver.
   bool _elsewhere(Chat chat) {
@@ -107,11 +132,10 @@ class _ShellState extends State<Shell> {
   /// à frente, toca o som de notificação e avisa se a conversa não está à
   /// vista. A notificação do sistema (só com a app atrás) vem do hub
   /// (turn.watch); um hub sem isso, avisa-se daqui.
-  void _onTurnDone(Chat chat, bool ok) {
-    if (!mounted || !(_app?.settings.notify ?? false)) return;
-    final app = _app!;
+  void _onTurnDone(AppState app, Chat chat, bool ok) {
+    if (!mounted || !app.settings.notify) return;
     HapticFeedback.mediumImpact();
-    final away = _elsewhere(chat);
+    final away = app == _app && _elsewhere(chat);
     if (away) _turnDone[chat.machine] = DateTime.now();
     _ownDone[chat.key] = DateTime.now();
     final visible = _tab == 0 && _chat == chat;
@@ -119,7 +143,9 @@ class _ShellState extends State<Shell> {
       unawaited(app.device.sound().catchError((_) {}));
       if (visible) return;
     }
-    final name = !away ? '' : (chat.machine == hubMachine ? 'Hub' : app.machine(chat.machine)?.name ?? 'outra máquina');
+    final machine =
+        !away ? '' : (chat.machine == hubMachine ? 'Hub' : app.machine(chat.machine)?.name ?? 'outra máquina');
+    final name = [app == _app ? '' : _hubName(app), machine].where((s) => s.isNotEmpty).join(' · ');
     final where = name.isEmpty ? '' : ' ($name)';
     if (!app.hub.turnDone && !chat.isNew && !app.chats.foreground) {
       app.done.post(chat.key,
@@ -133,15 +159,14 @@ class _ShellState extends State<Shell> {
       ..showSnackBar(SnackBar(
         persist: false, // com um botão, o aviso ficaria até alguém o fechar
         content: Text(ok ? 'Pedido concluído em $title$where.' : 'O pedido em $title$where acabou com erro.'),
-        action: SnackBarAction(label: 'Abrir', onPressed: () => _openThere(chat)),
+        action: SnackBarAction(label: 'Abrir', onPressed: () => _openThere(app, chat)),
       ));
   }
 
   /// Um pedido acabou numa máquina que não está à vista (noutra empresa, por
   /// exemplo): avisa, com um botão para lá ir.
-  void _onMachineDone(Machine m) {
-    if (!mounted || !(_app?.settings.notify ?? false)) return;
-    final app = _app!;
+  void _onMachineDone(AppState app, Machine m) {
+    if (!mounted || !app.settings.notify) return;
     // Um hub com turn.watch diz que conversa foi: o aviso é o de _onDone.
     if (app.hub.turnDone) return;
     // Um pedido feito aqui já deu o seu aviso, com o nome da conversa.
@@ -155,7 +180,7 @@ class _ShellState extends State<Shell> {
         duration: const Duration(seconds: 8),
         persist: false,
         content: Text('Um pedido acabou em «${m.name}».$left'),
-        action: SnackBarAction(label: 'Ir', onPressed: () => _goTo(m)),
+        action: SnackBarAction(label: 'Ir', onPressed: () => _goTo(app, m)),
       ));
   }
 
@@ -164,9 +189,8 @@ class _ShellState extends State<Shell> {
   /// Com a app à frente: o som e, se a conversa for de outra máquina, um aviso
   /// com «Abrir». Um que acabou há muito (a app esteve fechada) fica só nas
   /// «Concluídas».
-  void _onDone(DoneTurn d, bool here) {
-    if (!mounted || !(_app?.settings.notify ?? false)) return;
-    final app = _app!;
+  void _onDone(AppState app, DoneTurn d, bool here) {
+    if (!mounted || !app.settings.notify) return;
     final ended = d.ended;
     if (ended != null && DateTime.now().difference(ended).inMinutes >= 5) return;
     final it = DoneItem.of(d);
@@ -183,7 +207,8 @@ class _ShellState extends State<Shell> {
     }
     if (told) return;
     unawaited(app.device.sound().catchError((_) {}));
-    final away = !here || (app.byMachine && d.machine.isNotEmpty && d.machine != app.machineId);
+    final away =
+        app != _app || !here || (app.byMachine && d.machine.isNotEmpty && d.machine != app.machineId);
     if (!away) return; // na máquina à vista: o ponto na lista e a conta chegam
     final title = d.title.isEmpty ? 'uma conversa' : '«${d.title}»';
     ScaffoldMessenger.maybeOf(context)
@@ -194,7 +219,7 @@ class _ShellState extends State<Shell> {
         content: Text(d.error
             ? 'O pedido em $title${where.isEmpty ? '' : ' ($where)'} acabou com erro.'
             : 'Pedido concluído em $title${where.isEmpty ? '' : ' ($where)'}.'),
-        action: SnackBarAction(label: 'Abrir', onPressed: () => _openDone(it)),
+        action: SnackBarAction(label: 'Abrir', onPressed: () => _openDone(app, it)),
       ));
   }
 
@@ -204,9 +229,20 @@ class _ShellState extends State<Shell> {
     _tryNotice();
   }
 
+  /// O hub da conversa de uma notificação, pelo que cada perfil guarda. null =
+  /// ainda não está ligado (a app está a abrir).
+  AppState? _noticeApp(String key) {
+    for (final p in _app!.settings.profiles) {
+      if (!p.done.containsKey(key) && !p.unseen.contains(key)) continue;
+      final a = _hubs!.of(p.id);
+      if (a != null || p.on == true) return a;
+    }
+    return _app;
+  }
+
   void _tryNotice() {
     final key = _notice;
-    final app = _app;
+    final app = key == null || _app == null ? null : _noticeApp(key);
     if (key == null || app == null || !mounted || !app.connected || app.hub.version.isEmpty) return;
     if (app.hub.machines && app.machines == null) return; // a lista das máquinas ainda não chegou
     _notice = null;
@@ -217,19 +253,22 @@ class _ShellState extends State<Shell> {
     final d = app.profile?.done[key];
     it ??= d == null ? null : DoneItem.of(d);
     if (it != null) {
-      unawaited(_openDone(it));
+      unawaited(_openDone(app, it));
     } else {
       final s = app.session(key);
-      if (s != null) unawaited(_openThere(app.chats.forSession(s)));
+      if (s != null) unawaited(_openThere(app, app.chats.forSession(s)));
     }
   }
 
   /// Abre a conversa de um cartão das «Concluídas»: se for de outra máquina (ou
   /// de outra instância), passa primeiro a vê-la, e a conversa abre-se lá.
-  Future<void> _openDone(DoneItem it) async {
-    final app = _app!;
+  Future<void> _openDone(AppState app, DoneItem it) async {
     final p = app.profile;
     if (p == null) return;
+    if (app != _hubs!.current) {
+      await _goHub(app, it.instance, it.machine, it.project, it.session);
+      return;
+    }
     if (it.instance == app.instance) {
       var s = app.session(it.session);
       if (s == null && app.project(it.project) != null) {
@@ -242,7 +281,7 @@ class _ShellState extends State<Shell> {
         showError(context, 'Esta conversa já não existe.');
         return;
       }
-      await _openThere(app.chats.forSession(s));
+      await _openThere(app, app.chats.forSession(s));
       return;
     }
     Machine? m;
@@ -264,15 +303,27 @@ class _ShellState extends State<Shell> {
     if (mounted && _tab != 0) setState(() => _tab = 0);
   }
 
+  /// Abre uma conversa de outro hub: a app passa para ele, e a moldura dele
+  /// abre-a.
+  Future<void> _goHub(AppState app, String instance, String machine, String project, String session) async {
+    try {
+      final ok = await _hubs!
+          .goConversation(app, instance: instance, machine: machine, project: project, session: session);
+      if (!ok && mounted) showError(context, 'A máquina desta conversa não está na lista de «${app.profile?.label}».');
+    } catch (e) {
+      if (mounted) showError(context, e);
+    }
+  }
+
   /// O painel das «Concluídas»: ao lado da barra lateral no tablet, uma folha
   /// de baixo no telemóvel.
   Future<void> _showDone() async {
     // O aviso em baixo diz o mesmo que um cartão: não fica por trás do painel.
     ScaffoldMessenger.maybeOf(context)?.hideCurrentSnackBar();
     Widget panel(BuildContext ctx) => DonePanel(
-          onOpen: (it) {
+          onOpen: (app, it) {
             Navigator.of(ctx).pop();
-            unawaited(_openDone(it));
+            unawaited(_openDone(app, it));
           },
           onClose: () => Navigator.of(ctx).pop(),
         );
@@ -317,10 +368,9 @@ class _ShellState extends State<Shell> {
   }
 
   /// Passa a ver uma máquina; a conversa que lá estava aberta reabre-se.
-  Future<void> _goTo(Machine m) async {
-    final app = _app!;
+  Future<void> _goTo(AppState app, Machine m) async {
     try {
-      await app.selectMachine(m);
+      await _hubs!.goMachine(app, m);
     } catch (e) {
       if (mounted) showError(context, e);
       return;
@@ -330,8 +380,11 @@ class _ShellState extends State<Shell> {
 
   /// Abre uma conversa que pode ser de outra máquina: passa primeiro a ver
   /// essa máquina (e o projeto da conversa), para a lista condizer.
-  Future<void> _openThere(Chat chat) async {
-    final app = _app!;
+  Future<void> _openThere(AppState app, Chat chat) async {
+    if (app != _hubs!.current) {
+      await _goHub(app, app.instance, chat.machine, chat.project, chat.key);
+      return;
+    }
     if (_elsewhere(chat)) {
       final m = app.machine(chat.machine);
       if (m != null || chat.machine == hubMachine) {
@@ -427,7 +480,7 @@ class _ShellState extends State<Shell> {
     const doneAt = 3;
     final rail = [
       ...dests.take(doneAt),
-      (Icons.check_circle_outline, Icons.check_circle, 'Concluídas', app.done.count, palette.ok as Color?),
+      (Icons.check_circle_outline, Icons.check_circle, 'Concluídas', app.hubs.apps.fold<int>(0, (n, a) => n + a.done.count), palette.ok as Color?),
       ...dests.skip(doneAt),
     ];
     final selected = _tab < doneAt ? _tab : _tab + 1;

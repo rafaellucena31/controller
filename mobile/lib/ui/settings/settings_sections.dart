@@ -11,6 +11,7 @@ import '../../state/app_state.dart';
 import '../../state/settings.dart';
 import '../common.dart';
 import '../memory/memory_auto_page.dart';
+import '../connect_screen.dart';
 import '../memory/memory_relay_page.dart';
 import 'link_log_page.dart';
 import '../theme.dart';
@@ -84,18 +85,6 @@ const _buttonSize = Size(44, 44);
 class LinkSection extends StatelessWidget {
   const LinkSection({super.key});
 
-  Future<void> _change(BuildContext context, AppState app) async {
-    final ok = await confirm(
-      context,
-      title: 'Mudar de ligação?',
-      message: 'A app volta ao ecrã de ligação. Os pedidos a correr deixam de ser acompanhados aqui, '
-          'mas continuam no hub: vês o resultado quando voltares a ligar.',
-      ok: 'Mudar',
-    );
-    // Sem núcleo a app volta sozinha ao ecrã de ligação.
-    if (ok) await app.close();
-  }
-
   @override
   Widget build(BuildContext context) => SettingsWatch(builder: (context, app, settings) {
         final p = Palette.of(context);
@@ -103,10 +92,15 @@ class LinkSection extends StatelessWidget {
         final link = app.link;
         final (text, kind) = linkStatusText(app);
         final dot = switch (kind) { 'on' => p.ok, 'wait' => p.warn, _ => p.muted };
-        // A religar, o botão é «Desligar»: serve para parar de tentar.
-        final active = link.connected || link.reconnecting;
 
         return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          const HubList(),
+          const SizedBox(height: 6),
+          const _Hint('O interruptor liga e desliga cada hub, sem mexer nos outros. Podes ter vários ligados: as '
+              '«Concluídas» e os avisos vêm de todos. Toca num hub ligado para passar a vê-lo.'),
+          const SizedBox(height: 18),
+          Text('Hub à vista', style: TextStyle(color: p.muted, fontSize: 12.5, fontWeight: FontWeight.w600)),
+          const SizedBox(height: 8),
           Row(children: [
             Container(width: 10, height: 10, decoration: BoxDecoration(color: dot, shape: BoxShape.circle)),
             const SizedBox(width: 8),
@@ -139,23 +133,20 @@ class LinkSection extends StatelessWidget {
           ],
           const SizedBox(height: 10),
           Wrap(spacing: 8, runSpacing: 8, children: [
-            if (active)
+            // Ligado, quem o desliga é o interruptor de cima; a religar, este
+            // botão para de tentar.
+            if (link.reconnecting)
               OutlinedButton(
                 style: OutlinedButton.styleFrom(minimumSize: _buttonSize),
                 onPressed: () => guard(context, app.disconnect),
                 child: const Text('Desligar'),
               )
-            else
+            else if (!link.connected)
               FilledButton(
                 style: FilledButton.styleFrom(minimumSize: _buttonSize),
                 onPressed: app.connecting || !app.started ? null : () => guard(context, () => app.connect()),
                 child: const Text('Ligar'),
               ),
-            OutlinedButton(
-              style: OutlinedButton.styleFrom(minimumSize: _buttonSize),
-              onPressed: () => _change(context, app),
-              child: const Text('Mudar de ligação'),
-            ),
             if (app.started)
               OutlinedButton(
                 style: OutlinedButton.styleFrom(minimumSize: _buttonSize),
@@ -168,7 +159,8 @@ class LinkSection extends StatelessWidget {
           SwitchListTile(
             contentPadding: EdgeInsets.zero,
             title: const Text('Ligar sozinho ao abrir'),
-            subtitle: const Text('Só se a password desta ligação estiver guardada no dispositivo.'),
+            subtitle: const Text('Volta a ligar os hubs que ficaram ligados, se a password deles estiver guardada '
+                'no dispositivo.'),
             value: settings.autoConnect,
             onChanged: (v) {
               settings.autoConnect = v;

@@ -103,7 +103,8 @@ void main() {
       expect(find.text('a do hub (sem código)'), findsOneWidget);
 
       expect(find.text('Ligado'), findsOneWidget);
-      expect(find.widgetWithText(OutlinedButton, 'Desligar'), findsOneWidget);
+      // Ligado, quem o desliga é o interruptor da lista dos hubs.
+      expect(find.widgetWithText(OutlinedButton, 'Desligar'), findsNothing);
       expect(find.text('Ligar'), findsNothing);
 
       // A ligação caiu e o núcleo tenta sozinho.
@@ -175,27 +176,16 @@ void main() {
     expect(find.text('Desligado'), findsOneWidget);
   });
 
-  testWidgets('mudar de ligação pede confirmação e fecha o núcleo', (tester) async {
+  testWidgets('sem núcleo, as Definições aguentam-se até a app trocar de ecrã', (tester) async {
     setSurface(tester, narrow);
     final hub = FakeHub();
     final (app, _) = await _app(tester, hub);
     await tester.pumpWidget(harness(app, const SettingsScreen()));
-
-    await tapOn(tester, find.text('Mudar de ligação'));
-    expect(find.text('Mudar de ligação?'), findsOneWidget);
-    expect(find.textContaining('continuam no hub'), findsOneWidget);
-    await tester.tap(find.text('Cancelar'));
-    await tester.pumpAndSettle();
-    expect(app.started, true);
-    expect(hub.closed, false);
-
-    await tapOn(tester, find.text('Mudar de ligação'));
-    await tester.tap(find.widgetWithText(FilledButton, 'Mudar'));
+    await app.close();
     await tester.pumpAndSettle();
     expect(app.started, false);
     expect(app.profile, isNull);
     expect(hub.closed, true);
-    // Até a app trocar de ecrã, as Definições aguentam-se sem perfil.
     expect(find.text('Sem ligação escolhida.'), findsOneWidget);
     expect(find.text('Desligado'), findsOneWidget);
   });

@@ -34,49 +34,56 @@ class _CompilotAppState extends State<CompilotApp> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    widget.state.dispose();
+    widget.state.hubs.dispose();
     super.dispose();
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     // Com a app atrás (ou o ecrã desligado), o que chega fica por ver.
-    widget.state.chats.foreground = state == AppLifecycleState.resumed;
-    if (state == AppLifecycleState.resumed) widget.state.onResume();
+    final hubs = widget.state.hubs;
+    hubs.foreground = state == AppLifecycleState.resumed;
+    if (state == AppLifecycleState.resumed) hubs.onResume();
   }
 
   @override
   Widget build(BuildContext context) {
-    final app = widget.state;
-    return AppScope(
-      state: app,
-      child: ListenableBuilder(
-        listenable: Listenable.merge([app, app.settings]),
-        builder: (context, _) => MaterialApp(
-          title: 'COMPILOT',
-          debugShowCheckedModeBanner: false,
-          // Barra de estado transparente, com os ícones a contrastar com o tema.
-          builder: (context, child) {
-            final dark = Theme.of(context).brightness == Brightness.dark;
-            return AnnotatedRegion<SystemUiOverlayStyle>(
-              value: (dark ? SystemUiOverlayStyle.light : SystemUiOverlayStyle.dark).copyWith(
-                statusBarColor: Colors.transparent,
-                systemNavigationBarColor: Colors.transparent,
-              ),
-              child: child!,
-            );
-          },
-          theme: buildTheme(Brightness.light),
-          darkTheme: buildTheme(Brightness.dark),
-          themeMode: switch (app.settings.theme) {
-            'light' => ThemeMode.light,
-            'dark' => ThemeMode.dark,
-            _ => ThemeMode.system,
-          },
-          // A chave muda com o perfil: ao trocar de ligação a navegação recomeça.
-          home: app.started || app.switching ? Shell(key: ValueKey(app.shellKey)) : const ConnectScreen(),
-        ),
-      ),
+    final hubs = widget.state.hubs;
+    return ListenableBuilder(
+      listenable: Listenable.merge([hubs, hubs.settings]),
+      builder: (context, _) {
+        // As vistas mostram um hub de cada vez: o que está à vista.
+        final app = hubs.current;
+        return AppScope(
+          state: app,
+          child: MaterialApp(
+            // Outro hub, outra navegação: as páginas abertas eram do anterior.
+            navigatorKey: GlobalObjectKey<NavigatorState>(app),
+            title: 'COMPILOT',
+            debugShowCheckedModeBanner: false,
+            // Barra de estado transparente, com os ícones a contrastar com o tema.
+            builder: (context, child) {
+              final dark = Theme.of(context).brightness == Brightness.dark;
+              return AnnotatedRegion<SystemUiOverlayStyle>(
+                value: (dark ? SystemUiOverlayStyle.light : SystemUiOverlayStyle.dark).copyWith(
+                  statusBarColor: Colors.transparent,
+                  systemNavigationBarColor: Colors.transparent,
+                ),
+                child: child!,
+              );
+            },
+            theme: buildTheme(Brightness.light),
+            darkTheme: buildTheme(Brightness.dark),
+            themeMode: switch (app.settings.theme) {
+              'light' => ThemeMode.light,
+              'dark' => ThemeMode.dark,
+              _ => ThemeMode.system,
+            },
+            // A chave muda com o perfil: ao trocar de ligação a navegação recomeça.
+            home: hubs.apps.contains(app) ? Shell(key: ValueKey(app.shellKey)) : const ConnectScreen(),
+          ),
+        );
+      },
     );
   }
 }

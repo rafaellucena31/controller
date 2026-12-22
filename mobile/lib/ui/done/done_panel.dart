@@ -1,5 +1,6 @@
 // A área «Concluídas»: um painel por cima da app, com um cartão por conversa
-// com resposta por ver (de todas as instâncias em que a app está). Cada cartão
+// com resposta por ver (de todas as instâncias em que a app está, em todos os
+// hubs ligados). Cada cartão
 // tem o princípio da resposta, a pergunta com que ela acaba, uma caixa para
 // continuar dali e «Abrir».
 //
@@ -23,12 +24,18 @@ import 'package:flutter/services.dart';
 import '../../api/models.dart';
 import '../../state/app_state.dart';
 import '../../state/done_store.dart';
+import '../../state/hubs.dart';
 import '../common.dart';
 import '../theme.dart';
 
 /// Onde está a conversa de um cartão: o nome da máquina, «Hub», ou '' se não
-/// se sabe.
-String doneWhere(AppState app, DoneItem it) {
+/// se sabe. Com vários hubs ligados, começa pelo nome do hub.
+String doneWhere(AppState app, DoneItem it) => [
+      if (app.hubs.several) app.profile?.label ?? '',
+      _machineName(app, it),
+    ].where((s) => s.isNotEmpty).join(' · ');
+
+String _machineName(AppState app, DoneItem it) {
   if (it.machine == hubMachine) return 'Hub';
   for (final m in app.machines ?? const <Machine>[]) {
     if (m.id == it.machine && m.instance == it.instance) return m.name;
@@ -37,15 +44,22 @@ String doneWhere(AppState app, DoneItem it) {
 }
 
 class DonePanel extends StatelessWidget {
-  final void Function(DoneItem item) onOpen;
+  final void Function(AppState app, DoneItem item) onOpen;
   final VoidCallback onClose;
   const DonePanel({super.key, required this.onOpen, required this.onClose});
 
   @override
   Widget build(BuildContext context) {
-    final app = AppScope.of(context);
+    final hubs = AppScope.of(context).hubs;
+    return ListenableBuilder(listenable: hubs, builder: (context, _) => _panel(context, hubs));
+  }
+
+  Widget _panel(BuildContext context, HubSet hubs) {
     final p = Palette.of(context);
-    final items = app.done.items;
+    final items = [
+      for (final a in hubs.apps)
+        for (final it in a.done.items) (a, it)
+    ]..sort((x, y) => (y.$2.ended ?? DateTime(0)).compareTo(x.$2.ended ?? DateTime(0)));
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       Container(
         color: p.panel,
@@ -58,7 +72,13 @@ class DonePanel extends StatelessWidget {
           ],
           const Spacer(),
           if (items.isNotEmpty)
-            TextButton(onPressed: app.done.seeAll, child: const Text('Marcar tudo como visto')),
+            TextButton(
+                onPressed: () {
+                  for (final a in hubs.apps) {
+                    a.done.seeAll();
+                  }
+                },
+                child: const Text('Marcar tudo como visto')),
           IconButton(tooltip: 'Fechar', icon: const Icon(Icons.close), onPressed: onClose),
         ]),
       ),
@@ -68,15 +88,20 @@ class DonePanel extends StatelessWidget {
             ? const EmptyState(
                 icon: Icons.check_circle_outline,
                 text: 'Nada por ver.\nQuando um pedido acabar numa conversa que não está à vista, '
-                    'de qualquer das empresas, aparece aqui.')
+                    'de qualquer das empresas e dos hubs ligados, aparece aqui.')
             : ListView.separated(
                 padding: const EdgeInsets.all(12),
                 itemCount: items.length,
                 separatorBuilder: (_, __) => const SizedBox(height: 10),
-                itemBuilder: (_, i) => DoneCard(
-                    key: ValueKey('${items[i].instance}|${items[i].session}'),
-                    item: items[i],
-                    onOpen: () => onOpen(items[i])),
+                itemBuilder: (_, i) {
+                  final (a, it) = items[i];
+                  // Cada cartão fala com o hub dele.
+                  return AppScope(
+                    key: ValueKey('${a.shellKey}|${it.instance}|${it.session}'),
+                    state: a,
+                    child: DoneCard(item: it, onOpen: () => onOpen(a, it)),
+                  );
+                },
               ),
       ),
     ]);

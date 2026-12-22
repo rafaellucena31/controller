@@ -48,6 +48,10 @@ type Config struct {
 	// máquina sem ferramentas (precisa de Instance). Vazio = não se apresenta.
 	MachineID   string `json:"machine_id"`
 	MachineName string `json:"machine_name"`
+
+	// Label distingue este núcleo no registo, que é um só para todos (a app
+	// pode estar ligada a vários hubs ao mesmo tempo). Vazio = sem etiqueta.
+	Label string `json:"label"`
 }
 
 // Core é um núcleo a correr: o WebSocket local e a ligação ao hub.
@@ -93,10 +97,14 @@ func Start(cfg Config) (*Core, error) {
 		t.Relay = relay.Options{URL: cfg.RelayURL, Room: room, Token: cfg.RelayToken, Pin: cfg.RelayPin}
 	}
 
+	prefix := ""
+	if cfg.Label != "" {
+		prefix = "[" + cfg.Label + "] "
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &agent.Server{
 		Target:          t,
-		Log:             log.New(io.MultiWriter(os.Stderr, logRing), "", log.LstdFlags),
+		Log:             log.New(io.MultiWriter(os.Stderr, logRing), prefix, log.LstdFlags|log.Lmsgprefix),
 		Ring:            logRing,
 		DefaultExecutor: "claude",
 	}
@@ -130,11 +138,12 @@ func (c *Core) Stop() {
 var logRing = &agent.LogRing{}
 
 // Abaixo: uma fachada de strings para a casca cgo. A app móvel chama apenas
-// StartJSON/StopJSON; há sempre no máximo um núcleo a correr.
+// StartJSON, StopJSON e StopAll. Há um núcleo por hub ligado, e cada um
+// conhece-se pelo token que StartJSON devolveu.
 
 var (
-	mu      sync.Mutex
-	current *Core
+	mu    sync.Mutex
+	cores = map[string]*Core{}
 )
 
 type startResult struct {
@@ -144,14 +153,8 @@ type startResult struct {
 }
 
 // StartJSON arranca o núcleo a partir de uma Config em JSON e devolve um JSON
-// com {"url","token"} ou {"error"}. Se já houver um núcleo, para-o primeiro.
+// com {"url","token"} ou {"error"}. Os que já estiverem a correr continuam.
 func StartJSON(configJSON string) string {
-	mu.Lock()
-	defer mu.Unlock()
-	if current != nil {
-		current.Stop()
-		current = nil
-	}
 	var cfg Config
 	if err := json.Unmarshal([]byte(configJSON), &cfg); err != nil {
 		return result(startResult{Error: "configuração ilegível: " + err.Error()})
@@ -160,17 +163,31 @@ func StartJSON(configJSON string) string {
 	if err != nil {
 		return result(startResult{Error: err.Error()})
 	}
-	current = c
+	mu.Lock()
+	cores[c.Token] = c
+	mu.Unlock()
 	return result(startResult{URL: c.URL, Token: c.Token})
 }
 
-// StopJSON para o núcleo a correr, se houver.
-func StopJSON() {
+// StopJSON para o núcleo com este token, se ainda correr. Os outros continuam.
+func StopJSON(token string) {
 	mu.Lock()
 	defer mu.Unlock()
-	if current != nil {
-		current.Stop()
-		current = nil
+	if c := cores[token]; c != nil {
+		c.Stop()
+		delete(cores, token)
+	}
+}
+
+// StopAll para todos os núcleos. A app chama-o ao arrancar: o sistema pode
+// recriar a interface sem matar o processo, e os núcleos da interface anterior
+// ficariam ligados ao hub sem ninguém do outro lado.
+func StopAll() {
+	mu.Lock()
+	defer mu.Unlock()
+	for token, c := range cores {
+		c.Stop()
+		delete(cores, token)
 	}
 }
 

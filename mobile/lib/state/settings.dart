@@ -106,6 +106,10 @@ class Profile {
   /// Guardar a password e o token no cofre do dispositivo.
   bool remember;
 
+  /// O utilizador quer este hub ligado (a app volta a ligá-lo ao abrir). null =
+  /// um perfil de antes de haver vários: vale o último usado.
+  bool? on;
+
   Profile({
     required this.id,
     this.name = '',
@@ -125,6 +129,7 @@ class Profile {
     Map<String, DoneTurn>? done,
     this.doneSince = '',
     this.remember = false,
+    this.on,
   })  : places = places ?? {},
         unseen = unseen ?? {},
         awaiting = awaiting ?? {},
@@ -163,6 +168,7 @@ class Profile {
         done: {for (final d in listOf(j['done'], DoneTurn.fromJson)) if (d.session.isNotEmpty) d.session: d},
         doneSince: str(j['done_since']),
         remember: j['remember'] == true,
+        on: j['on'] is bool ? j['on'] as bool : null,
       );
 
   Json toJson() => {
@@ -184,6 +190,7 @@ class Profile {
         if (done.isNotEmpty) 'done': [for (final d in done.values) d.toJson()],
         if (doneSince.isNotEmpty) 'done_since': doneSince,
         'remember': remember,
+        if (on != null) 'on': on,
       };
 
   /// Usa o relay (sozinho, ou como recurso da rede local).
@@ -285,10 +292,11 @@ class AppSettings extends ChangeNotifier {
 
   List<Profile> profiles = [];
 
-  /// O perfil usado da última vez, para o propor ao abrir.
+  /// O hub que esteve à vista da última vez, para abrir nele.
   String lastProfile = '';
 
-  /// Ligar sozinho ao abrir, se o último perfil tiver a password guardada.
+  /// Voltar a ligar ao abrir os hubs que ficaram ligados (os que têm a
+  /// password guardada).
   bool autoConnect = true;
 
   /// O id com que este dispositivo se apresenta ao hub (gerado uma vez) e o

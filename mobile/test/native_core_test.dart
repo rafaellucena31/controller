@@ -22,8 +22,13 @@ void main() {
     expect((st as Map)['connected'], false);
     // Sem ligação ao hub, um método do hub tem de falhar com erro claro.
     await expectLater(c.call('project.list'), throwsA(isA<AgentException>()));
+    // Um segundo núcleo (outro hub) não para o primeiro, nem ao parar.
+    final h2 = core.start({'relay': 'wss://outro.invalid:8443', 'password': 'teste', 'relay_token': 'x'});
+    expect(h2.token, isNot(h.token));
+    core.stop(h2.token);
+    expect((await c.call<dynamic>('link.status') as Map)['connected'], false);
     c.close();
-    core.stop();
+    core.stop(h.token);
   }, skip: skip);
 
   test('configuração inválida devolve o erro do núcleo', () {

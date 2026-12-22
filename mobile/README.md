@@ -194,6 +194,27 @@ app ── session.file ──► hub ── lê aqui (ficheiro do hub)
 - Precisa de um hub que o saiba fazer (`files.read`); com um anterior, tocar
   copia o caminho, como antes. O COMPILOT das máquinas não precisa de mudar.
 
+### Vários hubs ao mesmo tempo
+
+Em **Definições → Ligação** estão os hubs guardados, cada um com um interruptor.
+Podem ficar vários ligados; ligar ou desligar um não mexe nos outros.
+
+```
+app ─┬─ Casa   ligado, à vista    ← conversas, memória e coworking que se veem
+     ├─ Mac    ligado             ← os pedidos seguem, e os que acabam avisam
+     └─ Teste  desligado
+```
+
+- **Trocar de hub:** na barra das máquinas (por cima da lista de conversas), que
+  mostra as máquinas de todos os hubs ligados, ou tocando no hub nas Definições.
+  O botão ⇄ volta ao hub anterior, à conversa que lá estava aberta.
+- **De todos ao mesmo tempo:** as «Concluídas» (a conta, os cartões e as respostas
+  pelo cartão), as notificações e a área Remote. Memória, coworking e uso das
+  contas são do hub à vista.
+- **Ao abrir a app** voltam a ligar-se os que ficaram ligados e têm a password
+  guardada. O que se desligou à mão fica desligado.
+- Desligar um hub com pedidos a correr pede confirmação: eles continuam no hub.
+
 ### Quando a ligação cai
 
 ```

@@ -10,6 +10,9 @@ import 'package:url_launcher/url_launcher.dart';
 import '../state/app_state.dart';
 import 'theme.dart';
 
+/// O lugar das Definições nas áreas da moldura (ver shell.dart).
+const settingsTab = 4;
+
 /// Dá o [AppState] às vistas e reconstrói-as quando ele muda.
 class AppScope extends InheritedNotifier<AppState> {
   const AppScope({super.key, required AppState state, required super.child}) : super(notifier: state);

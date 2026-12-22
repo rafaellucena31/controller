@@ -1,9 +1,15 @@
-// O primeiro ecrã: as ligações guardadas (um perfil por hub/instância) e o
-// formulário para criar ou alterar uma. A password do link só fica no
-// dispositivo se o utilizador o pedir (cofre do sistema).
+// Os hubs guardados (um perfil por hub), cada um com o seu interruptor, e o
+// formulário para criar ou alterar um. Aparece em dois sítios: no primeiro
+// ecrã, enquanto nenhum está ligado, e nas Definições, para ligar e desligar
+// hubs com a app a andar. A password do link só fica no dispositivo se o
+// utilizador o pedir (cofre do sistema).
+
+import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/material.dart';
 
+import '../state/app_state.dart';
 import '../state/settings.dart';
 import 'common.dart';
 import 'theme.dart';
@@ -16,72 +22,18 @@ class ConnectScreen extends StatefulWidget {
 }
 
 class _ConnectScreenState extends State<ConnectScreen> {
-  /// O perfil em edição; null = a lista.
-  Profile? _editing;
-  String _busy = ''; // id do perfil a ligar
-  String _error = '';
-
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    final app = AppScope.read(context);
-    if (app.autoConnectTried) return;
-    app.autoConnectTried = true;
-    WidgetsBinding.instance.addPostFrameCallback((_) => _autoConnect());
-  }
-
-  /// Ao abrir a app: liga sozinho ao último perfil, se tiver a password guardada.
-  Future<void> _autoConnect() async {
-    final s = AppScope.read(context).settings;
-    if (!s.autoConnect) return;
-    final p = s.profile(s.lastProfile);
-    if (p == null || !p.remember) return;
-    final pw = await s.password(p.id);
-    if (pw.isEmpty || !mounted) return;
-    await _connect(p, password: pw, keep: true);
-  }
-
-  Future<void> _connect(Profile p, {String? password, String? token, bool keep = false}) async {
-    final app = AppScope.read(context);
-    final s = app.settings;
-    var pw = password ?? await s.password(p.id);
-    if (pw.isEmpty) {
-      if (!mounted) return;
-      pw = await promptText(context, title: 'Password do link', label: p.label, ok: 'Ligar', obscure: true) ?? '';
-      if (pw.isEmpty) return;
-    }
-    final tok = token ?? await s.relayToken(p.id);
-    if (!mounted) return;
-    setState(() {
-      _busy = p.id;
-      _error = '';
-    });
-    try {
-      await app.open(p, password: pw, relayToken: tok, keep: keep);
-    } catch (e) {
-      if (mounted) setState(() => _error = errorText(e));
-    } finally {
-      if (mounted) setState(() => _busy = '');
-    }
-  }
-
-  Future<void> _delete(Profile p) async {
-    final ok = await confirm(context,
-        title: 'Apagar a ligação «${p.label}»?',
-        message: 'Só apaga o que está guardado neste dispositivo. O hub fica como está.',
-        ok: 'Apagar',
-        danger: true);
-    if (!ok || !mounted) return;
-    await AppScope.read(context).settings.removeProfile(p.id);
+    // Uma vez por arranque da app: quem desliga o último hub quer escolher,
+    // não ser religado.
+    final hubs = AppScope.read(context).hubs;
+    WidgetsBinding.instance.addPostFrameCallback((_) => unawaited(hubs.autoConnect()));
   }
 
   @override
   Widget build(BuildContext context) {
-    final app = AppScope.of(context);
     final p = Palette.of(context);
-    final profiles = app.settings.profiles;
-    final editing = _editing ?? (profiles.isEmpty ? Profile.create() : null);
-
     return Scaffold(
       body: SafeArea(
         child: Center(
@@ -104,82 +56,219 @@ class _ConnectScreenState extends State<ConnectScreen> {
                   ]),
                 ]),
                 const SizedBox(height: 20),
-                if (_error.isNotEmpty) Banner2(_error),
-                if (editing != null)
-                  _ProfileForm(
-                    key: ValueKey(editing.id),
-                    profile: editing,
-                    isNew: app.settings.profile(editing.id) == null,
-                    busy: _busy == editing.id,
-                    onCancel: profiles.isEmpty ? null : () => setState(() => _editing = null),
-                    onSubmit: (prof, pw, tok) async {
-                      // Ao alterar, o token em branco quer dizer «manter o
-                      // guardado» (é o que o campo diz), não «apagar».
-                      final keepToken = tok.isEmpty && app.settings.profile(prof.id) != null;
-                      await app.settings.putProfile(prof, password: pw, relayToken: keepToken ? null : tok);
-                      if (!mounted) return;
-                      setState(() => _editing = null);
-                      if (pw.isNotEmpty) await _connect(prof, password: pw, token: keepToken ? null : tok);
-                    },
-                  )
-                else ...[
-                  for (final prof in profiles)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 10),
-                      child: Card(
-                        child: ListTile(
-                          dense: false,
-                          contentPadding: const EdgeInsets.fromLTRB(16, 6, 6, 6),
-                          leading: Icon(
-                              switch (prof.mode) {
-                                'direct' => Icons.lan_outlined,
-                                'auto' => Icons.swap_horiz,
-                                _ => Icons.cloud_outlined,
-                              },
-                              color: p.accent),
-                          title: Text(prof.label, maxLines: 1, overflow: TextOverflow.ellipsis),
-                          subtitle: Text(
-                            [
-                              switch (prof.mode) {
-                                'direct' => 'rede local',
-                                'auto' => 'rede local, senão relay',
-                                _ => 'relay',
-                              },
-                              if (prof.name.trim().isNotEmpty) prof.target,
-                              if (prof.instance.isNotEmpty) 'instância ${prof.instance}',
-                            ].join(' · '),
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(color: p.muted, fontSize: 12),
-                          ),
-                          trailing: _busy == prof.id
-                              ? const Padding(
-                                  padding: EdgeInsets.all(12),
-                                  child: SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2)))
-                              : PopupMenuButton<String>(
-                                  tooltip: 'Opções',
-                                  onSelected: (v) => v == 'edit' ? setState(() => _editing = prof) : _delete(prof),
-                                  itemBuilder: (_) => const [
-                                    PopupMenuItem(value: 'edit', child: Text('Alterar')),
-                                    PopupMenuItem(value: 'delete', child: Text('Apagar')),
-                                  ],
-                                ),
-                          onTap: _busy.isNotEmpty ? null : () => _connect(prof),
-                        ),
-                      ),
-                    ),
-                  const SizedBox(height: 6),
-                  OutlinedButton.icon(
-                    onPressed: () => setState(() => _editing = Profile.create()),
-                    icon: const Icon(Icons.add),
-                    label: const Text('Nova ligação'),
-                  ),
-                ],
+                const HubList(formWhenEmpty: true),
               ],
             ),
           ),
         ),
       ),
+    );
+  }
+}
+
+/// Como está um hub guardado, por palavras, e a cor do ponto dele.
+(String, Color) hubStatus(AppState? a, {required bool trying, required Palette palette}) {
+  if (trying) return ('a ligar…', palette.warn);
+  if (a == null) return ('desligado', palette.muted);
+  if (a.connected) return ('ligado', palette.ok);
+  if (a.connecting || a.switching) return ('a ligar…', palette.warn);
+  if (a.link.reconnecting) return ('sem ligação, a tentar', palette.warn);
+  return ('sem ligação', palette.muted);
+}
+
+/// A lista dos hubs guardados. O interruptor liga ou desliga cada um, sem mexer
+/// nos outros; tocar num hub ligado passa a vê-lo.
+class HubList extends StatefulWidget {
+  /// Sem nenhum hub guardado mostra logo o formulário.
+  final bool formWhenEmpty;
+  const HubList({super.key, this.formWhenEmpty = false});
+
+  @override
+  State<HubList> createState() => _HubListState();
+}
+
+class _HubListState extends State<HubList> {
+  /// O perfil em edição; null = a lista.
+  Profile? _editing;
+  String _before = '';
+  String _error = '';
+
+  /// O que muda a ligação, para saber se vale a pena recomeçá-la.
+  static String _route(Profile p) => jsonEncode([p.coreConfig(password: '', instance: ''), p.instance]);
+
+  void _edit(Profile p) => setState(() {
+        _editing = p;
+        _before = _route(p);
+        _error = '';
+      });
+
+  Future<void> _connect(Profile p, {String? password, String? token}) async {
+    final app = AppScope.read(context);
+    final s = app.settings;
+    var pw = password ?? await s.password(p.id);
+    if (pw.isEmpty) {
+      if (!mounted) return;
+      pw = await promptText(context, title: 'Password do link', label: p.label, ok: 'Ligar', obscure: true) ?? '';
+      if (pw.isEmpty) return;
+    }
+    final tok = token ?? await s.relayToken(p.id);
+    if (!mounted) return;
+    setState(() => _error = '');
+    try {
+      await app.hubs.connect(p, password: pw, relayToken: tok);
+    } catch (e) {
+      if (mounted) setState(() => _error = '${p.label}: ${errorText(e)}');
+    }
+  }
+
+  /// Devolve falso se o utilizador preferiu deixá-lo ligado.
+  Future<bool> _disconnect(Profile p) async {
+    final hubs = AppScope.read(context).hubs;
+    final a = hubs.of(p.id);
+    if (a != null && a.chats.anyActive) {
+      final ok = await confirm(context,
+          title: 'Desligar «${p.label}»?',
+          message: 'Há pedidos a correr nele. Deixam de ser acompanhados aqui, mas continuam no hub: vês o resultado '
+              'quando o voltares a ligar. O que estiver na fila, à espera de vez, perde-se.',
+          ok: 'Desligar');
+      if (!ok) return false;
+    }
+    // Desligar o que está à vista passa a app para outro: fica-se nesta lista.
+    if (a != null && a == hubs.current && hubs.several) hubs.nextTab = settingsTab;
+    await hubs.disconnect(p);
+    return true;
+  }
+
+  Future<void> _delete(Profile p) async {
+    final settings = AppScope.read(context).settings;
+    final ok = await confirm(context,
+        title: 'Apagar a ligação «${p.label}»?',
+        message: 'Só apaga o que está guardado neste dispositivo. O hub fica como está.',
+        ok: 'Apagar',
+        danger: true);
+    if (!ok || !mounted || !await _disconnect(p)) return;
+    await settings.removeProfile(p.id);
+  }
+
+  Future<void> _submit(Profile prof, String pw, String tok) async {
+    final app = AppScope.read(context);
+    // Ao alterar, o token em branco quer dizer «manter o guardado» (é o que o
+    // campo diz), não «apagar».
+    final keepToken = tok.isEmpty && app.settings.profile(prof.id) != null;
+    final changed = _route(prof) != _before || pw.isNotEmpty || tok.isNotEmpty;
+    await app.settings.putProfile(prof, password: pw, relayToken: keepToken ? null : tok);
+    if (!mounted) return;
+    setState(() => _editing = null);
+    final on = app.hubs.of(prof.id);
+    if (on != null) {
+      if (!changed) return;
+      try {
+        await on.restart(password: pw, relayToken: tok);
+      } catch (e) {
+        if (mounted) setState(() => _error = '${prof.label}: ${errorText(e)}');
+      }
+      return;
+    }
+    if (pw.isNotEmpty) await _connect(prof, password: pw, token: keepToken ? null : tok);
+  }
+
+  Widget _row(BuildContext context, AppState app, Profile prof) {
+    final p = Palette.of(context);
+    final hubs = app.hubs;
+    final a = hubs.of(prof.id);
+    final trying = hubs.isTrying(prof.id);
+    final here = a != null && a == hubs.current;
+    final (status, color) = hubStatus(a, trying: trying, palette: p);
+    final done = a == null || here ? 0 : a.done.count;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Material(
+        color: here ? Color.alphaBlend(p.accent.withValues(alpha: 0.10), p.panel) : p.panel,
+        shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(12), side: BorderSide(color: here ? p.accent : p.line)),
+        clipBehavior: Clip.antiAlias,
+        child: ListTile(
+          contentPadding: const EdgeInsets.fromLTRB(16, 6, 4, 6),
+          leading: Container(width: 12, height: 12, decoration: BoxDecoration(color: color, shape: BoxShape.circle)),
+          minLeadingWidth: 12,
+          title: Row(children: [
+            Flexible(child: Text(prof.label, maxLines: 1, overflow: TextOverflow.ellipsis)),
+            if (done > 0) ...[
+              const SizedBox(width: 8),
+              Badge(label: Text('$done'), backgroundColor: p.ok, textColor: Colors.white),
+            ],
+          ]),
+          subtitle: Text(
+            [
+              here && hubs.several ? '$status, à vista' : status,
+              switch (prof.mode) {
+                'direct' => 'rede local',
+                'auto' => 'rede local, senão relay',
+                _ => 'relay',
+              },
+              if (prof.name.trim().isNotEmpty) prof.target,
+              if (prof.instance.isNotEmpty) 'instância ${prof.instance}',
+            ].join(' · '),
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(color: p.muted, fontSize: 12),
+          ),
+          trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+            if (trying)
+              const Padding(
+                  padding: EdgeInsets.all(12),
+                  child: SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2)))
+            else
+              Tooltip(
+                message: a == null ? 'Ligar «${prof.label}»' : 'Desligar «${prof.label}»',
+                child: Switch(value: a != null, onChanged: (v) => v ? _connect(prof) : _disconnect(prof)),
+              ),
+            PopupMenuButton<String>(
+              tooltip: 'Opções',
+              onSelected: (v) => v == 'edit' ? _edit(prof) : _delete(prof),
+              itemBuilder: (_) => const [
+                PopupMenuItem(value: 'edit', child: Text('Alterar')),
+                PopupMenuItem(value: 'delete', child: Text('Apagar')),
+              ],
+            ),
+          ]),
+          onTap: trying || here ? null : () => a == null ? _connect(prof) : hubs.select(a),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final app = AppScope.of(context);
+    return ListenableBuilder(
+      listenable: Listenable.merge([app.hubs, app.settings]),
+      builder: (context, _) {
+        final profiles = app.settings.profiles;
+        final only = profiles.isEmpty && widget.formWhenEmpty;
+        final editing = _editing ??= only ? Profile.create() : null;
+        return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          if (_error.isNotEmpty) Banner2(_error),
+          if (editing != null)
+            _ProfileForm(
+              key: ValueKey(editing.id),
+              profile: editing,
+              isNew: app.settings.profile(editing.id) == null,
+              busy: app.hubs.isTrying(editing.id),
+              onCancel: only ? null : () => setState(() => _editing = null),
+              onSubmit: _submit,
+            )
+          else ...[
+            for (final prof in profiles) _row(context, app, prof),
+            const SizedBox(height: 6),
+            OutlinedButton.icon(
+              onPressed: () => _edit(Profile.create()),
+              icon: const Icon(Icons.add),
+              label: const Text('Nova ligação'),
+            ),
+          ],
+        ]);
+      },
     );
   }
 }

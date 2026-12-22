@@ -18,7 +18,7 @@ void main() {
     final c = await AgentClient.connect(h.url, h.token);
     addTearDown(() {
       c.close();
-      core.stop();
+      core.stop(h.token);
     });
 
     final st = await c.call<dynamic>('link.connect') as Map;

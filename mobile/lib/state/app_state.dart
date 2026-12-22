@@ -1,6 +1,7 @@
 // O estado da app: a ligação ao hub, o que ele tem (projetos, conversas,
 // Codex, memória, links de coworking) e as conversas abertas. As vistas ouvem
-// este objeto; o motor dos pedidos está em chat_store.dart.
+// este objeto; o motor dos pedidos está em chat_store.dart. É o estado de um
+// hub: com vários ligados há um destes por cada (ver hubs.dart).
 
 import 'dart:async';
 
@@ -14,25 +15,27 @@ import '../core/core_session.dart';
 import 'chat_store.dart';
 import '../core/device.dart';
 import 'done_store.dart';
+import 'hubs.dart';
 import 'settings.dart';
 
 class AppState extends ChangeNotifier {
   final AppSettings settings;
-  final CoreStarter _startCore;
+
+  /// Os hubs ligados, de que este é um.
+  late final HubSet hubs;
 
   /// O sistema do aparelho: avisa das mudanças de rede e abre ficheiros
   /// noutra app. Sem ele (testes, sistemas sem canal) nada disso acontece.
-  final Device device;
+  Device get device => hubs.device;
 
-  AppState({required this.settings, CoreStarter? startCore, Device? device})
-      : _startCore = startCore ?? NativeCoreSession.start,
-        device = device ?? NoDevice() {
+  /// Sem [hubs], é o primeiro: cria o conjunto, com este aparelho e este
+  /// arranque do núcleo, que os seguintes usam também.
+  AppState({required this.settings, CoreStarter? startCore, Device? device, HubSet? hubs}) {
     chats = ChatStore(this);
     done = DoneStore(this);
-    fullScreen = FullScreen(this.device)..setting = settings.fullScreen;
-    // Outro Wi-Fi, dados móveis, a rede voltou: não se espera pelo próximo
-    // ping para saber se a ligação ao hub ainda serve.
-    this.device.onNetwork = () => unawaited(checkLink());
+    this.hubs = hubs ??
+        HubSet(this,
+            settings: settings, startCore: startCore ?? NativeCoreSession.start, device: device ?? NoDevice());
   }
 
   late final ChatStore chats;
@@ -41,7 +44,7 @@ class AppState extends ChangeNotifier {
   late final DoneStore done;
 
   /// O ecrã inteiro: a opção das Definições e as páginas que o pedem.
-  late final FullScreen fullScreen;
+  FullScreen get fullScreen => hubs.fullScreen;
 
   /// As imagens das conversas já descarregadas do hub.
   final images = ChatImages();
@@ -109,10 +112,6 @@ class AppState extends ChangeNotifier {
   /// Os pedidos a correr vistos da última vez em cada máquina. Fica de uma
   /// instância para a outra: é ao trocar que mais interessa.
   final Map<String, int> _busy = {};
-
-  /// O ecrã de ligação já tentou ligar sozinho. É uma vez por arranque da app:
-  /// quem volta a esse ecrã («Mudar de ligação») quer escolher, não ser religado.
-  bool autoConnectTried = false;
 
   String _password = '';
   String _relayToken = '';
@@ -339,10 +338,16 @@ class AppState extends ChangeNotifier {
   /// Com [keep] falso (a primeira vez de um perfil), uma falha ao ligar é
   /// lançada e o núcleo para: assim uma password errada aparece logo, em vez
   /// de a app ficar a tentar para sempre.
-  Future<void> open(Profile p, {required String password, String relayToken = '', bool keep = true}) async {
+  ///
+  /// [onStarted] é chamado com o núcleo de pé, antes de tentar ligar.
+  Future<void> open(Profile p,
+      {required String password, String relayToken = '', bool keep = true, void Function()? onStarted}) async {
     await close();
-    final core = await _startCore(p.coreConfig(
-        password: password, relayToken: relayToken, deviceId: settings.deviceId, deviceName: settings.deviceLabel));
+    final config = p.coreConfig(
+        password: password, relayToken: relayToken, deviceId: settings.deviceId, deviceName: settings.deviceLabel);
+    // O registo do núcleo é um só: com vários hubs, cada linha diz de qual é.
+    if (settings.profiles.length > 1) config['label'] = p.label;
+    final core = await hubs.startCore(config);
     _core = core;
     api = HubApi(core.rpc);
     profile = p;
@@ -361,8 +366,9 @@ class AppState extends ChangeNotifier {
     shellKey = p.id;
     core.onEvent = _onEvent;
     core.onClose = _onCoreClosed;
-    settings.lastProfile = p.id;
+    if (hubs.current == this) settings.lastProfile = p.id;
     unawaited(settings.save());
+    onStarted?.call();
     notifyListeners();
     if (settings.sessionPrefix.isNotEmpty) {
       unawaited(api!.setPrefix(settings.sessionPrefix).catchError((_) {}));
@@ -373,6 +379,37 @@ class AppState extends ChangeNotifier {
       if (!keep) await close();
       rethrow;
     }
+  }
+
+  /// Recomeça a ligação do perfil aberto com outros dados (mudou-se o endereço
+  /// ou a password). A moldura fica. Em branco, valem os que estavam.
+  Future<void> restart({String password = '', String relayToken = ''}) async {
+    final p = profile;
+    if (p == null || switching) return;
+    final pw = password.isEmpty ? _password : password;
+    final tok = relayToken.isEmpty ? _relayToken : relayToken;
+    final place = p.places[Profile.placeKey(_instance, machineId)] ?? const Place();
+    reopen = place.session;
+    _reopenProject = place.project;
+    switching = true;
+    notifyListeners();
+    try {
+      await open(p, password: pw, relayToken: tok);
+    } finally {
+      switching = false;
+      notifyListeners();
+    }
+  }
+
+  /// Este hub passou a ser o que está à vista: volta-se à conversa que estava
+  /// aberta nele.
+  void backInView() {
+    if (reopen == null) {
+      final last = profile?.places[Profile.placeKey(_instance, machineId)]?.session ?? '';
+      if (last.isNotEmpty) reopen = last;
+    }
+    _checkReopen();
+    unawaited(refreshSessions(currentProject, quiet: true));
   }
 
   /// A app voltou a primeiro plano: o sistema pode ter cortado a rede
@@ -480,8 +517,11 @@ class AppState extends ChangeNotifier {
 
   void _onCoreClosed() {
     // O WebSocket local fechou sem ser pedido: o núcleo morreu.
-    if (_core == null) return;
+    final core = _core;
+    if (core == null) return;
+    _pollTimer?.cancel();
     _core = null;
+    core.close(); // o núcleo nativo é um por hub: este já não serve
     api = null;
     profile = null;
     link = const LinkStatus();
@@ -576,7 +616,11 @@ class AppState extends ChangeNotifier {
     unawaited(refreshMemoryInfo());
     unawaited(_watchCowork(a, epoch));
 
-    await refreshProjects();
+    try {
+      await refreshProjects();
+    } catch (_) {
+      return; // a ligação caiu, ou o hub foi desligado: a próxima volta a pedir
+    }
     if (stale()) return;
     chats.onLinkUp();
     _pollTimer?.cancel();
@@ -752,11 +796,21 @@ class AppState extends ChangeNotifier {
 
   void touch() => notifyListeners();
 
+  bool _disposed = false;
+
+  /// Uma resposta que chegue depois de a app fechar já não tem quem a ouça.
+  @override
+  void notifyListeners() {
+    if (!_disposed) super.notifyListeners();
+  }
+
   @override
   void dispose() {
+    _disposed = true;
     _pollTimer?.cancel();
     _core?.close();
     _core = null;
+    api = null;
     super.dispose();
   }
 }

@@ -345,6 +345,9 @@ class ChatStore {
         .toList();
   }
 
+  /// Há pedidos a correr ou à espera nas conversas abertas na app.
+  bool get anyActive => _chats.values.any((c) => c.active);
+
   void reset() {
     _gen++;
     _chats.clear();

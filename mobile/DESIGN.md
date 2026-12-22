@@ -27,7 +27,7 @@ Flutter (Dart)                        núcleo Go (nativo, na mesma app)        h
 │ api/     métodos     │             │   hub (internal/agent)       │         │      │
 │ core/    AgentClient │             └──────────────────────────────┘         └──────┘
 └──────────────────────┘
-        │ dart:ffi (CoreStart / CoreStop)
+        │ dart:ffi (CoreStart / CoreStop), um núcleo por hub
         ▼
   libcontrollermobile (cmd/controller-mobile → internal/mobilecore)
 ```
@@ -342,6 +342,31 @@ de casa deixam de se perder 3 s em cada tentativa. Uma password recusada na
 rede local não é repetida pelo relay, para não contar duas vezes para o
 bloqueio do hub. `link.status.route` diz por onde ficou.
 
+## Vários hubs ligados
+
+```
+HubSet (state/hubs.dart) ─┬─ AppState «Casa» ─ núcleo 1 ─ hub   ◀── current (AppScope)
+                          └─ AppState «Mac»  ─ núcleo 2 ─ hub
+```
+
+- **Um `AppState` por hub**, inteiro e vivo mesmo sem estar à vista. As vistas
+  continuam a ler um só, pelo `AppScope`: o `HubSet.current`. Só três juntam os de
+  todos: as «Concluídas», a folha das máquinas e a área Remote.
+- **Um núcleo Go por hub.** `CoreStart` deixou de parar o anterior; `CoreStop`
+  recebe o token do que é para parar. `CoreStopAll` corre no arranque, porque o
+  Android pode recriar a app sem matar o processo. No registo, que é um só, cada
+  linha leva o nome do hub.
+- **Trocar de hub recria a navegação** (`navigatorKey` por `AppState`): uma página
+  aberta era do hub anterior. A conversa volta pelo `reopen`, como ao trocar de
+  máquina.
+- **Os avisos passam pelo `HubSet`** (`onDone`, `onTurnDone`, `onMachineDone`), e
+  é a moldura à vista que trata dos de todos.
+- **`Profile.on`** é a vontade do utilizador, não o estado da ligação: um hub que
+  não responde continua «ligado», a tentar. `null` = perfil de antes disto, e aí
+  só o último usado se liga sozinho.
+- **A primeira ligação** (`keep: false`) mostra o erro e deixa o hub desligado,
+  sem tapar os outros.
+
 ## Quedas de ligação
 
 ```
@@ -417,7 +442,7 @@ O núcleo corre sem ferramentas (`tools.New(nil, nil)`), como o `--serve` sem
 |---|---|
 | `internal/mobilecore/core.go` | O núcleo em Go puro: `Start(Config)` abre o WebSocket local. Testado no host. |
 | `internal/mobilecore/devclaude/` | Um Claude Code de faz-de-conta, para o hub de desenvolvimento. |
-| `cmd/controller-mobile/` | A casca cgo: `CoreStart`, `CoreStop`, `CoreFree`. Só entra com `android`, `ios` ou a etiqueta `corelib`. |
+| `cmd/controller-mobile/` | A casca cgo: `CoreStart`, `CoreStop`, `CoreStopAll`, `CoreFree`. Só entra com `android`, `ios` ou a etiqueta `corelib`. |
 | `scripts/build-mobile-core.ps1` | Compila a biblioteca: `.so` por ABI (NDK) e a DLL do Windows (llvm-mingw). |
 | `scripts/mobile-dev-hub.ps1` | Arranca um hub isolado em `127.0.0.1:5611` com o Claude de faz-de-conta; com `-Relay`, também um relay de teste. |
 | `internal/hub/machines.go` | As máquinas no hub: presença, lista, bilhetes e as ferramentas de um pedido «a partir de» uma máquina. |

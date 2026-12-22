@@ -35,10 +35,9 @@ class _RemoteScreenState extends State<RemoteScreen> {
   /// A máquina que se está a abrir (a app está a passar para a instância dela).
   String _opening = '';
 
-  Future<void> _open(Machine m) async {
-    final app = AppScope.read(context);
+  Future<void> _open(AppState app, Machine m) async {
     if (m.instance != app.instance) {
-      setState(() => _opening = _key(m));
+      setState(() => _opening = _key(app, m));
       try {
         await app.selectMachine(m);
         // Quem veio abrir o ecrã não quer a conversa que lá estava aberta por cima dele.
@@ -52,21 +51,29 @@ class _RemoteScreenState extends State<RemoteScreen> {
       if (!mounted) return;
     }
     // O que a máquina recusar aparece na página, com «Tentar outra vez».
-    await openScreen(context, m);
+    await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => ScreenPage(app: app, machine: m)));
   }
 
-  static String _key(Machine m) => '${m.instance}|${m.id}';
+  static String _key(AppState app, Machine m) => '${app.shellKey}|${m.instance}|${m.id}';
 
   @override
   Widget build(BuildContext context) {
     final app = AppScope.of(context);
     final p = Palette.of(context);
-    final desktops = app.desktops;
+    return ListenableBuilder(listenable: app.hubs, builder: (context, _) => _page(context, app, p));
+  }
+
+  Widget _page(BuildContext context, AppState app, Palette p) {
+    final several = app.hubs.several;
+    // Com vários hubs ligados, as máquinas de todos: abrir um ecrã não obriga a
+    // passar para o hub dele.
+    final hubs = several ? app.hubs.apps : [app];
+    final desktops = [for (final a in hubs) ...a.desktops];
 
     final Widget body;
     if (!app.connected && desktops.isEmpty) {
       body = const EmptyState(icon: Icons.cloud_off_outlined, text: 'Sem ligação ao hub.');
-    } else if (!app.hub.machines) {
+    } else if (desktops.isEmpty && !app.hub.machines) {
       body = const EmptyState(icon: Icons.desktop_windows_outlined, text: 'Este hub não tem lista de máquinas.');
     } else if (desktops.isEmpty) {
       body = const EmptyState(
@@ -78,17 +85,23 @@ class _RemoteScreenState extends State<RemoteScreen> {
       body = ListView(
         padding: const EdgeInsets.fromLTRB(12, 0, 12, 24),
         children: [
-          for (final m in desktops)
-            Padding(
-              padding: const EdgeInsets.only(bottom: 10),
-              child: _RemoteTile(
-                key: ValueKey(_key(m)),
-                machine: m,
-                opening: _opening == _key(m),
-                // Uma abertura de cada vez: a troca de instância mexe na ligação toda.
-                onOpen: app.switching ? null : () => _open(m),
+          for (final a in hubs) ...[
+            if (several && a.desktops.isNotEmpty) SectionTitle(a.profile?.label ?? ''),
+            for (final m in a.desktops)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 10),
+                child: AppScope(
+                  key: ValueKey(_key(a, m)),
+                  state: a,
+                  child: _RemoteTile(
+                    machine: m,
+                    opening: _opening == _key(a, m),
+                    // Uma abertura de cada vez: a troca de instância mexe na ligação toda.
+                    onOpen: a.switching ? null : () => _open(a, m),
+                  ),
+                ),
               ),
-            ),
+          ],
         ],
       );
     }
@@ -118,7 +131,7 @@ class _RemoteTile extends StatelessWidget {
   final Machine machine;
   final bool opening;
   final VoidCallback? onOpen;
-  const _RemoteTile({super.key, required this.machine, required this.opening, required this.onOpen});
+  const _RemoteTile({required this.machine, required this.opening, required this.onOpen});
 
   @override
   Widget build(BuildContext context) {

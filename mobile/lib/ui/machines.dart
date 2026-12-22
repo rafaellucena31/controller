@@ -8,6 +8,9 @@
 //   │ ○ WS WSPTLWLB4M2W273     │    <- outra instância: a ligação muda
 //   │ ▣ Hub                    │    <- conversas que não são de máquina nenhuma
 //   └──────────────────────────┘
+//
+// Com vários hubs ligados a barra diz também o hub, e a folha tem as máquinas
+// de cada um: escolher uma de outro hub passa a app para ele.
 
 import 'package:flutter/material.dart';
 
@@ -56,11 +59,21 @@ class MachineSwitchBack extends StatelessWidget {
   Widget build(BuildContext context) {
     final app = AppScope.of(context);
     final p = Palette.of(context);
-    final prev = app.previousMachine;
-    if (prev == null || app.switching || !app.hub.machines) return const SizedBox.shrink();
-    final busy = machineBusyText(prev);
-    final tip = 'Voltar a ${prev.name}${busy.isEmpty ? '' : ' ($busy)'}';
+    // Vindo de outro hub, volta-se a ele; senão, à máquina anterior deste.
+    final hub = app.hubs.back;
+    final prev = hub == null ? app.previousMachine : hub.currentMachine;
+    if (app.switching || (hub == null && (prev == null || !app.hub.machines))) return const SizedBox.shrink();
+    final busy = prev == null ? '' : machineBusyText(prev);
+    final name = [
+      if (hub != null) hub.profile?.label ?? '',
+      if (prev != null) prev.name,
+    ].where((s) => s.isNotEmpty).join(' · ');
+    final tip = 'Voltar a $name${busy.isEmpty ? '' : ' ($busy)'}';
     Future<void> go() async {
+      if (hub != null) {
+        app.hubs.select(hub);
+        return;
+      }
       try {
         await app.selectMachine(prev);
       } catch (_) {
@@ -89,7 +102,7 @@ class MachineSwitchBack extends StatelessWidget {
       child: TextButton.icon(
         onPressed: go,
         icon: icon,
-        label: Text(prev.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+        label: Text(name, maxLines: 1, overflow: TextOverflow.ellipsis),
         style: TextButton.styleFrom(
           foregroundColor: p.muted,
           textStyle: Theme.of(context).textTheme.bodySmall?.copyWith(fontSize: 12.5),
@@ -131,19 +144,25 @@ class MachineBar extends StatelessWidget {
   Widget build(BuildContext context) {
     final app = AppScope.of(context);
     final p = Palette.of(context);
-    if (!app.hub.machines || app.machines == null) return const SizedBox.shrink();
+    final several = app.hubs.several;
+    final known = app.hub.machines && app.machines != null;
+    if (!known && !several) return const SizedBox.shrink();
     final m = app.currentMachine;
-    final back = app.previousMachine != null && !app.switching;
+    final back = (app.hubs.back != null || app.previousMachine != null) && !app.switching;
+    final hubName = several ? app.profile?.label ?? '' : '';
     final String name;
     final String status;
     if (app.switching) {
       name = 'A trocar de máquina…';
       status = '';
     } else if (m != null) {
-      name = m.name;
+      name = hubName.isEmpty ? m.name : '$hubName · ${m.name}';
       status = machineStatus(m);
+    } else if (!known) {
+      name = hubName;
+      status = '';
     } else {
-      name = 'Hub';
+      name = hubName.isEmpty ? 'Hub' : hubName;
       status = 'conversas sem máquina';
     }
     return Material(
@@ -201,10 +220,10 @@ class _MachineSheet extends StatelessWidget {
   final AppState app;
   const _MachineSheet({required this.app});
 
-  Future<void> _pick(BuildContext context, Machine? m) async {
+  Future<void> _pick(BuildContext context, AppState app, Machine? m) async {
     Navigator.pop(context);
     try {
-      await app.selectMachine(m);
+      await app.hubs.goMachine(app, m);
     } catch (_) {
       // Sem conseguir voltar a ligar, a app fica no ecrã de ligação, que
       // mostra o erro da tentativa seguinte.
@@ -214,89 +233,31 @@ class _MachineSheet extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = Palette.of(context);
+    final hubs = app.hubs;
     return ListenableBuilder(
-      listenable: app,
+      listenable: hubs,
       builder: (context, _) {
-        final desktops = app.desktops;
-        final others = (app.machines ?? const <Machine>[]).where((m) => !m.isDesktop).toList();
+        final several = hubs.several;
         return SafeArea(
           child: ConstrainedBox(
             constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.8),
             child: ListView(shrinkWrap: true, children: [
-              const SectionTitle('Máquinas'),
-              if (desktops.isEmpty)
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
-                  child: Text(
-                      'Ainda nenhum COMPILOT se apresentou a este hub. As máquinas aparecem aqui quando o COMPILOT delas '
-                      'estiver atualizado e ligado.',
-                      style: TextStyle(color: p.muted, fontSize: 13)),
-                ),
-              for (final m in desktops)
+              if (!several) const SectionTitle('Máquinas'),
+              for (final a in hubs.apps) ...[
+                if (several) SectionTitle('${a.profile?.label ?? ''}${a.connected ? '' : ' · sem ligação'}'),
+                ..._machines(context, a, p),
+              ],
+              // Ligar outro hub, ou desligar um destes.
+              if (app.settings.profiles.length > 1) ...[
+                const Divider(height: 1),
                 ListTile(
-                  dense: false,
-                  selected: m.id == app.machineId && m.instance == app.instance,
-                  selectedTileColor: p.accent.withValues(alpha: 0.12),
-                  leading: Padding(
-                    padding: const EdgeInsets.only(top: 6, left: 4),
-                    child: MachineDot(online: m.online, size: 11),
-                  ),
-                  title: Text(m.name, maxLines: 1, overflow: TextOverflow.ellipsis),
-                  subtitle: Text(
-                    [
-                      machineStatus(m),
-                      if (m.busy > 0) machineBusyText(m),
-                      machineShareText(m),
-                      if (m.instance != app.instance) 'outra instância',
-                    ].join(' · '),
-                    style: TextStyle(color: p.muted, fontSize: 12),
-                  ),
-                  trailing: canSeeScreen(app, m)
-                      ? IconButton(
-                          tooltip: 'Ver o ecrã de «${m.name}»',
-                          icon: const Icon(Icons.desktop_windows_outlined, size: 20),
-                          onPressed: () {
-                            // A folha fecha-se; o ecrã abre por cima da app.
-                            final nav = Navigator.of(context);
-                            nav.pop();
-                            nav.push(MaterialPageRoute<void>(builder: (_) => ScreenPage(app: app, machine: m)));
-                          },
-                        )
-                      : !m.online && m.instance == app.instance
-                          ? IconButton(
-                              tooltip: 'Esquecer esta máquina',
-                              icon: const Icon(Icons.close, size: 18),
-                              onPressed: () async {
-                                final ok = await confirm(context,
-                                    title: 'Esquecer «${m.name}»?',
-                                    message: 'Sai da lista das máquinas. As conversas dela ficam no hub, e ela volta a '
-                                        'aparecer se o COMPILOT dela se ligar.',
-                                    ok: 'Esquecer');
-                                if (ok && context.mounted) await guard(context, () => app.forgetMachine(m));
-                              },
-                            )
-                          : null,
-                  onTap: () => _pick(context, m),
+                  leading: Icon(Icons.hub_outlined, color: p.muted, size: 20),
+                  title: const Text('Ligar ou desligar hubs'),
+                  onTap: () {
+                    Navigator.of(context).popUntil((r) => r.isFirst);
+                    hubs.showTab(settingsTab);
+                  },
                 ),
-              ListTile(
-                dense: false,
-                selected: app.machineId == hubMachine,
-                selectedTileColor: p.accent.withValues(alpha: 0.12),
-                leading: Icon(Icons.dns_outlined, color: p.muted, size: 20),
-                title: const Text('Hub'),
-                subtitle: Text('Conversas que não são de máquina nenhuma: correm só no hub, sem ficheiros de um computador.',
-                    style: TextStyle(color: p.muted, fontSize: 12)),
-                onTap: () => _pick(context, null),
-              ),
-              if (others.isNotEmpty) ...[
-                const SectionTitle('Outros dispositivos'),
-                for (final m in others)
-                  ListTile(
-                    dense: true,
-                    leading: Icon(Icons.smartphone, size: 18, color: m.online ? p.ok : p.muted),
-                    title: Text(m.self ? '${m.name} (este)' : m.name, maxLines: 1, overflow: TextOverflow.ellipsis),
-                    subtitle: Text(machineStatus(m), style: TextStyle(color: p.muted, fontSize: 12)),
-                  ),
               ],
               const SizedBox(height: 8),
             ]),
@@ -304,6 +265,104 @@ class _MachineSheet extends StatelessWidget {
         );
       },
     );
+  }
+
+  /// As linhas de um hub: as máquinas dele, as conversas sem máquina e os
+  /// outros dispositivos.
+  List<Widget> _machines(BuildContext context, AppState app, Palette p) {
+    final here = app == app.hubs.current;
+    if (!app.hub.machines) {
+      return [
+        ListTile(
+          selected: here,
+          selectedTileColor: p.accent.withValues(alpha: 0.12),
+          leading: Icon(Icons.dns_outlined, color: p.muted, size: 20),
+          title: const Text('Conversas deste hub'),
+          onTap: () {
+            Navigator.pop(context);
+            app.hubs.select(app);
+          },
+        ),
+      ];
+    }
+    final desktops = app.desktops;
+    final others = (app.machines ?? const <Machine>[]).where((m) => !m.isDesktop).toList();
+    return [
+      if (desktops.isEmpty)
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+          child: Text(
+              'Ainda nenhum COMPILOT se apresentou a este hub. As máquinas aparecem aqui quando o COMPILOT delas '
+              'estiver atualizado e ligado.',
+              style: TextStyle(color: p.muted, fontSize: 13)),
+        ),
+      for (final m in desktops)
+        ListTile(
+          dense: false,
+          selected: here && m.id == app.machineId && m.instance == app.instance,
+          selectedTileColor: p.accent.withValues(alpha: 0.12),
+          leading: Padding(
+            padding: const EdgeInsets.only(top: 6, left: 4),
+            child: MachineDot(online: m.online, size: 11),
+          ),
+          title: Text(m.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+          subtitle: Text(
+            [
+              machineStatus(m),
+              if (m.busy > 0) machineBusyText(m),
+              machineShareText(m),
+              if (m.instance != app.instance) 'outra instância',
+            ].join(' · '),
+            style: TextStyle(color: p.muted, fontSize: 12),
+          ),
+          trailing: canSeeScreen(app, m)
+              ? IconButton(
+                  tooltip: 'Ver o ecrã de «${m.name}»',
+                  icon: const Icon(Icons.desktop_windows_outlined, size: 20),
+                  onPressed: () {
+                    // A folha fecha-se; o ecrã abre por cima da app.
+                    final nav = Navigator.of(context);
+                    nav.pop();
+                    nav.push(MaterialPageRoute<void>(builder: (_) => ScreenPage(app: app, machine: m)));
+                  },
+                )
+              : !m.online && m.instance == app.instance
+                  ? IconButton(
+                      tooltip: 'Esquecer esta máquina',
+                      icon: const Icon(Icons.close, size: 18),
+                      onPressed: () async {
+                        final ok = await confirm(context,
+                            title: 'Esquecer «${m.name}»?',
+                            message: 'Sai da lista das máquinas. As conversas dela ficam no hub, e ela volta a '
+                                'aparecer se o COMPILOT dela se ligar.',
+                            ok: 'Esquecer');
+                        if (ok && context.mounted) await guard(context, () => app.forgetMachine(m));
+                      },
+                    )
+                  : null,
+          onTap: () => _pick(context, app, m),
+        ),
+      ListTile(
+        dense: false,
+        selected: here && app.machineId == hubMachine,
+        selectedTileColor: p.accent.withValues(alpha: 0.12),
+        leading: Icon(Icons.dns_outlined, color: p.muted, size: 20),
+        title: const Text('Hub'),
+        subtitle: Text('Conversas que não são de máquina nenhuma: correm só no hub, sem ficheiros de um computador.',
+            style: TextStyle(color: p.muted, fontSize: 12)),
+        onTap: () => _pick(context, app, null),
+      ),
+      if (others.isNotEmpty) ...[
+        const SectionTitle('Outros dispositivos'),
+        for (final m in others)
+          ListTile(
+            dense: true,
+            leading: Icon(Icons.smartphone, size: 18, color: m.online ? p.ok : p.muted),
+            title: Text(m.self ? '${m.name} (este)' : m.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+            subtitle: Text(machineStatus(m), style: TextStyle(color: p.muted, fontSize: 12)),
+          ),
+      ],
+    ];
   }
 }
 

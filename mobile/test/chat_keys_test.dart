@@ -155,6 +155,28 @@ void main() {
     expect(_offset(tester), 0);
   });
 
+  testWidgets('a lista das teclas some ao fim de 2 s e volta a cada entrada nas mensagens', (tester) async {
+    await openChat(tester, _long(), 's1');
+    await tester.tap(_field);
+    await tester.pump();
+    await _shiftTab(tester);
+    await tester.pump(const Duration(milliseconds: 1500));
+    expect(find.text(_hint), findsOneWidget);
+
+    // Rolar não a prolonga: é quando se lê que ela tapa o texto.
+    await _press(tester, LogicalKeyboardKey.arrowUp);
+    await tester.pump(const Duration(milliseconds: 600));
+    expect(find.text(_hint), findsNothing);
+    expect(_inMessages(), true, reason: 'o foco continua nas mensagens');
+    await _press(tester, LogicalKeyboardKey.arrowUp);
+    expect(find.text(_hint), findsNothing);
+    expect(_offset(tester), 2 * scrollLine);
+
+    await _shiftTab(tester);
+    await _shiftTab(tester);
+    expect(find.text(_hint), findsOneWidget);
+  });
+
   testWidgets('nas mensagens, uma letra volta à caixa e fica escrita onde estava o cursor', (tester) async {
     await openChat(tester, _long(), 's1');
     await tester.enterText(_field, 'ol');

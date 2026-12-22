@@ -362,52 +362,77 @@ class _ChatViewState extends State<ChatView> {
 }
 
 /// As mensagens com o foco do teclado: um contorno e, em baixo, as teclas
-/// que servem ali.
-class _Focusable extends StatelessWidget {
+/// que servem ali. As teclas só ficam [hintTime]: estão à frente do texto.
+class _Focusable extends StatefulWidget {
+  static const hintTime = Duration(seconds: 2);
+
   final FocusNode focusNode;
   final FocusOnKeyEventCallback onKeyEvent;
   final Widget child;
   const _Focusable({required this.focusNode, required this.onKeyEvent, required this.child});
 
   @override
+  State<_Focusable> createState() => _FocusableState();
+}
+
+class _FocusableState extends State<_Focusable> {
+  late bool _on = widget.focusNode.hasFocus;
+  bool _hint = false;
+  Timer? _hintTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.focusNode.addListener(_focusChanged);
+  }
+
+  @override
+  void dispose() {
+    _hintTimer?.cancel();
+    widget.focusNode.removeListener(_focusChanged);
+    super.dispose();
+  }
+
+  void _focusChanged() {
+    final on = widget.focusNode.hasFocus;
+    if (on == _on) return;
+    _hintTimer?.cancel();
+    if (on) _hintTimer = Timer(_Focusable.hintTime, () => setState(() => _hint = false));
+    setState(() => _on = _hint = on);
+  }
+
+  @override
   Widget build(BuildContext context) {
     final p = Palette.of(context);
     return Focus(
-      focusNode: focusNode,
-      onKeyEvent: onKeyEvent,
-      child: ListenableBuilder(
-        listenable: focusNode,
-        child: child,
-        builder: (context, child) {
-          final on = focusNode.hasFocus;
-          return Stack(children: [
-            Positioned.fill(
+      focusNode: widget.focusNode,
+      onKeyEvent: widget.onKeyEvent,
+      child: Stack(children: [
+        Positioned.fill(
+          child: DecoratedBox(
+            position: DecorationPosition.foreground,
+            decoration: BoxDecoration(
+              border: Border.all(color: _on ? p.accent.withValues(alpha: 0.7) : Colors.transparent, width: 2),
+            ),
+            child: widget.child,
+          ),
+        ),
+        if (_hint)
+          Positioned(
+            right: 12,
+            bottom: 10,
+            child: IgnorePointer(
               child: DecoratedBox(
-                position: DecorationPosition.foreground,
-                decoration: BoxDecoration(
-                  border: Border.all(color: on ? p.accent.withValues(alpha: 0.7) : Colors.transparent, width: 2),
+                decoration: BoxDecoration(color: p.panel2, borderRadius: BorderRadius.circular(8)),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  child: Text('↑ ↓ PgUp PgDn rolam · Shift+Tab volta à caixa',
+                      style: TextStyle(color: p.muted, fontSize: 12)),
                 ),
-                child: child,
               ),
             ),
-            if (on)
-              Positioned(
-                right: 12,
-                bottom: 10,
-                child: IgnorePointer(
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(color: p.panel2, borderRadius: BorderRadius.circular(8)),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                      child: Text('↑ ↓ PgUp PgDn rolam · Shift+Tab volta à caixa',
-                          style: TextStyle(color: p.muted, fontSize: 12)),
-                    ),
-                  ),
-                ),
-              ),
-          ]);
-        },
-      ),
+          ),
+      ]),
     );
   }
 }

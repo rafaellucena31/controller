@@ -144,7 +144,7 @@ Na conversa, com o teclado físico:
 - Uma letra carregada com o foco fora da caixa (depois de clicar numa
   mensagem ou num botão) vai para a caixa e fica lá escrita.
 - **Shift+Tab** passa o foco da caixa para as mensagens (ficam com um
-  contorno e a lista das teclas): ↑ ↓ rolam um pouco, PgUp e PgDn uma
+  contorno e, durante 2 s, a lista das teclas): ↑ ↓ rolam um pouco, PgUp e PgDn uma
   página, Home e End vão ao princípio e ao fim. Shift+Tab volta à caixa.
 - O Teclado Samsung devolve à caixa o texto que acabou de seguir com o Enter
   (a palavra que estava «em composição», sublinhada); a app apaga esse

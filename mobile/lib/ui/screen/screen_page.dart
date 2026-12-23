@@ -22,6 +22,7 @@ import 'package:flutter/services.dart';
 
 import '../../api/hub_api.dart';
 import '../../api/models.dart';
+import '../../core/agent_client.dart' show AgentException;
 import '../../state/app_state.dart';
 import '../common.dart';
 import '../theme.dart';
@@ -30,18 +31,54 @@ import 'screen_view.dart';
 /// Abre o ecrã de [machine] por cima do que estiver à vista.
 Future<void> openScreen(BuildContext context, Machine machine) {
   final app = AppScope.read(context);
-  return Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => ScreenPage(app: app, machine: machine)));
+  return Navigator.of(context)
+      .push(MaterialPageRoute<void>(builder: (_) => ScreenPage(app: app, machine: screenTarget(app, machine))));
+}
+
+/// A máquina do próprio hub, se ele mostrar o ecrã dela (hub com --screen).
+Machine? hubScreen(AppState app, {String name = ''}) {
+  if (!app.hub.screenHub) return null;
+  final host = app.hub.hostname;
+  return Machine(
+    id: hubMachine,
+    name: name.isNotEmpty ? name : (host.isEmpty ? 'Hub' : host),
+    host: host,
+    instance: app.instance,
+    online: app.connected,
+    screen: true,
+  );
+}
+
+String _shortHost(String h) => h.trim().split('.').first.toLowerCase();
+
+/// Por onde se abre o ecrã de [m]. Se for a máquina onde o hub corre e ele
+/// mostrar o ecrã dela, é pelo hub: não depende do COMPILOT de lá, e não há
+/// dois caminhos para o mesmo ecrã.
+Machine screenTarget(AppState app, Machine m) {
+  final host = _shortHost(m.host);
+  if (host.isEmpty || !m.isDesktop || host != _shortHost(app.hub.hostname)) return m;
+  return hubScreen(app, name: m.name) ?? m;
 }
 
 /// A máquina mostra o ecrã a esta app: está ligada, é desta instância,
 /// deixa (Definições do COMPILOT dela) e o hub sabe passar o pedido.
-bool canSeeScreen(AppState app, Machine m) =>
-    app.hub.screen && m.isDesktop && m.online && m.screen && !m.self && m.instance == app.instance;
+bool canSeeScreen(AppState app, Machine machine) {
+  final m = screenTarget(app, machine);
+  return app.hub.screen && m.isDesktop && ((m.online && m.screen) || m.screenServer) && !m.self && m.instance == app.instance;
+}
 
 class ScreenPage extends StatefulWidget {
   final AppState app;
   final Machine machine;
-  const ScreenPage({super.key, required this.app, required this.machine});
+
+  /// O que é preciso antes de pedir o ecrã (passar para a instância da
+  /// máquina). Corre com a página já aberta, a dizer que está a ligar.
+  final Future<void> Function()? prepare;
+  const ScreenPage({super.key, required this.app, required this.machine, this.prepare});
+
+  /// Quanto se espera pela ligação ao hub antes de dizer que não a há.
+  @visibleForTesting
+  static Duration linkWait = const Duration(seconds: 20);
 
   @override
   State<ScreenPage> createState() => _ScreenPageState();
@@ -146,19 +183,29 @@ class _ScreenPageState extends State<ScreenPage> with WidgetsBindingObserver {
 
   Future<void> _start() async {
     final run = ++_run;
-    final api = widget.app.api;
     setState(() {
       _error = null;
       _starting = true;
     });
-    if (api == null) {
-      setState(() {
-        _starting = false;
-        _error = 'Sem ligação ao hub.';
-      });
-      return;
-    }
     try {
+      // Enquanto se liga (ou volta a ligar) vê-se que está a ligar; o erro só
+      // aparece se a ligação não vier.
+      final limit = Stopwatch()..start();
+      final prepare = widget.prepare;
+      if (prepare != null) {
+        // Só depois de a página estar montada: preparar mexe no estado da app.
+        await Future<void>.value();
+        await prepare();
+      }
+      if (run != _run || !mounted) return;
+      if (!widget.app.connected) {
+        final left = ScreenPage.linkWait - limit.elapsed;
+        await widget.app.waitConnected().timeout(left.isNegative ? Duration.zero : left,
+            onTimeout: () => throw AgentException('Sem ligação ao hub.'));
+        if (run != _run || !mounted) return;
+      }
+      final api = widget.app.api;
+      if (api == null) throw AgentException('Sem ligação ao hub.');
       final s = await api.screenStart(_machine);
       if (run != _run || !mounted) {
         // Fechou-se a página entretanto: a sessão que acabou de abrir não fica.
@@ -584,11 +631,21 @@ class _ScreenPageState extends State<ScreenPage> with WidgetsBindingObserver {
         if (_error != null)
           _notice(p, Icons.desktop_access_disabled_outlined, _error!, 'Tentar outra vez')
         else if (_starting || (_session != null && frame == null))
-          const Center(child: CircularProgressIndicator())
+          _wait(p)
         else if (_session == null)
           _notice(p, Icons.pause_circle_outline, 'A partilha do ecrã está parada.', 'Continuar'),
       ]);
     });
+  }
+
+  Widget _wait(Palette p) {
+    return Center(
+      child: Column(mainAxisSize: MainAxisSize.min, children: [
+        const CircularProgressIndicator(),
+        const SizedBox(height: 14),
+        Text('A ligar a «${widget.machine.name}»…', style: TextStyle(color: p.muted, fontSize: 14)),
+      ]),
+    );
   }
 
   Widget _notice(Palette p, IconData icon, String text, String action) {

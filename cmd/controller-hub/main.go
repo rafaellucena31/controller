@@ -21,6 +21,7 @@ import (
 	"app/internal/memory"
 	"app/internal/protocol"
 	"app/internal/relay"
+	"app/internal/screen"
 	"app/internal/secure"
 	"app/internal/tunnel"
 	"app/internal/tunnelwire"
@@ -40,6 +41,7 @@ func main() {
 	claudeTools := flag.String("claude-tools", "", "ferramentas embutidas do Claude (--tools); vazio desliga todas, \"default\" liga todas")
 	artifacts := flag.Bool("artifacts", false, "o Claude pode criar e ler artefactos do claude.ai da conta desta máquina, quando lho pedirem")
 	tunnelOn := flag.Bool("tunnel", false, "o browser do COMPILOT pode navegar através deste hub (a rede local do hub fica sempre bloqueada)")
+	screenOn := flag.Bool("screen", false, "quem tiver a password do link pode ver e controlar o ecrã desta máquina na app móvel, sem COMPILOT (só Windows, com sessão iniciada; sem aviso no ecrã)")
 	connectors := flag.Bool("connectors", false, "o Claude pode usar os conectores do claude.ai da conta desta máquina (correio, calendário, documentos, ...)")
 	model := flag.String("model", "", "modelo a usar (vazio = o padrão do Claude Code)")
 	codexOn := flag.Bool("codex", false, "o Claude pode lançar agentes do Codex (OpenAI) nesta máquina, com a conta que tem sessão iniciada no Codex CLI")
@@ -231,6 +233,9 @@ func main() {
 		pol := tunnel.DefaultPolicy()
 		cfg.Tunnel = &pol
 	}
+	if *screenOn && screen.Supported() {
+		cfg.Screen = &screen.Host{Logf: logger.Printf}
+	}
 	if *codexOn {
 		cfg.Codex = &hub.CodexCLI{Bin: *codexBin, Model: *codexModel}
 	}
@@ -255,6 +260,11 @@ func main() {
 	logger.Printf("controller-hub %s (pid %d), estado em %s", protocol.Version, os.Getpid(), *stateDir)
 	if *tunnelOn {
 		logger.Printf("AVISO: túnel ligado: quem tiver a password do link pode usar este hub como saída para a internet (a rede local fica bloqueada)")
+	}
+	if cfg.Screen != nil {
+		logger.Printf("AVISO: ecrã ligado: quem tiver a password do link pode ver e controlar o ecrã desta máquina")
+	} else if *screenOn {
+		logger.Printf("AVISO: --screen ignorado: %v", screen.ErrUnsupported)
 	}
 	if *connectors {
 		logger.Printf("AVISO: conectores do claude.ai ligados: quem tiver a password do link pode usá-los em nome desta conta")

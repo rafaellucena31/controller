@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"app/internal/hub"
+	"app/internal/screen"
 )
 
 // Esta máquina vista pelo hub (ver internal/hub/machines.go). O COMPILOT
@@ -54,7 +55,7 @@ func (s *Server) setMachine(params json.RawMessage) error {
 	s.folders, s.defRoot = p.Folders, p.Root
 	s.mu.Unlock()
 	if screenOff {
-		s.endScreen("", errScreenEnded) // desligado nas Definições: quem via deixa de ver já
+		s.screenHost().End("", screen.ErrEnded) // desligado nas Definições: quem via deixa de ver já
 	}
 	for _, release := range drop {
 		release()

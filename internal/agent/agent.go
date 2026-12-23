@@ -30,6 +30,7 @@ import (
 	"app/internal/link"
 	"app/internal/orchestrator"
 	"app/internal/relay"
+	"app/internal/screen"
 	"app/internal/secure"
 	"app/internal/tools"
 )
@@ -429,12 +430,11 @@ type Server struct {
 	folders map[string]string // projeto -> pasta principal nesta máquina
 	defRoot string            // a pasta dos projetos sem pasta própria
 	via     []func()          // bilhetes dados a pedidos de outros dispositivos
-	// share é a sessão em que outro dispositivo vê o ecrã desta máquina
-	// (screen.go); shareOver e shareWhy, a última que acabou e porquê.
-	share     *screenShare
-	shareOver string
-	shareWhy  error
-	route     string // por onde foi a ligação atual (RouteDirect ou RouteRelay)
+	// screens guarda a sessão em que outro dispositivo vê o ecrã desta máquina
+	// (screen.go).
+	screens    *screen.Host
+	screenOnce sync.Once
+	route      string // por onde foi a ligação atual (RouteDirect ou RouteRelay)
 	// want: o utilizador quer estar ligado (ligou e não desligou). Se a ligação
 	// cair com want, retryLoop volta a tentar até retryCancel ser chamado.
 	want        bool
@@ -842,7 +842,7 @@ func (s *Server) drop(lc *link.Conn) bool {
 	s.lc = nil
 	s.mu.Unlock()
 	lc.Close()
-	s.endScreen("", errScreenLinked) // sem o hub ninguém a está a ver
+	s.screenHost().End("", errScreenLinked) // sem o hub ninguém a está a ver
 	s.broadcastStatus()
 	return true
 }
@@ -941,12 +941,12 @@ func (s *Server) handle(u *uiConn, m uiMsg) {
 		ok(map[string]bool{"ok": true})
 		return
 	case "screen.status":
-		ok(s.screenStatus())
+		ok(s.screenHost().Status())
 		return
 	case "screen.end":
 		// O «Parar» do aviso que a interface mostra enquanto alguém vê o ecrã.
-		s.endScreen("", errScreenEnded)
-		ok(s.screenStatus())
+		s.screenHost().End("", screen.ErrEnded)
+		ok(s.screenHost().Status())
 		return
 	case "ui.prefix":
 		// O prefixo dos títulos: a interface manda-o ao ligar e quando muda.

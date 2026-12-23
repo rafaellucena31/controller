@@ -323,7 +323,7 @@ class _MachineSheet extends StatelessWidget {
                     // A folha fecha-se; o ecrã abre por cima da app.
                     final nav = Navigator.of(context);
                     nav.pop();
-                    nav.push(MaterialPageRoute<void>(builder: (_) => ScreenPage(app: app, machine: m)));
+                    nav.push(MaterialPageRoute<void>(builder: (_) => ScreenPage(app: app, machine: screenTarget(app, m))));
                   },
                 )
               : !m.online && m.instance == app.instance
@@ -350,6 +350,18 @@ class _MachineSheet extends StatelessWidget {
         title: const Text('Hub'),
         subtitle: Text('Conversas que não são de máquina nenhuma: correm só no hub, sem ficheiros de um computador.',
             style: TextStyle(color: p.muted, fontSize: 12)),
+        trailing: switch (hubScreen(app)) {
+          final Machine h when h.online => IconButton(
+              tooltip: 'Ver o ecrã de «${h.name}»',
+              icon: const Icon(Icons.desktop_windows_outlined, size: 20),
+              onPressed: () {
+                final nav = Navigator.of(context);
+                nav.pop();
+                nav.push(MaterialPageRoute<void>(builder: (_) => ScreenPage(app: app, machine: h)));
+              },
+            ),
+          _ => null,
+        },
         onTap: () => _pick(context, app, null),
       ),
       if (others.isNotEmpty) ...[
@@ -378,6 +390,8 @@ class MachineLine extends StatelessWidget {
     final p = Palette.of(context);
     if (!app.hub.machines || machineId.isEmpty) return const SizedBox.shrink();
     final m = machineId == hubMachine ? null : app.machine(machineId);
+    // O ecrã que se pode ver daqui: o da máquina, ou o da máquina do hub.
+    final view = machineId == hubMachine ? hubScreen(app) : m;
     final Widget lead;
     final String name;
     final String note;
@@ -423,11 +437,11 @@ class MachineLine extends StatelessWidget {
           ),
         ),
         // Destravar à distância o que está à espera no ecrã da máquina.
-        if (m != null && canSeeScreen(app, m))
+        if (view != null && canSeeScreen(app, view))
           IconButton(
-            tooltip: 'Ver o ecrã de «${m.name}»',
+            tooltip: 'Ver o ecrã de «${view.name}»',
             icon: Icon(Icons.desktop_windows_outlined, size: 18, color: p.muted),
-            onPressed: () => openScreen(context, m),
+            onPressed: () => openScreen(context, view),
             padding: EdgeInsets.zero,
             constraints: const BoxConstraints.tightFor(width: 40, height: 28),
             style: IconButton.styleFrom(tapTargetSize: MaterialTapTargetSize.shrinkWrap),

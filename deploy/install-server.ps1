@@ -22,6 +22,13 @@
 # (tem o token). -RelayUser e, por omissao, quem corre este script: tem de ser
 # a conta que usa o COMPILOT.
 #
+# Ecra (ver e controlar esta maquina na app movel, mesmo com o COMPILOT fechado):
+#   ... -File install-server.ps1 -Screen -ScreenInstance <codigo da instancia>
+#     Precisa da password do link do hub em 'link-password.txt' ao lado deste
+#     script (ou -LinkPasswordFile) e do relay configurado. -ScreenRoom e a sala
+#     do hub (por omissao, compilot). Sem -Screen, uma reinstalacao mantem o que
+#     estava; -NoScreen desliga.
+#
 # Password: se houver um 'controller.txt' ao lado deste script, e essa (e o
 # ficheiro e apagado daqui no fim); senao mantem a instalada ou gera uma nova.
 # Correr outra vez atualiza o executavel.
@@ -33,10 +40,16 @@ param(
     [string]$RelayRoom = '',
     [string]$RelayTokenFile = '',
     [string]$RelayPin = '',
-    [string]$RelayUser = ''
+    [string]$RelayUser = '',
+    [switch]$Screen,
+    [switch]$NoScreen,
+    [string]$ScreenInstance = '',
+    [string]$ScreenRoom = 'compilot',
+    [string]$LinkPasswordFile = ''
 )
 $ErrorActionPreference = 'Stop'
 if ($Relay -and -not $RelayRoom) { $RelayRoom = $env:COMPUTERNAME.ToLower() }
+if ($Screen -and -not $LinkPasswordFile) { $LinkPasswordFile = Join-Path $PSScriptRoot 'link-password.txt' }
 if ($Relay -and -not $RelayTokenFile) { $RelayTokenFile = Join-Path $PSScriptRoot 'relay-token.txt' }
 
 # --- Auto-elevacao ---
@@ -51,6 +64,8 @@ if (-not $prc.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) 
         $fwd += " -Relay `"$Relay`" -RelayRoom `"$RelayRoom`" -RelayTokenFile `"$RelayTokenFile`""
         if ($RelayPin) { $fwd += " -RelayPin `"$RelayPin`"" }
     }
+    if ($Screen) { $fwd += " -Screen -ScreenInstance `"$ScreenInstance`" -ScreenRoom `"$ScreenRoom`" -LinkPasswordFile `"$LinkPasswordFile`"" }
+    if ($NoScreen) { $fwd += ' -NoScreen' }
     Start-Process powershell -Verb RunAs -ArgumentList $fwd
     exit
 }
@@ -59,6 +74,7 @@ $dir     = 'C:\Program Files\controller'
 $exe     = Join-Path $dir 'controller-server.exe'
 $staging = Join-Path $dir 'controller-server.new.exe'
 $pwF     = Join-Path $dir 'controller.txt'
+$linkF   = Join-Path $dir 'link-password.txt'
 $tokF    = Join-Path $dir 'relay-token.txt'
 $logDir  = 'C:\ProgramData\controller'
 $log     = Join-Path $logDir 'controller.log'
@@ -67,6 +83,7 @@ $task    = 'controller-server'
 $upTask  = 'controller-update'
 $fwRule  = 'controller'
 $srcExe  = Join-Path $PSScriptRoot 'controller-server.exe'
+$failed  = $false   # codigo de saida, para o install-hub.ps1 -WithServer
 
 try {
     if (-not (Test-Path $srcExe)) { throw "Falta o controller-server.exe ao lado deste script ($PSScriptRoot)." }
@@ -78,11 +95,28 @@ try {
         }
     }
 
+    if ($Screen) {
+        if ($NoScreen) { throw 'Use -Screen ou -NoScreen, nao os dois.' }
+        if ($ScreenInstance -notmatch '^[A-Za-z0-9-]{8,64}$') { throw 'Com -Screen falta o codigo da instancia: -ScreenInstance <codigo> (o do COMPILOT desta maquina).' }
+        if ($ScreenRoom -notmatch '^[A-Za-z0-9._-]{1,64}$') { throw "-ScreenRoom invalida: $ScreenRoom" }
+        if (-not (Test-Path $LinkPasswordFile) -and -not (Test-Path $linkF)) {
+            throw "Falta a password do link do hub: ponha 'link-password.txt' ao lado deste script ou use -LinkPasswordFile."
+        }
+    }
+
     # bash so se o Git for Windows existir; senao o servidor recusava arrancar.
     $gitBash = @("$env:ProgramFiles\Git\bin\bash.exe", "${env:ProgramFiles(x86)}\Git\bin\bash.exe") |
         Where-Object { Test-Path $_ } | Select-Object -First 1
     $shell = if ($gitBash) { 'bash' } else { 'powershell' }
     $arg = "--port $Port --password-file `"$pwF`" --allow $Allow --shell $shell --no-tray --log `"$log`" --relay-config `"$cfgF`""
+
+    if ($Screen) {
+        $arg += " --screen --screen-instance $ScreenInstance --screen-room $ScreenRoom --screen-password-file `"$linkF`""
+    } elseif (-not $NoScreen) {
+        # Uma reinstalacao mantem o ecra como estava.
+        $was = "$((Get-ScheduledTask -TaskName $task -EA SilentlyContinue).Actions | ForEach-Object { $_.Arguments })"
+        if ($was -match ' --screen .*$') { $arg += $Matches[0]; Write-Host 'O ecra pela app movel fica ligado, como estava (-NoScreen desliga).' }
+    }
 
     # Ja elevado de origem (por exemplo, pelo proprio controller): o utilizador
     # da maquina e o dono do explorer.exe.
@@ -138,6 +172,11 @@ try {
         $pw = -join ($bytes | ForEach-Object { $chars[$_ % $chars.Length] })
         [IO.File]::WriteAllText($pwF, $pw, [Text.Encoding]::ASCII)
     }
+
+    if ($Screen -and (Test-Path $LinkPasswordFile)) {
+        [IO.File]::WriteAllText($linkF, (Get-Content $LinkPasswordFile -Raw).Trim(), (New-Object Text.UTF8Encoding($false)))
+    }
+    if ($NoScreen) { Remove-Item $linkF -Force -EA SilentlyContinue }
 
     Write-Host "5) A restringir permissoes (so SYSTEM e Administradores)..."
     # SIDs em vez de nomes, para funcionar em Windows noutra lingua.
@@ -203,7 +242,7 @@ try {
     }
     $listening = [bool](Get-NetTCPConnection -LocalPort $Port -State Listen -EA SilentlyContinue)
     "a escutar na porta ${Port}: $listening"
-    if (-not $listening) { Write-Host "O servidor nao subiu. Ver o log: $log" -ForegroundColor Red }
+    if (-not $listening) { $failed = $true; Write-Host "O servidor nao subiu. Ver o log: $log" -ForegroundColor Red }
 
     $ips = (Get-NetIPAddress -AddressFamily IPv4 -EA SilentlyContinue |
         Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' }).IPAddress -join ', '
@@ -234,6 +273,8 @@ try {
         Write-Host "Apague o 'relay-token.txt' de ${PSScriptRoot}: ja esta copiado para $cfgF." -ForegroundColor Yellow
     }
 } catch {
+    $failed = $true
     Write-Host "`nERRO: $($_.Exception.Message)" -ForegroundColor Red
 }
 Read-Host "`nTerminado. Prima Enter para fechar"
+if ($failed) { exit 1 }

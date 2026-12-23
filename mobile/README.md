@@ -92,6 +92,11 @@ app (imagem do ecrã)        ◄── hub ◄── máquina: captura o ecrã q
   omissão). Abrir uma máquina de outra instância leva a app para lá.
 - Também se entra pelo ícone do monitor na linha da máquina, no cabeçalho da
   conversa, ou na folha «Máquinas» (só nas desta instância).
+- **A máquina do próprio hub** também aparece, com «pelo hub», se ele correr com
+  `--screen`: não precisa do COMPILOT aberto. Se ela tiver os dois, há uma só
+  linha e abre-se sempre pelo hub.
+- **Com o COMPILOT fechado** o ecrã abre-se na mesma se o controller-server
+  dessa máquina correr com `--screen`: a linha diz «pelo servidor».
 - A máquina não mostra aviso nenhum enquanto durar. Sair da página (ou
   mandar a app para segundo plano) acaba a sessão.
 - **Dedos**: toque = clique; dois toques = duplo clique; toque longo = botão

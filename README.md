@@ -224,6 +224,23 @@ Na rede local dispensa-se o relay: `controller-hub --listen 0.0.0.0:5600` e `con
 
 Para instalar o hub noutra máquina há [deploy/install-hub.ps1](deploy/install-hub.ps1) (Windows: tarefa ao iniciar sessão) e [deploy/install-hub.sh](deploy/install-hub.sh) (Mac: LaunchAgent). Correm-se com o executável (`controller-hub.exe` ou `controller-hub-<arch>`), o `relay-token.txt` e o `link-password.txt` ao lado, e o endereço do relay como argumento. Ligam o modo local por omissão (`--listen 0.0.0.0:5600 --mdns-name localhost.local`) e, no Windows como administrador, criam as regras da firewall. Só pelo relay: `-NoLocal` no Windows ou `LISTEN=` no Mac.
 
+**Outro hub no mesmo relay (Windows), com ou sem o controller-server.** Usa-se o mesmo endereço e o mesmo token, mas cada hub precisa da sua sala (`-Room`) e, na mesma rede local, do seu nome (`-MdnsName`). Com `-WithServer`, o `install-hub.ps1` instala também o `controller-server` (chama o [deploy/install-server.ps1](deploy/install-server.ps1), que pede a elevação), noutra sala e com outra password:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File install-hub.ps1 -Relay wss://relay.exemplo:8443 -Room hub-escritorio -MdnsName hub-escritorio.local -WithServer
+```
+
+```
+relay ─┬─ sala compilot        ◄── o hub que já existe
+       ├─ sala hub-escritorio  ◄── controller-hub (utilizador, ao iniciar sessão)
+       └─ sala <nome do PC>    ◄── controller-server (SYSTEM, ao arrancar o Windows)
+```
+
+- São dois programas separados: com o hub parado, bloqueado ou a ser atualizado, continua a chegar-se à máquina com o `controller-client`.
+- Ficheiros: `install-server.ps1` e `controller-server.exe` ao lado do script, na pasta `controller` do kit, ou em `-ServerFiles`. A sala e a porta do servidor mudam-se com `-ServerRoom` e `-ServerPort`.
+- O instalador recusa salas, portas ou passwords iguais no hub e no servidor. A password do servidor aparece uma vez, na segunda janela, e fica em `C:\Program Files\controller\controller.txt`.
+- Correr outra vez sem `-Room` ou `-MdnsName` mantém a sala e o nome que o hub já tinha.
+
 **Convidado.** `controller-agent --guest "https://<relay>/#<segredo>" --guest-password-file <ficheiro> [--device <nome>] [--mode readonly|plan] [--timeout 10m] --chat "…"` entra num link de coworking como convidado (o mesmo caminho do browser: relay e canal cifrado com a password do link), envia a mensagem, espera pela resposta desse turno e escreve-a no stdout. Serve para testar o coworking de ponta a ponta sem browser; a password pode vir do stdin com `-`.
 
 **Instâncias.** Os projetos e as conversas pertencem a um código de instância (`--instance`, ou `CONTROLLER_INSTANCE`): um agent só vê e só alcança os que foram criados com o mesmo código. Duas máquinas com o mesmo código partilham tudo; com códigos diferentes não veem nada uma da outra, e podem ter projetos com o mesmo nome. A aplicação gera um código (GUID) na primeira execução e mostra-o nas Definições, onde pode ser trocado pelo de outra máquina.
@@ -331,6 +348,22 @@ app ── screen.start / frame / input / stop {machine} ──► hub ──►
 - `screen.start {machine}` → `{session, screen_w, screen_h}`. Uma sessão de cada vez por máquina: outro dispositivo que comece toma o lugar do primeiro. Acaba com `screen.stop`, com a opção desligada na máquina, quando a máquina perde o hub, ou ao fim de 30 s sem pedidos de quem vê.
 - `screen.frame {machine, session, have?, side?, quality?, wait_ms?}` → `{changed, sum, width, height, screen_w, screen_h, data}`. Pede-se uma imagem de cada vez: com `have` (o `sum` da que já se tem) a máquina espera até `wait_ms` (máximo 2 s) por uma mudança e, sem ela, responde sem imagem. Uma rede lenta dá menos imagens, não imagens atrasadas. `side` é o lado maior (320 a 2560, omissão 1600) e `quality` a do JPEG (20 a 90, omissão 60).
 - `screen.input {machine, session, events}` com até 200 eventos, em posições de 0 a 1 do ecrã: `move`, `down`, `up`, `click`, `double` (com `button`: `left`, `right`, `middle`), `wheel` (`delta`, 120 por dente), `key` (`key`: `Enter`, `Tab`, `Escape`, `Backspace`, `Delete`, `Space`, setas, `Home`, `End`, `PageUp`, `PageDown`, `F1`–`F12`, ou uma letra ou dígito; `mods`: `ctrl`, `alt`, `shift`, `win`) e `text` (até 2000 caracteres, escritos tal como vêm, seja qual for o teclado da máquina). Um evento mal formado recusa o pedido inteiro.
+- **O ecrã da máquina do hub, sem COMPILOT:** com `controller-hub --screen` (no instalador, `-Screen`) o hub mostra ele próprio o ecrã da máquina onde corre. É a máquina `"machine": "hub"` nos pedidos `screen.*`, e o hub anuncia-o como `features: ["screen.hub"]`. Desligado por omissão; não é de instância nenhuma: basta a password do link. Precisa da sessão do Windows iniciada.
+
+```
+app ── screen.* {machine: "hub"} ──► controller-hub --screen ──► ecrã da máquina dele
+app ── screen.* {machine: "<id>"} ─► hub ──► agent (COMPILOT) ─► ecrã dessa máquina
+```
+
+- **O ecrã de uma máquina com o COMPILOT fechado:** com `controller-server --screen` (no instalador, `-Screen -ScreenInstance <código>`) o servidor liga-se ao hub, como o COMPILOT, e oferece o ecrã da máquina à instância indicada (`screen.offer`; o hub anuncia `screen.offer` e marca a máquina com `screen_server`). A máquina tem de já ter aparecido uma vez no hub com um COMPILOT. O servidor é SYSTEM e não tem ecrã: lança um ajudante (o mesmo executável) na sessão de quem está a usar a máquina, com a conta dessa pessoa e sem privilégios de administrador, só enquanto alguém está a ver.
+
+```
+app ──► hub ─┬─► controller-server --screen ──► ajudante na sessão do utilizador ──► ecrã
+             └─► agent (COMPILOT), se não houver servidor com --screen
+```
+
+  Opções: `--screen-instance`, `--screen-password-file` (a password do **link**, não a do servidor), `--screen-room` (omissão `compilot`), `--screen-hub host:porta` (sem relay; por omissão usa o relay do servidor). Só dá o ecrã: as ferramentas das conversas continuam a precisar do agent.
+- **Hub com `--screen` e COMPILOT no mesmo PC** não dão conflito: a app mostra uma só linha e abre pelo hub, e há sempre uma só sessão (a que começa por último acaba com a outra; quem via a do hub recebe «outro dispositivo passou a ver…», quem via a do COMPILOT «a sessão do ecrã acabou»). Cada um tem o seu interruptor: desligar a opção no COMPILOT não desliga a do hub.
 - Limites: só Windows, só o ecrã principal; o ecrã de bloqueio do Windows e as janelas de administrador (UAC) não se deixam ver nem controlar; pela rede local dá para trabalhar, pelo relay são poucas imagens por segundo.
 - Exemplo: o Claude diz que o browser da ALS está à espera do código da autenticação → na app, em «Remote» (ou na linha da máquina no cabeçalho da conversa, «Ver o ecrã») → toca-se no campo, escreve-se o código, e volta-se à conversa.
 
@@ -444,6 +477,8 @@ Exit 124 é timeout, 125 é erro do servidor, 255 é falha de ligação ou passw
 - **Força bruta:** depois de 5 passwords erradas em 5 minutos, o IP fica bloqueado durante 10 minutos. Cada falha também atrasa a resposta 1 segundo.
 - **Password:** o servidor remove `CONTROLLER_PASSWORD` do seu ambiente, por isso os comandos executados não a herdam. No modo `--daemon`, a password chega ao processo por um pipe e não pelo ambiente.
 - **Exposição:** quem tem a password tem uma shell com as permissões do utilizador que corre o servidor. Use uma password longa e única, `--allow` e a regra de firewall acima. Não exponha a porta à internet.
+- **Ecrã da máquina do hub:** com `--screen`, basta a password do link (sem código de instância), e fica acessível sempre que o hub estiver a correr. O resto é como na linha seguinte.
+- **Ecrã pelo controller-server:** com `--screen`, a password do link fica também na pasta do servidor (só administradores), e o ecrã fica acessível à instância mesmo com o COMPILOT fechado. A opção do COMPILOT não o desliga: desliga-se com `-NoScreen`.
 - **Ecrã da máquina:** com a opção ligada, quem tem a password do link e o código da instância vê o ecrã dessa máquina e mexe-lhe o rato e o teclado, com tudo o que a sessão do Windows aberta lá permite. Está desligada por omissão, cada máquina decide por si, não há aviso no ecrã dela enquanto alguém vê (o hub regista quem começou e quem parou), e o que se escreve não fica em registo nenhum. Não a ligue numa máquina que não é sua.
 - **Links de coworking:** um link com acesso completo vale tanto como o COMPILOT dessa máquina (ficheiros e comandos), para quem tiver o link e a password; envie-os por caminhos diferentes. O relay não vê a conversa nem o segredo, mas é ele que serve a página: quem o controlasse podia servir uma alterada que apanhasse a password. Use-o só num relay seu.
 - **Auditoria:** o log regista cada sessão, cada comando, o código de saída, a duração e as falhas de autenticação.

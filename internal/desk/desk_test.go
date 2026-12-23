@@ -1,0 +1,212 @@
+package desk
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"app/internal/hub"
+	"app/internal/link"
+	"app/internal/screen"
+	"app/internal/secure"
+)
+
+func until(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+		if ok() {
+			return
+		}
+	}
+	t.Fatal("não aconteceu: " + what)
+}
+
+// O caminho todo, com um hub verdadeiro: a app vê o ecrã de uma máquina pelo
+// servidor dela, e o servidor volta sozinho quando a ligação cai.
+func TestThroughHub(t *testing.T) {
+	defer func(a, b time.Duration) { retryMin, retryMax = a, b }(retryMin, retryMax)
+	retryMin, retryMax = 20*time.Millisecond, 20*time.Millisecond
+	psk := secure.DeriveKey("password-de-teste")
+	st, err := hub.OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := hub.New(hub.Config{PSK: psk, Store: st})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	var mu sync.Mutex
+	var conns []net.Conn
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			conns = append(conns, c)
+			mu.Unlock()
+			go h.ServeConn(c)
+		}
+	}()
+
+	const inst = "instancia-a-0001"
+	var lost atomic.Int32
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go Serve(ctx, Config{PSK: psk, Instance: inst, Host: "PC-ALS", HubAddr: ln.Addr().String(), Logf: t.Logf,
+		Lost: func() { lost.Add(1) },
+		Call: func(_ context.Context, m string, data []byte) ([]byte, error) {
+			return json.Marshal(map[string]string{"de": m, "corpo": string(data)})
+		}})
+
+	raw, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc, err := secure.Client(raw, psk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := link.New(sc)
+	go app.Serve()
+	defer app.Close()
+	call := func(name, body string) (string, error) {
+		b, err := app.Call(ctx, name, []byte(body), nil)
+		return string(b), err
+	}
+	if _, err := call("hub.hello", `{"instance":"`+inst+`"}`); err != nil {
+		t.Fatal(err)
+	}
+	st.SeeMachine(hub.Machine{ID: "maq-als-0001", Name: "ALS", Host: "pc-als", Kind: hub.KindDesktop, Instance: inst})
+	offered := func() bool {
+		s, _ := call("machine.list", `{}`)
+		return strings.Contains(s, `"screen_server":true`)
+	}
+	until(t, "o servidor oferecer o ecrã", offered)
+	out, err := call("screen.start", `{"machine":"maq-als-0001"}`)
+	if err != nil || !strings.Contains(out, "screen.start") || !strings.Contains(out, "outro dispositivo") {
+		t.Fatalf("%s %v", out, err)
+	}
+
+	mu.Lock()
+	first := conns[0]
+	if first.RemoteAddr().String() == raw.LocalAddr().String() {
+		first = conns[1]
+	}
+	mu.Unlock()
+	first.Close()
+	until(t, "a sessão acabar com a ligação", func() bool { return lost.Load() == 1 })
+	until(t, "o servidor voltar", offered)
+}
+
+// helper lança o ajudante dentro do teste, com os pipes verdadeiros.
+func helper(call func(context.Context, string, []byte) ([]byte, error), killed *atomic.Int32) func(uint32) (*proc, error) {
+	return func(s uint32) (*proc, error) {
+		inR, inW := io.Pipe()
+		outR, outW := io.Pipe()
+		go func() { RunHelper(inR, outW, call); outW.Close() }()
+		return &proc{session: s, in: inW, out: outR, kill: func() { killed.Add(1) }}, nil
+	}
+}
+
+func TestRemote(t *testing.T) {
+	var killed, launched atomic.Int32
+	var who atomic.Uint32
+	who.Store(1)
+	hold := make(chan struct{})
+	call := func(ctx context.Context, m string, data []byte) ([]byte, error) {
+		switch m {
+		case "screen.frame":
+			select {
+			case <-hold:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		case "screen.stop":
+			return nil, screen.ErrIdle
+		}
+		return json.Marshal(m)
+	}
+	run := helper(call, &killed)
+	r := &Remote{Logf: t.Logf, idle: time.Minute,
+		session: func() (uint32, error) {
+			if who.Load() == 0 {
+				return 0, errors.New("ninguém")
+			}
+			return who.Load(), nil
+		},
+		launch: func(s uint32) (*proc, error) { launched.Add(1); return run(s) }}
+
+	// Sem sessão aberta não se lança nada.
+	if _, err := r.Call(t.Context(), "screen.frame", []byte(`{}`)); !errors.Is(err, screen.ErrOver) || launched.Load() != 0 {
+		t.Fatalf("%v, lançados %d", err, launched.Load())
+	}
+	if out, err := r.Call(t.Context(), "screen.start", []byte(`{"viewer":"Tablet"}`)); err != nil || string(out) != `"screen.start"` {
+		t.Fatalf("%s %v", out, err)
+	}
+	// Uma imagem à espera não prende o rato.
+	frame := make(chan string, 1)
+	go func() { b, _ := r.Call(context.Background(), "screen.frame", []byte(`{}`)); frame <- string(b) }()
+	time.Sleep(30 * time.Millisecond)
+	if out, err := r.Call(t.Context(), "screen.input", []byte(`{}`)); err != nil || string(out) != `"screen.input"` {
+		t.Fatalf("%s %v", out, err)
+	}
+	close(hold)
+	if got := <-frame; got != `"screen.frame"` {
+		t.Fatalf("imagem: %s", got)
+	}
+	// O erro do ajudante chega tal como é.
+	if _, err := r.Call(t.Context(), "screen.stop", []byte(`{}`)); err == nil || err.Error() != screen.ErrIdle.Error() {
+		t.Fatal(err)
+	}
+	// O mesmo ajudante serve outra vez; noutra sessão do Windows, outro.
+	r.Call(t.Context(), "screen.start", []byte(`{}`))
+	if launched.Load() != 1 {
+		t.Fatalf("lançados: %d", launched.Load())
+	}
+	who.Store(2)
+	r.Call(t.Context(), "screen.start", []byte(`{}`))
+	if launched.Load() != 2 || killed.Load() != 1 {
+		t.Fatalf("lançados %d, acabados %d", launched.Load(), killed.Load())
+	}
+	who.Store(0)
+	if _, err := r.Call(t.Context(), "screen.start", []byte(`{}`)); err == nil {
+		t.Fatal("sem ninguém na máquina")
+	}
+	// A ligação ao hub caiu.
+	r.Close()
+	if _, err := r.Call(t.Context(), "screen.frame", []byte(`{}`)); !errors.Is(err, screen.ErrOver) || killed.Load() != 2 {
+		t.Fatalf("%v, acabados %d", err, killed.Load())
+	}
+}
+
+// Um ajudante que morre não deixa ninguém à espera, e o seguinte arranca.
+func TestRemoteDies(t *testing.T) {
+	var killed atomic.Int32
+	r := &Remote{Logf: t.Logf, idle: 200 * time.Millisecond, session: func() (uint32, error) { return 1, nil },
+		launch: func(s uint32) (*proc, error) {
+			inR, inW := io.Pipe()
+			outR, outW := io.Pipe()
+			go func() { io.ReadFull(inR, make([]byte, 5)); inR.Close(); outW.Close() }()
+			return &proc{session: s, in: inW, out: outR, kill: func() { killed.Add(1) }}, nil
+		}}
+	if _, err := r.Call(t.Context(), "screen.start", []byte(`{}`)); err == nil || err.Error() != errHelper.Error() {
+		t.Fatalf("%v", err)
+	}
+	r.launch = helper(func(context.Context, string, []byte) ([]byte, error) { return []byte(`{}`), nil }, &killed)
+	if _, err := r.Call(t.Context(), "screen.start", []byte(`{}`)); err != nil {
+		t.Fatal(err)
+	}
+	// Ninguém pede mais nada: o ajudante sai.
+	until(t, "o ajudante sair", func() bool { return killed.Load() == 2 })
+}

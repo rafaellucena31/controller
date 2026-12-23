@@ -15,14 +15,22 @@ import (
 	"time"
 
 	"app/internal/config"
+	"app/internal/desk"
 	"app/internal/protocol"
 	"app/internal/relay"
 	"app/internal/runner"
+	"app/internal/screen"
 	"app/internal/secure"
 	"app/internal/server"
 )
 
 func main() {
+	// O ajudante do ecrã (ver internal/desk): só fala pelos pipes, não lê
+	// configuração nenhuma, e não pode trocar o stdout pela consola.
+	if len(os.Args) == 2 && os.Args[1] == desk.HelperFlag {
+		desk.RunHelper(os.Stdin, os.Stdout, (&screen.Host{}).Call)
+		return
+	}
 	platformInit()
 
 	port := flag.Int("port", 0, "porta TCP a escutar (obrigatório)")
@@ -50,6 +58,11 @@ func main() {
 	relayPin := flag.String("relay-pin", os.Getenv(relay.EnvPin), "SHA-256 do certificado do relay, para certificados autoassinados (ou "+relay.EnvPin+")")
 	relayConfig := flag.String("relay-config", "", "em vez de --relay: ficheiro JSON com url, room e token do relay. É vigiado: "+
 		"sem ficheiro o relay fica à espera, e uma alteração muda de relay sem reiniciar")
+	screenOn := flag.Bool("screen", false, "Windows: deixa ver e controlar o ecrã desta máquina na app móvel, através do hub, mesmo com o COMPILOT fechado. Precisa de --screen-instance e --screen-password-file")
+	screenInstance := flag.String("screen-instance", "", "com --screen: código da instância (o do COMPILOT); só os dispositivos dela veem o ecrã")
+	screenPwFile := flag.String("screen-password-file", "", "com --screen: ficheiro com a password do link do hub (não é a do servidor)")
+	screenRoom := flag.String("screen-room", "compilot", "com --screen: sala do hub no relay (o relay é o de --relay ou --relay-config)")
+	screenHub := flag.String("screen-hub", "", "com --screen: liga diretamente ao hub em host:porta, em vez do relay")
 	version := flag.Bool("version", false, "mostra a versão e sai")
 	flag.Parse()
 
@@ -164,6 +177,18 @@ func main() {
 		defer stop()
 		logger.Printf("configuração do relay em %s (a password continua a ser exigida)", *relayConfig)
 		go relay.Follow(ctx, *relayConfig, fileRoom, relay.FollowEvery, logger.Printf, func(ln net.Listener) { srv.ServeRelay(ln) })
+	}
+	if *screenOn {
+		stop, err := startScreen(screenOptions{
+			instance: *screenInstance, pwFile: *screenPwFile, room: *screenRoom, hub: *screenHub,
+			relay: relayOpts, relayFile: *relayConfig,
+		}, logger)
+		if err != nil {
+			// O ecrã é um extra: sem ele o servidor continua a servir.
+			logger.Printf("AVISO: ecrã desligado: %v", err)
+		} else {
+			defer stop()
+		}
 	}
 	if *noTray {
 		logger.Printf("modo sem tray: a correr até receber um sinal de paragem")

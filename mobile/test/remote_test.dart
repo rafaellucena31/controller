@@ -3,6 +3,7 @@
 import 'dart:async';
 
 import 'package:compilot_mobile/api/models.dart';
+import 'package:compilot_mobile/state/app_state.dart';
 import 'package:compilot_mobile/state/settings.dart';
 import 'package:compilot_mobile/ui/chat/chat_view.dart';
 import 'package:compilot_mobile/ui/machines.dart';
@@ -23,11 +24,12 @@ import 'shots_helpers.dart';
 const _png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
 
 /// O hub passa a mostrar ecrãs: a primeira imagem vem logo, as seguintes esperam.
-void _screens(FakeHub hub, {bool feature = true}) {
+void _screens(FakeHub hub, {bool feature = true, String? own}) {
   hub
     ..on('hub.info', (p, _) => {
           'version': 't',
-          'features': <String>['attach.watch', 'machines', if (feature) 'screen']
+          if (own != null) 'hostname': own,
+          'features': <String>['attach.watch', 'machines', if (feature) 'screen', if (own != null) 'screen.hub']
         })
     ..on('screen.start', (p, _) => {'session': 'e1', 'screen_w': 1920, 'screen_h': 1080})
     ..on(
@@ -238,6 +240,142 @@ void main() {
     expect(_enabled(tester, _openOf(alsName)), true);
 
     await tester.runAsync(app.close);
+  });
+
+  /// Um hub que mostra o ecrã da máquina dele ([own]), com estas máquinas.
+  Future<(FakeHub, AppState)> ownScreen(WidgetTester tester, String own, List<Json> machines) async {
+    setSurface(tester, tablet);
+    final hub = machineHub([...machines, phoneSelf()]);
+    _screens(hub, own: own);
+    hub.onRaw('machine.watch', (p, emit) {
+      emit(current[hub]);
+      return Completer<dynamic>().future;
+    });
+    return (hub, (await tester.runAsync(() => openWithMachines(hub)))!);
+  }
+
+  testWidgets('hub com --screen e sem COMPILOT: a máquina do hub aparece e abre-se pelo hub', (tester) async {
+    final (hub, app) = await ownScreen(tester, 'OS-G0VDC54', []);
+    await tester.pumpWidget(host(app, const RemoteScreen()));
+    await settle(tester);
+    expect(find.textContaining('Ainda nenhum COMPILOT'), findsNothing);
+    expect(find.text('OS-G0VDC54'), findsOneWidget);
+    expect(find.textContaining('online · pelo hub', findRichText: true), findsOneWidget);
+    await tester.tap(_openOf('OS-G0VDC54'));
+    await settle(tester);
+    expect(hub.sent('screen.start').single, {'machine': 'hub'});
+    await tester.pageBack();
+    await settle(tester);
+    expect(hub.sent('screen.stop').single, {'machine': 'hub', 'session': 'e1'});
+
+    // Sem ligação ao hub não se abre.
+    hub.event('link.status', {'connected': false, 'target': 'teste'});
+    await settle(tester);
+    expect(_enabled(tester, _openOf('OS-G0VDC54')), false);
+  });
+
+  testWidgets('COMPILOT e hub na mesma máquina: uma só linha, sempre pelo hub', (tester) async {
+    // O COMPILOT dela está fechado, noutra instância e com a opção desligada: não conta.
+    final (hub, app) = await ownScreen(tester, 'euptfww069.empresa.pt', [
+      {...als(online: false), 'instance': instB, 'visible': true},
+      {...als(), 'id': 'maq-longe-0002', 'name': 'Longe', 'host': 'LONGE', 'screen': true},
+    ]);
+    await tester.pumpWidget(host(app, const RemoteScreen()));
+    await settle(tester);
+    expect(find.text('Abrir'), findsNWidgets(2));
+    expect(find.text('ALS EUPTFWW069'), findsOneWidget);
+    expect(find.textContaining('pelo hub', findRichText: true), findsOneWidget);
+    expect(find.textContaining('outra instância', findRichText: true), findsNothing);
+    final before = app.instance;
+    await tester.tap(_openOf('ALS EUPTFWW069'));
+    await settle(tester);
+    expect(hub.sent('screen.start').single, {'machine': 'hub'});
+    expect(app.instance, before, reason: 'o ecrã do hub não é de instância nenhuma');
+    await tester.pageBack();
+    await settle(tester);
+    // A outra máquina continua a abrir-se pelo COMPILOT dela.
+    await tester.tap(_openOf('Longe'));
+    await settle(tester);
+    expect(hub.sent('screen.start').last, {'machine': 'maq-longe-0002'});
+  });
+
+  testWidgets('COMPILOT fechado e controller-server a mostrar o ecrã: abre-se na mesma', (tester) async {
+    setSurface(tester, tablet);
+    final hub = machineHub([
+      {...als(online: false), 'screen_server': true},
+      phoneSelf(),
+    ]);
+    _screens(hub);
+    hub.onRaw('machine.watch', (p, emit) {
+      emit(current[hub]);
+      return Completer<dynamic>().future;
+    });
+    final app = (await tester.runAsync(() => openWithMachines(hub)))!;
+    await tester.pumpWidget(host(app, const RemoteScreen()));
+    await settle(tester);
+    expect(find.text('online · pelo servidor · COMPILOT fechado', findRichText: true), findsOneWidget);
+    expect(canSeeScreen(app, app.desktops.single), true);
+    await tester.tap(_openOf('ALS EUPTFWW069'));
+    await settle(tester);
+    expect(hub.sent('screen.start').single, {'machine': 'maq-als-0001'});
+    await tester.pageBack();
+    await settle(tester);
+
+    // Sem ligação ao hub não se abre.
+    hub.event('link.status', {'connected': false, 'target': 'teste'});
+    await settle(tester);
+    expect(_enabled(tester, _openOf('ALS EUPTFWW069')), false);
+  });
+
+  testWidgets('a ligar: vê-se que está a ligar, e o erro só aparece se a ligação não vier', (tester) async {
+    setSurface(tester, tablet);
+    final hub = _three();
+    final app = (await tester.runAsync(() => openWithMachines(hub)))!;
+    final m = app.desktops.firstWhere((x) => x.id == 'maq-als-0001');
+    hub.event('link.status', {'connected': false, 'target': 'teste'});
+    final wait = ScreenPage.linkWait;
+    ScreenPage.linkWait = const Duration(seconds: 5);
+    addTearDown(() => ScreenPage.linkWait = wait);
+
+    final ready = Completer<void>();
+    await tester.pumpWidget(host(app, ScreenPage(app: app, machine: m, prepare: () => ready.future)));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('A ligar a «ALS EUPTFWW069»…'), findsOneWidget);
+    expect(find.text('Tentar outra vez'), findsNothing);
+    ready.complete();
+    await tester.pump(const Duration(seconds: 2));
+    expect(find.text('A ligar a «ALS EUPTFWW069»…'), findsOneWidget, reason: 'ainda à espera da ligação');
+    expect(hub.sent('screen.start'), isEmpty);
+
+    // Não veio: agora sim, o erro. E «Tentar outra vez» com ligação abre.
+    await tester.pump(const Duration(seconds: 6));
+    expect(find.text('Sem ligação ao hub.'), findsOneWidget);
+    hub.event('link.status', {'connected': true, 'target': 'teste'});
+    await settle(tester);
+    await tester.tap(find.text('Tentar outra vez'));
+    await settle(tester);
+    expect(hub.sent('screen.start').single, {'machine': 'maq-als-0001'});
+    expect(find.text('Sem ligação ao hub.'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+    await tester.runAsync(app.close);
+    await settle(tester);
+  });
+
+  testWidgets('conversa do hub e folha das máquinas: o botão do ecrã da máquina do hub', (tester) async {
+    final (hub, app) = await ownScreen(tester, 'OS-G0VDC54', []);
+    await tester.pumpWidget(host(app, const Scaffold(body: Column(children: [MachineLine(machineId: 'hub'), MachineBar()]))));
+    await settle(tester);
+    await tester.tap(find.byTooltip('Ver o ecrã de «OS-G0VDC54»'));
+    await settle(tester);
+    expect(hub.sent('screen.start').single, {'machine': 'hub'});
+    await tester.pageBack();
+    await settle(tester);
+    await tester.tap(find.text('Máquinas'));
+    await settle(tester);
+    await tester.tap(find.byTooltip('Ver o ecrã de «OS-G0VDC54»').last);
+    await settle(tester);
+    expect(hub.sent('screen.start').length, 2);
+    expect(hub.sent('screen.start').last, {'machine': 'hub'});
   });
 
   test('porque é que uma máquina não se abre', () async {

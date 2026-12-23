@@ -101,6 +101,9 @@ class HubInfo {
   /// O hub passa o ecrã de uma máquina a outro dispositivo (screen.*).
   bool get screen => features.contains('screen');
 
+  /// O hub mostra também o ecrã da máquina dele, sem COMPILOT (--screen).
+  bool get screenHub => features.contains('screen.hub');
+
   /// O hub dá os pedidos acabados há pouco (turn.watch) e aceita chat.send
   /// numa conversa de outra instância em que a app também está.
   bool get turnDone => features.contains('turn.done');
@@ -275,6 +278,10 @@ class Machine {
   /// dispositivos da mesma instância.
   final bool screen;
 
+  /// O controller-server dessa máquina mostra o ecrã dela, mesmo com o
+  /// COMPILOT fechado (nesse caso [online] é falso e o ecrã abre-se na mesma).
+  final bool screenServer;
+
   const Machine({
     required this.id,
     required this.name,
@@ -287,6 +294,7 @@ class Machine {
     this.seen,
     this.busy = 0,
     this.screen = false,
+    this.screenServer = false,
   });
 
   bool get isDesktop => kind != 'mobile';
@@ -307,6 +315,7 @@ class Machine {
       seen: seen != null && seen.year > 2000 ? seen : null,
       busy: intOf(j['busy']),
       screen: j['screen'] == true,
+      screenServer: j['screen_server'] == true,
     );
   }
 }

@@ -24,6 +24,7 @@ import (
 	"app/internal/link"
 	"app/internal/memory"
 	"app/internal/protocol"
+	"app/internal/screen"
 	"app/internal/secure"
 	"app/internal/tunnel"
 )
@@ -66,6 +67,9 @@ type Config struct {
 	// MemoryExtract permite a memória automática (fase 2), que cada instância
 	// liga nas suas definições.
 	MemoryExtract bool
+	// Screen mostra o ecrã desta máquina, a do hub, aos dispositivos ligados
+	// (screen.go). nil = desligado (o hub sem --screen).
+	Screen *screen.Host
 	// MemRelay é o relay das salas, usado na ausência de configuração própria.
 	MemRelay *MemRelay
 }
@@ -96,6 +100,8 @@ type Hub struct {
 	fileScopes  map[fileScopeKey]string // bilhetes de leitura para ver ficheiros (fileview.go)
 	turns       *turnLog                // o diário dos pedidos (turnlog.go)
 	done        doneLog                 // os pedidos acabados há pouco, para a app móvel (done.go)
+	screens     *machineSet             // os controller-server que mostram o ecrã da sua máquina (screen.go)
+	desk        deskScreens             // a sessão do ecrã desta máquina aberta por um COMPILOT (screen.go)
 	exists      existCache              // se os ficheiros das listas ainda existem (fileexists.go)
 	liveLocks   sync.Map                // sessão -> *sync.Mutex: quem liga ou relança o processo vivo (livetools.go)
 	guestRAM    sync.Map                // marcas de convidado que não se conseguiram gravar (inst/sessão)
@@ -147,7 +153,7 @@ func New(cfg Config) *Hub {
 	if cfg.Lockout <= 0 {
 		cfg.Lockout = 10 * time.Minute
 	}
-	h := &Hub{cfg: cfg, running: map[string]runningTurn{}, finished: map[string]*turnRun{}, live: map[string]*liveSession{}, cowork: newCowork(), machines: newMachineSet(), arts: newArtifactCache(filepath.Join(cfg.Store.dir, "artifacts")), accounts: newAccounts(filepath.Join(cfg.Store.dir, "usage-accounts.json")), extract: &extractor{now: time.Now}, conns: newConnSyncer(), exts: newExtSyncer()}
+	h := &Hub{cfg: cfg, running: map[string]runningTurn{}, finished: map[string]*turnRun{}, live: map[string]*liveSession{}, cowork: newCowork(), machines: newMachineSet(), screens: newMachineSet(), arts: newArtifactCache(filepath.Join(cfg.Store.dir, "artifacts")), accounts: newAccounts(filepath.Join(cfg.Store.dir, "usage-accounts.json")), extract: &extractor{now: time.Now}, conns: newConnSyncer(), exts: newExtSyncer()}
 	h.conversations = make(map[conversationKey]*conversationLock)
 	h.turns = openTurnLog(filepath.Join(cfg.Store.dir, "turns.json"), cfg.Log.Printf)
 	h.reconcileConnectorMarks()
@@ -261,6 +267,10 @@ func (h *Hub) ServeConn(c net.Conn) {
 	lc.Handle("hub.info", h.info)
 	pr := &peer{}
 	defer h.machineGone(lc, pr)
+	defer h.screenGone(lc)
+	lc.Handle("screen.offer", func(_ context.Context, data []byte, _ func([]byte) error) ([]byte, error) {
+		return h.screenOffer(lc, pr, data)
+	})
 	lc.Handle("hub.hello", func(_ context.Context, data []byte, _ func([]byte) error) ([]byte, error) {
 		var req struct {
 			Instance string `json:"instance"`
@@ -411,11 +421,18 @@ type Info struct {
 // conversa: evento compilot_image, "images" nas mensagens de session.history
 // e image.get para os bytes (ver images.go); "turn.done" = turn.watch dá os
 // pedidos acabados há pouco e chat.send aceita "instance" (ver done.go).
-var hubFeatures = []string{"attach.watch", "machines", "files.read", "files.raw", "turn.lookup", "memory.over", "images", "screen", "turn.done"}
+// "screen.offer" = o controller-server de uma máquina pode oferecer o ecrã dela
+// (screen.offer) e machine.list diz "screen_server" (ver screen.go).
+// Só com --screen: "screen.hub" = screen.* aceita "machine": "hub", o ecrã da
+// máquina do próprio hub (ver screen.go).
+var hubFeatures = []string{"attach.watch", "machines", "files.read", "files.raw", "turn.lookup", "memory.over", "images", "screen", "screen.offer", "turn.done"}
 
 func (h *Hub) info(ctx context.Context, _ []byte, _ func([]byte) error) ([]byte, error) {
 	hn, _ := os.Hostname()
 	inf := Info{Version: protocol.Version, Hostname: hn, Claude: "desconhecido", Features: hubFeatures}
+	if h.cfg.Screen != nil {
+		inf.Features = append(append([]string{}, hubFeatures...), "screen.hub")
+	}
 	if cli, ok := h.cfg.Backend.(ClaudeCLI); ok {
 		bin := cli.Bin
 		if bin == "" {

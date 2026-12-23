@@ -18,7 +18,14 @@ type screenDesk struct {
 	mu   sync.Mutex
 	got  []string // "método corpo"
 	fail error
-	hold chan struct{} // se existir, a resposta espera por ele
+	hold chan struct{}     // se existir, a resposta espera por ele
+	says map[string]string // método -> resposta (omissão: {"de": método})
+}
+
+func (s *screenDesk) reply(method, body string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.says = map[string]string{method: body}
 }
 
 func (s *screenDesk) serve(d *desk) {
@@ -26,7 +33,7 @@ func (s *screenDesk) serve(d *desk) {
 		d.lc.Handle(m, func(ctx context.Context, data []byte, _ func([]byte) error) ([]byte, error) {
 			s.mu.Lock()
 			s.got = append(s.got, m+" "+string(data))
-			fail, hold := s.fail, s.hold
+			fail, hold, body := s.fail, s.hold, s.says[m]
 			s.mu.Unlock()
 			if hold != nil {
 				select {
@@ -37,6 +44,9 @@ func (s *screenDesk) serve(d *desk) {
 			}
 			if fail != nil {
 				return nil, fail
+			}
+			if body != "" {
+				return []byte(body), nil
 			}
 			return []byte(`{"de":"` + m + `"}`), nil
 		})

@@ -4,6 +4,9 @@
 // O hub só passa o ecrã a quem está na instância da máquina: abrir uma
 // máquina de outra instância (outra empresa) leva primeiro a app para lá,
 // como escolhê-la na lista das máquinas.
+//
+// Um hub com --screen mostra também o ecrã da máquina onde corre. Se ela já
+// estiver na lista (tem COMPILOT), a linha é a mesma e abre-se pelo hub.
 
 import 'package:flutter/material.dart';
 
@@ -17,11 +20,26 @@ import 'screen_page.dart';
 /// Porque é que não dá para abrir o ecrã de [m] ('' = dá).
 String remoteBlocked(AppState app, Machine m) {
   if (!app.hub.screen) return 'O hub ainda não passa o ecrã das máquinas: falta atualizá-lo.';
+  if (!m.online && m.id == hubMachine) return 'Sem ligação ao hub.';
+  if (m.screenServer) return '';
   if (!m.online) return 'Desligada do hub: o COMPILOT dela não está a correr ou não tem rede.';
   if (!m.screen) {
     return 'Não deixa ver o ecrã. Liga-se nas Definições do COMPILOT dela: «Deixar ver e controlar o ecrã desta máquina».';
   }
   return '';
+}
+
+/// As linhas de um hub: uma por máquina, cada uma com o caminho por onde se abre.
+List<Machine> remoteMachines(AppState app) {
+  final out = <Machine>[];
+  for (final d in app.desktops) {
+    final m = screenTarget(app, d);
+    if (m.id == hubMachine && out.any((x) => x.id == hubMachine)) continue;
+    out.add(m);
+  }
+  final own = hubScreen(app);
+  if (own != null && !out.any((x) => x.id == hubMachine)) out.add(own);
+  return out;
 }
 
 class RemoteScreen extends StatefulWidget {
@@ -36,22 +54,28 @@ class _RemoteScreenState extends State<RemoteScreen> {
   String _opening = '';
 
   Future<void> _open(AppState app, Machine m) async {
+    // Passar para outra instância religa ao hub, e a lista daqui fica vazia por
+    // um instante: a página do ecrã abre já, a dizer que está a ligar.
     if (m.instance != app.instance) {
       setState(() => _opening = _key(app, m));
       try {
-        await app.selectMachine(m);
-        // Quem veio abrir o ecrã não quer a conversa que lá estava aberta por cima dele.
-        app.reopen = null;
-      } catch (e) {
-        if (mounted) showError(context, e);
-        return;
+        await Navigator.of(context).push(MaterialPageRoute<void>(
+            builder: (_) => ScreenPage(app: app, machine: m, prepare: () => _goTo(app, m))));
       } finally {
         if (mounted) setState(() => _opening = '');
       }
-      if (!mounted) return;
+      return;
     }
     // O que a máquina recusar aparece na página, com «Tentar outra vez».
     await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => ScreenPage(app: app, machine: m)));
+  }
+
+  /// Leva a app para a instância da máquina, se ainda não estiver nela.
+  static Future<void> _goTo(AppState app, Machine m) async {
+    if (m.instance == app.instance) return;
+    await app.selectMachine(m);
+    // Quem veio abrir o ecrã não quer a conversa que lá estava aberta por cima dele.
+    app.reopen = null;
   }
 
   static String _key(AppState app, Machine m) => '${app.shellKey}|${m.instance}|${m.id}';
@@ -68,10 +92,12 @@ class _RemoteScreenState extends State<RemoteScreen> {
     // Com vários hubs ligados, as máquinas de todos: abrir um ecrã não obriga a
     // passar para o hub dele.
     final hubs = several ? app.hubs.apps : [app];
-    final desktops = [for (final a in hubs) ...a.desktops];
+    final desktops = [for (final a in hubs) ...remoteMachines(a)];
 
     final Widget body;
-    if (!app.connected && desktops.isEmpty) {
+    if (!app.connected && desktops.isEmpty && (app.switching || app.connecting)) {
+      body = const Center(child: CircularProgressIndicator());
+    } else if (!app.connected && desktops.isEmpty) {
       body = const EmptyState(icon: Icons.cloud_off_outlined, text: 'Sem ligação ao hub.');
     } else if (desktops.isEmpty && !app.hub.machines) {
       body = const EmptyState(icon: Icons.desktop_windows_outlined, text: 'Este hub não tem lista de máquinas.');
@@ -86,8 +112,8 @@ class _RemoteScreenState extends State<RemoteScreen> {
         padding: const EdgeInsets.fromLTRB(12, 0, 12, 24),
         children: [
           for (final a in hubs) ...[
-            if (several && a.desktops.isNotEmpty) SectionTitle(a.profile?.label ?? ''),
-            for (final m in a.desktops)
+            if (several && remoteMachines(a).isNotEmpty) SectionTitle(a.profile?.label ?? ''),
+            for (final m in remoteMachines(a))
               Padding(
                 padding: const EdgeInsets.only(bottom: 10),
                 child: AppScope(
@@ -145,7 +171,7 @@ class _RemoteTile extends StatelessWidget {
           color: p.panel, borderRadius: BorderRadius.circular(12), border: Border.all(color: p.line)),
       padding: const EdgeInsets.fromLTRB(16, 12, 12, 12),
       child: Row(children: [
-        MachineDot(online: m.online, size: 11),
+        MachineDot(online: m.online || m.screenServer, size: 11),
         const SizedBox(width: 14),
         Expanded(
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -156,7 +182,14 @@ class _RemoteTile extends StatelessWidget {
             const SizedBox(height: 2),
             Text.rich(
               TextSpan(children: [
-                TextSpan(text: machineStatus(m), style: TextStyle(color: m.online ? p.ok : p.muted)),
+                if (m.online || !m.screenServer)
+                  TextSpan(text: machineStatus(m), style: TextStyle(color: m.online ? p.ok : p.muted)),
+                if (m.id == hubMachine) TextSpan(text: ' · pelo hub', style: TextStyle(color: p.muted)),
+                // O COMPILOT está fechado, mas o ecrã vê-se na mesma.
+                if (m.screenServer && !m.online) TextSpan(text: 'online', style: TextStyle(color: p.ok)),
+                if (m.screenServer) TextSpan(text: ' · pelo servidor', style: TextStyle(color: p.muted)),
+                if (m.screenServer && !m.online)
+                  TextSpan(text: ' · COMPILOT fechado', style: TextStyle(color: p.muted)),
                 if (other) TextSpan(text: ' · outra instância', style: TextStyle(color: p.muted)),
               ]),
               style: const TextStyle(fontSize: 12.5),

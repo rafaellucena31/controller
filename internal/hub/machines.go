@@ -59,9 +59,12 @@ type Machine struct {
 	// Screen: a máquina deixa outro dispositivo da mesma instância ver e
 	// controlar o ecrã dela (screen.go). É a própria máquina que o decide, e
 	// é ela que volta a conferir em cada pedido.
-	Screen   bool      `json:"screen,omitempty"`
-	Instance string    `json:"instance,omitempty"`
-	Seen     time.Time `json:"seen"` // a última vez que esteve ligada
+	Screen bool `json:"screen,omitempty"`
+	// ScreenServer, só em machine.list: o controller-server dessa máquina
+	// mostra o ecrã dela, mesmo com o COMPILOT fechado (screen.offer).
+	ScreenServer bool      `json:"screen_server,omitempty"`
+	Instance     string    `json:"instance,omitempty"`
+	Seen         time.Time `json:"seen"` // a última vez que esteve ligada
 
 	// Só em machine.list: está ligada agora, e é a ligação que pergunta.
 	Online bool `json:"online,omitempty"`
@@ -114,7 +117,7 @@ func (m *Machine) clean() error {
 		m.Share = "" // não tem ferramentas para emprestar
 		m.Screen = false
 	}
-	m.Online, m.Self = false, false
+	m.Online, m.Self, m.ScreenServer = false, false, false
 	return nil
 }
 
@@ -123,7 +126,7 @@ func (s *Store) SeeMachine(m Machine) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.refresh()
-	m.Online, m.Self, m.Busy = false, false, 0
+	m.Online, m.Self, m.ScreenServer, m.Busy = false, false, false, 0
 	for i := range s.data.Machines {
 		if x := &s.data.Machines[i]; x.ID == m.ID && x.Instance == m.Instance {
 			*x = m
@@ -356,6 +359,7 @@ func (h *Hub) machineListing(pr *peer, all bool) []Machine {
 		m := &list[i]
 		m.Online = h.machines.link(machineKey{m.Instance, m.ID}) != nil
 		m.Self = m.ID == self && m.Instance == inst
+		m.ScreenServer = m.Kind == KindDesktop && h.screens.link(screenKey(m.Instance, m.Host)) != nil
 		m.Busy = busy[machineKey{m.Instance, m.ID}]
 		if m.Online {
 			m.Seen = time.Time{}

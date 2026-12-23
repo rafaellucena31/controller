@@ -97,6 +97,7 @@ type Hub struct {
 	turns       *turnLog                // o diário dos pedidos (turnlog.go)
 	done        doneLog                 // os pedidos acabados há pouco, para a app móvel (done.go)
 	exists      existCache              // se os ficheiros das listas ainda existem (fileexists.go)
+	liveLocks   sync.Map                // sessão -> *sync.Mutex: quem liga ou relança o processo vivo (livetools.go)
 	guestRAM    sync.Map                // marcas de convidado que não se conseguiram gravar (inst/sessão)
 
 	conversations  map[conversationKey]*conversationLock
@@ -340,7 +341,7 @@ func (h *Hub) ServeConn(c net.Conn) {
 	lc.Handle("chat.cancel", with(h.chatCancel))
 	lc.Handle("chat.inject", with(h.chatInject))
 	lc.Handle("remote.set", func(_ context.Context, data []byte, _ func([]byte) error) ([]byte, error) {
-		return h.remoteSet(lc, pr.Instance(), data)
+		return h.remoteSet(lc, pr, data)
 	})
 	lc.Handle("remote.watch", func(ctx context.Context, data []byte, stream func([]byte) error) ([]byte, error) {
 		return h.remoteWatch(ctx, lc, pr.Instance(), data, stream)
@@ -1056,6 +1057,7 @@ func (h *Hub) chat(ctx context.Context, lc *link.Conn, inst string, req ChatRequ
 		// Em controlo remoto a conversa já tem um processo vivo: o pedido vai
 		// para ele (um fork, que cria outra conversa, segue o caminho normal).
 		if lv := h.liveOf(s.ID, inst); lv != nil && !req.Fork {
+			lv = h.healLive(ctx, inst, lv, req)
 			return h.liveChat(ctx, lc, inst, lv, req, stream)
 		}
 	}

@@ -270,6 +270,10 @@ func (s *mcpSession) remoteOp(ctx context.Context, op string, a tools.TransferAr
 			}
 		}
 		text, isErr := callAgentTool(ctx, lc, scope, tools.TransferPrefix+op, args)
+		if s.renewed(ctx, text, isErr) {
+			lc, scope = s.target()
+			text, isErr = callAgentTool(ctx, lc, scope, tools.TransferPrefix+op, args)
+		}
 		res, err := transferReply(text, isErr)
 		switch {
 		case err == nil:

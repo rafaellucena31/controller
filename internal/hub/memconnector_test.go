@@ -156,7 +156,7 @@ func TestConnectorReviewRemoteGuest(t *testing.T) {
 	f := newMemFixture(t)
 	f.h.cfg.Backend = fakeCLI(t)
 	defer f.h.StopRemote()
-	lv, err := f.h.startLive(nil, "", f.gel, "s-gel", "teste", RemoteConf{})
+	lv, err := f.h.startLive(nil, "", "", f.gel, "s-gel", "teste", RemoteConf{})
 	if err != nil {
 		t.Fatal(err)
 	}

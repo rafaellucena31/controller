@@ -77,6 +77,10 @@ type RemoteConf struct {
 	// leitura da app); vazio = pode escrever. Fica aqui para que, ao voltar a
 	// ligar o controlo remoto, o processo nasça com o mesmo papel.
 	Memory string `json:"memory,omitempty"`
+	// Machine é a máquina que empresta as ferramentas, quando o controlo remoto
+	// foi ligado noutro dispositivo (a app móvel); vazio = as de quem o ligou.
+	Machine      string `json:"machine,omitempty"`
+	MachineWrite bool   `json:"machine_write,omitempty"`
 }
 
 type storeData struct {

@@ -51,6 +51,9 @@ type liveSession struct {
 	ctlSeq   int
 	busy     bool
 	quitting bool // o fim foi pedido (não é uma falha)
+	// moved existe se o processo está a ser relançado com outras ferramentas:
+	// fecha-se quando o novo está pronto, e quem vigiava passa para ele.
+	moved chan struct{}
 	// stopped: alguém parou o turno em curso; o resultado dele não vai para
 	// as «Concluídas» (quem o parou já sabe).
 	stopped bool
@@ -85,8 +88,9 @@ var errLiveBusy = errors.New("esta sessão já tem um pedido em curso")
 // startLive lança o processo vivo de uma conversa e liga o Remote Control.
 // lc pode ser nil (o hub a arrancar, sem COMPILOT ligado): o processo fica sem
 // as ferramentas do agent até o COMPILOT o voltar a ligar.
+// away é o que se diz ao modelo quando faltam as ferramentas da máquina.
 // title é o nome que a conversa passa a ter no claude.ai (o do índice).
-func (h *Hub) startLive(lc *link.Conn, scope string, p Project, sessionID, title string, conf RemoteConf) (*liveSession, error) {
+func (h *Hub) startLive(lc *link.Conn, scope, away string, p Project, sessionID, title string, conf RemoteConf) (*liveSession, error) {
 	be, ok := h.cfg.Backend.(LiveBackend)
 	if !ok {
 		return nil, errors.New("este hub não suporta o controlo remoto")
@@ -107,9 +111,10 @@ func (h *Hub) startLive(lc *link.Conn, scope string, p Project, sessionID, title
 	h.running[sessionID] = runningTurn{cancel: stop, instance: p.Instance, project: p.ID}
 	h.mu.Unlock()
 	lv := &liveSession{
-		h: h, id: sessionID, project: p, conf: conf, tools: &mcpSession{}, stop: stop,
+		h: h, id: sessionID, project: p, conf: conf, tools: &mcpSession{away: away}, stop: stop,
 		done: make(chan struct{}), watchers: map[*link.Conn]*watcher{}, ctl: map[string]chan ctlReply{},
 	}
+	lv.tools.renew = lv.renewTools
 	lv.tools.changes = h.trackFiles(p, sessionID, EngineClaude, false)
 	lv.tools.changes.watch(lv.event)
 	lv.tools.mem = h.chatMemory(p, sessionID, EngineClaude, ChatRequest{Memory: conf.Memory}, mode, nil)
@@ -203,11 +208,14 @@ func (h *Hub) dropLive(lv *liveSession) {
 
 // ResumeRemote volta a ligar o controlo remoto das conversas que o tinham
 // ligado quando o hub parou. Ficam sem as ferramentas do agent até o COMPILOT
-// se ligar e as pedir (remote.set).
+// se ligar e as pedir (remote.set) ou, se foram ligadas noutro dispositivo, até
+// a máquina delas voltar (machineBack).
 func (h *Hub) ResumeRemote() {
 	for _, e := range h.cfg.Store.RemoteSessions() {
 		go func(e RemoteEntry) {
-			lv, err := h.startLive(nil, "", e.Project, e.Session.ID, e.Session.Title, *e.Session.Remote)
+			defer h.lockLive(e.Session.ID)()
+			lc, scope, away := h.liveTools(context.Background(), nil, "", e.Project, e.Session.ID, *e.Session.Remote)
+			lv, err := h.startLive(lc, scope, away, e.Project, e.Session.ID, e.Session.Title, *e.Session.Remote)
 			if err != nil {
 				h.cfg.Log.Printf("controlo remoto não religado: projeto=%s sessão=%s: %v", e.Project.Name, e.Session.ID, err)
 				return
@@ -580,6 +588,9 @@ func (lv *liveSession) finish(werr error) {
 	lv.mu.Lock()
 	quitting := lv.quitting
 	ws := lv.watchers
+	if lv.moved != nil {
+		ws = nil // passam para o processo novo (remoteWatch)
+	}
 	lv.watchers = map[*link.Conn]*watcher{}
 	lv.owner = nil
 	lv.mu.Unlock()
@@ -613,13 +624,18 @@ type RemoteRequest struct {
 	Mode    string `json:"mode,omitempty"`
 	Scope   string `json:"scope,omitempty"`  // bilhete do agent para as ferramentas, válido enquanto estiver ligado
 	Memory  string `json:"memory,omitempty"` // "read": a conversa só lê a memória
+	// Machine, num pedido de outro dispositivo (a app móvel), é a máquina que
+	// empresta as ferramentas, como no chat.send; MachineWrite pede escrita.
+	Machine      string `json:"machine,omitempty"`
+	MachineWrite bool   `json:"machine_write,omitempty"`
 }
 
 // remoteSet liga ou desliga o controlo remoto de uma conversa. Ligar uma que
 // já está ligada só passa as ferramentas para esta ligação ao COMPILOT, a não
 // ser que as ferramentas ou as opções tenham mudado: aí o processo é relançado
 // (o link do claude.ai fica o mesmo).
-func (h *Hub) remoteSet(lc *link.Conn, inst string, data []byte) ([]byte, error) {
+func (h *Hub) remoteSet(lc *link.Conn, pr *peer, data []byte) ([]byte, error) {
+	inst := pr.Instance()
 	var req RemoteRequest
 	if err := decode(data, &req); err != nil {
 		return nil, err
@@ -635,6 +651,7 @@ func (h *Hub) remoteSet(lc *link.Conn, inst string, data []byte) ([]byte, error)
 	if req.Enabled && s.Engine == EngineCodex {
 		return nil, errors.New("o controlo remoto só existe nas conversas com o Claude")
 	}
+	defer h.lockLive(s.ID)()
 	if !req.Enabled {
 		if lv := h.liveOf(s.ID, inst); lv != nil {
 			h.dropLive(lv)
@@ -654,6 +671,13 @@ func (h *Hub) remoteSet(lc *link.Conn, inst string, data []byte) ([]byte, error)
 		return nil, errors.New("memory inválido: use \"read\" ou nada")
 	}
 	conf := RemoteConf{Model: req.Model, Effort: req.Effort, Mode: req.Mode, Memory: req.Memory}
+	if self, _ := pr.Machine(); req.Machine != "" && req.Machine != self && req.Machine != MachineHub {
+		m, ok := h.cfg.Store.Machine(req.Machine, inst)
+		if !ok || m.Kind != KindDesktop {
+			return nil, errors.New("máquina desconhecida nesta instância")
+		}
+		conf.Machine, conf.MachineWrite = m.ID, req.MachineWrite
+	}
 
 	h.mu.Lock()
 	rt, running := h.running[s.ID]
@@ -662,19 +686,20 @@ func (h *Hub) remoteSet(lc *link.Conn, inst string, data []byte) ([]byte, error)
 	if running && rt.live == nil {
 		return nil, errors.New("esta conversa tem um pedido em curso: espera que acabe")
 	}
+	lc, scope, away := h.liveTools(context.Background(), lc, req.Scope, p, s.ID, conf)
 	if lv != nil {
-		_, names := agentTools(context.Background(), lc, req.Scope, h.canCopy(modes[req.Mode]))
+		_, names := agentTools(context.Background(), lc, scope, h.canCopy(modes[req.Mode]))
 		same := strings.Join(names, ",") == lv.names && lv.conf.Model == conf.Model && lv.conf.Effort == conf.Effort && lv.conf.Mode == conf.Mode
 		if same || lv.isBusy() {
 			// O mesmo processo (a meio de um turno não se relança): só muda a
 			// ligação por onde vão as ferramentas.
-			lv.tools.retarget(lc, req.Scope)
+			lv.tools.retarget(lc, scope)
 			// O papel na memória muda sem relançar: é conferido em cada chamada.
 			lv.tools.mem.setRole(liveMemRole(conf))
 			lv.mu.Lock()
 			url := lv.url
-			changed := lv.conf.Memory != conf.Memory
-			lv.conf.Memory = conf.Memory
+			changed := lv.conf.Memory != conf.Memory || lv.conf.Machine != conf.Machine || lv.conf.MachineWrite != conf.MachineWrite
+			lv.conf.Memory, lv.conf.Machine, lv.conf.MachineWrite = conf.Memory, conf.Machine, conf.MachineWrite
 			saved := lv.conf
 			lv.mu.Unlock()
 			if changed {
@@ -682,18 +707,11 @@ func (h *Hub) remoteSet(lc *link.Conn, inst string, data []byte) ([]byte, error)
 			}
 			return reply(map[string]any{"enabled": true, "url": url})
 		}
-		h.dropLive(lv)
-		lv.shutdown()
 	}
-	lv, err := h.startLive(lc, req.Scope, p, s.ID, s.Title, conf)
+	lv, err := h.launchLive(lv, lc, scope, away, p, s, conf)
 	if err != nil {
-		h.cfg.Log.Printf("controlo remoto falhou: projeto=%s sessão=%s: %v", p.Name, s.ID, err)
 		return nil, err
 	}
-	if err := h.cfg.Store.SetRemote(s.ID, &lv.conf); err != nil {
-		h.cfg.Log.Printf("gravar índice: %v", err)
-	}
-	h.cfg.Log.Printf("controlo remoto ligado: projeto=%s sessão=%s ferramentas=%d %s (a conversa fica aberta no claude.ai desta conta)", p.Name, s.ID, lv.toolCount(), lv.url)
 	return reply(map[string]any{"enabled": true, "url": lv.url})
 }
 
@@ -720,15 +738,33 @@ func (h *Hub) remoteWatch(ctx context.Context, lc *link.Conn, inst string, data 
 	if lv == nil {
 		return reply(map[string]string{"state": "off"})
 	}
-	w := lv.watch(lc, stream)
-	defer lv.unwatch(lc, w)
-	select {
-	case <-w.gone:
-		return reply(map[string]string{"state": "replaced"})
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-lv.done:
-		return reply(map[string]string{"state": "off"})
+	for {
+		w := lv.watch(lc, stream)
+		select {
+		case <-w.gone:
+			return reply(map[string]string{"state": "replaced"})
+		case <-ctx.Done():
+			lv.unwatch(lc, w)
+			return nil, ctx.Err()
+		case <-lv.done:
+		}
+		// O processo acabou. Se foi relançado, a vigia segue no novo.
+		lv.mu.Lock()
+		moved := lv.moved
+		lv.mu.Unlock()
+		if moved == nil {
+			return reply(map[string]string{"state": "off"})
+		}
+		select {
+		case <-moved:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		if lv = h.liveOf(req.Session, inst); lv == nil {
+			off, _ := json.Marshal(map[string]any{"type": "compilot_remote", "state": "off"})
+			stream(off)
+			return reply(map[string]string{"state": "off"})
+		}
 	}
 }
 

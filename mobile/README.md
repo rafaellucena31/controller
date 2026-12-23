@@ -18,7 +18,7 @@ Flutter (Dart)  ──ws local──►  núcleo Go (dentro da app)  ──Noise
 | Ficheiros | Os ficheiros que a conversa criou, alterou ou apagou, com filtro, e os que o modelo pôs na lista com `share_file` (o que um script baixou ou gerou, ou um que se quer só abrir: «partilhado»); os que entretanto deixaram de existir vêm riscados como apagados (há um filtro para os esconder) e os das pastas de temporários ficam num grupo fechado; tocar num abre o conteúdo, lido pelo hub na máquina onde ele está; um PDF ou um Excel abrem-se noutra app |
 | Opções | Modo (bypass, só leitura, plan), motor (Claude ou Codex), modelo e esforço |
 | Uso | Limites das contas e tamanho da conversa |
-| Controlo remoto | Ligar e desligar, abrir no claude.ai, acompanhar o que lá se escreve |
+| Controlo remoto | Ligar e desligar (com as ferramentas da máquina da conversa), abrir no claude.ai, acompanhar o que lá se escreve |
 | Memória | Por rever, notas, diário, pesquisa, grafo, lixo, memória externa, automática, pelo relay |
 | Coworking | Criar e revogar links, ver quem está ligado |
 | Artefactos | `/copia <link>`: ver os ficheiros da cópia guardada no hub |

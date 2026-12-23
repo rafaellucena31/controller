@@ -172,6 +172,27 @@ void main() {
     expect(chat.remoteUrl, '');
   });
 
+  // Sem a máquina, o processo vivo ficava com as ferramentas do tablet: nenhumas.
+  testWidgets('controlo remoto: leva a máquina da conversa, com escrita só no modo que a tem', (tester) async {
+    final hub = demoHub();
+    hub.on('hub.info', (p, _) => {'version': 't', 'features': <String>['attach.watch', 'machines']});
+    hub.on('remote.set', (p, _) => {'url': p['enabled'] == true ? 'https://claude.ai/code/session_x' : ''});
+    hub.on('remote.watch', (p, emit) => Completer<dynamic>().future);
+    final (app, chat, _) = await openChat(tester, hub, 's1');
+    chat.machine = 'maq-ws-00001';
+    await app.chats.toggleRemote(chat);
+    await settle(tester);
+    expect(hub.sent('remote.set').last,
+        {'session': 's1', 'enabled': true, 'mode': 'bypassPermissions', 'machine': 'maq-ws-00001', 'machine_write': true});
+
+    await app.chats.toggleRemote(chat);
+    app.settings.options.mode = 'readonly';
+    await app.chats.toggleRemote(chat);
+    await settle(tester);
+    expect(hub.sent('remote.set').last,
+        {'session': 's1', 'enabled': true, 'mode': 'bypassPermissions', 'memory': 'read', 'machine': 'maq-ws-00001'});
+  });
+
   testWidgets('controlo remoto já ligado noutro dispositivo: aparece ligado e nunca se volta a ligar', (tester) async {
     final hub = demoHub();
     hub.on('remote.set', (p, _) => fail('remote.set não pode ser chamado: ${p['enabled']}'));

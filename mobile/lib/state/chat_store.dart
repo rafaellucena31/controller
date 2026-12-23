@@ -1171,16 +1171,21 @@ class ChatStore {
 
   // --- controlo remoto ---
 
-  Json _remoteOptions() {
+  Json _remoteOptions(Chat chat) {
     final o = app.settings.options;
     final s = app.settings;
     final model = o.model.isNotEmpty ? o.model : s.defaultModel;
     final effort = o.effort.isNotEmpty ? o.effort : s.defaultEffort;
+    final via = app.hub.machines ? chat.machine : '';
     return {
       if (model.isNotEmpty) 'model': model,
       if (effort.isNotEmpty) 'effort': effort,
       'mode': o.mode == 'plan' ? 'plan' : 'bypassPermissions',
       if (o.mode == 'readonly') 'memory': 'read',
+      // O tablet não tem ferramentas suas: as do processo vivo são as da
+      // máquina da conversa, como num pedido normal (_sendParams).
+      if (via.isNotEmpty) 'machine': via,
+      if (via.isNotEmpty && via != hubMachine && o.mode == 'bypassPermissions') 'machine_write': true,
     };
   }
 
@@ -1205,7 +1210,7 @@ class ChatStore {
           return false;
         }
       }
-      final url = await _api.setRemote(chat.key, !on, options: on ? const {} : _remoteOptions());
+      final url = await _api.setRemote(chat.key, !on, options: on ? const {} : _remoteOptions(chat));
       chat.remoteUrl = on ? '' : url;
       if (!on) unawaited(_watchRemote(chat));
       return true;

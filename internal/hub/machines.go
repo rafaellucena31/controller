@@ -601,6 +601,12 @@ func (h *Hub) machineBack(inst string, m Machine, lc *link.Conn) {
 		r.tools.retarget(lc, g.Scope)
 		h.cfg.Log.Printf("máquina %s voltou: o pedido da sessão=%s retoma as ferramentas dela", m.Name, r.session)
 	}
+	// E os processos vivos (controlo remoto) ligados a partir de outro dispositivo.
+	for _, e := range h.cfg.Store.RemoteSessions() {
+		if e.Project.Instance == inst && e.Session.Remote.Machine == m.ID {
+			go h.refreshLive(inst, e.Session.ID, m.ID)
+		}
+	}
 }
 
 // tagMachine dá à conversa a máquina do pedido, se ela ainda não tem nenhuma.

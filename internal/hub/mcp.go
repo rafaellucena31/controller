@@ -109,6 +109,9 @@ type mcpSession struct {
 	// depois da queda) em vez de falhar logo.
 	patient bool
 	wait    time.Duration // quanto espera; 0 = reconnectWait
+	// renew, num processo vivo, pede outro bilhete à máquina quando o atual
+	// acabou: ela só guarda os últimos que deu, e o processo dura dias.
+	renew   func(context.Context) (*link.Conn, string, bool)
 	changed chan struct{} // fechado a cada retarget, para acordar quem espera
 	downAt  time.Time     // quando se deu pela queda da ligação atual
 
@@ -124,6 +127,9 @@ var reconnectWait = 15 * time.Minute
 
 const (
 	toolOffline = "error: COMPILOT lost its connection to the hub and has not come back, so the remote machine cannot be reached right now. Do not guess what is in its files or what its commands would print: finish what does not need it and tell the user what is left to do."
+	// toolEnded é a resposta do agent a um bilhete que já não vale: a
+	// ferramenta não chegou a correr.
+	toolEnded   = "the permission for this request has ended"
 	toolDropped = "error: the connection to the remote machine dropped while this call was running, and it is back now. The call may or may not have completed there: check its effect before repeating it."
 )
 
@@ -203,6 +209,26 @@ func (s *mcpSession) invoke(ctx context.Context, name string, args json.RawMessa
 
 // invokeFull é invoke com tudo o que o agent devolveu (as imagens também).
 func (s *mcpSession) invokeFull(ctx context.Context, name string, args json.RawMessage) ToolResult {
+	res := s.invokeOnce(ctx, name, args)
+	if s.renewed(ctx, res.Text, res.IsError) {
+		return s.invokeOnce(ctx, name, args)
+	}
+	return res
+}
+
+// renewed diz se a chamada foi recusada por o bilhete ter acabado e já há outro.
+func (s *mcpSession) renewed(ctx context.Context, text string, isErr bool) bool {
+	if !isErr || s.renew == nil || strings.TrimPrefix(text, "error: ") != toolEnded {
+		return false
+	}
+	lc, scope, ok := s.renew(ctx)
+	if ok {
+		s.retarget(lc, scope)
+	}
+	return ok
+}
+
+func (s *mcpSession) invokeOnce(ctx context.Context, name string, args json.RawMessage) ToolResult {
 	lc, scope := s.target()
 	if !s.patient || lc == nil {
 		return invokeAgent(ctx, lc, scope, name, args, s.changes)

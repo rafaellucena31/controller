@@ -123,7 +123,7 @@ func TestFilesLiveReservation(t *testing.T) {
 	h.cfg.Backend = fakeCLI(t)
 	t.Cleanup(h.StopRemote)
 	h.running[id] = runningTurn{instance: p.Instance, project: p.ID}
-	if _, err := h.startLive(nil, "", p, id, "", RemoteConf{}); err == nil {
+	if _, err := h.startLive(nil, "", "", p, id, "", RemoteConf{}); err == nil {
 		t.Error("iniciou controlo remoto numa sessão ocupada")
 	}
 	if _, err := os.Stat(h.filePath(id)); !os.IsNotExist(err) {

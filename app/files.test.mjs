@@ -197,6 +197,17 @@ test('Voltar ao editor conserva bandeja e agent até a saída ser confirmada', a
   assert.deepEqual(stopped.sort(), ['agent', 'browser', 'pinned', 'tray']);
 });
 
+test('nome da app nas notificações do Windows', async () => {
+  const source = await readFile(new URL('./src/main/pinned.ts', import.meta.url), 'utf8');
+  const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } });
+  const exports = {};
+  runInNewContext(outputText, { exports, process, require: () => ({}) });
+  const [name, image] = exports.identityArgs('COMPILOT.Desktop.22355', 'COMPILOT «casa»', 'C:\\a b\\x.png');
+  assert.equal(name[1], 'HKCU\\Software\\Classes\\AppUserModelId\\COMPILOT.Desktop.22355');
+  assert.deepEqual([...name.slice(2)], ['/v', 'DisplayName', '/t', 'REG_SZ', '/d', 'COMPILOT «casa»', '/f']);
+  assert.deepEqual([...image.slice(2)], ['/v', 'IconUri', '/t', 'REG_SZ', '/d', 'C:\\a b\\x.png', '/f']);
+});
+
 test('repositório, worktree com gitdir relativo, submódulo e HEAD destacado', async t => {
   const root = await temp(t);
   const git = join(root, '.git');

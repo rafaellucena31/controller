@@ -103,6 +103,38 @@ export function taskbarIcon(iconDir: string, img: NativeImage): TaskbarIcon | nu
   }
 }
 
+/** Os comandos do reg.exe que dão nome e imagem a uma identidade. */
+export function identityArgs(appId: string, name: string, png: string): string[][] {
+  const key = `HKCU\\Software\\Classes\\AppUserModelId\\${appId}`;
+  return [
+    ['add', key, '/v', 'DisplayName', '/t', 'REG_SZ', '/d', name, '/f'],
+    ['add', key, '/v', 'IconUri', '/t', 'REG_SZ', '/d', png, '/f'],
+  ];
+}
+
+let named = '';
+
+/**
+ * Diz ao Windows que nome e imagem mostrar nas notificações desta identidade:
+ * sem isto aparecia o próprio código («COMPILOT.Desktop.22355…»).
+ */
+export function nameIdentity(icon: TaskbarIcon, name: string, img: NativeImage, log: (line: string) => void): void {
+  if (process.platform !== 'win32' || named === `${icon.appId}\n${name}`) return;
+  named = `${icon.appId}\n${name}`;
+  const png = icon.file.replace(/\.ico$/, '.png');
+  try {
+    if (!existsSync(png)) writeFileSync(png, img.resize({ width: 256, height: 256, quality: 'best' }).toPNG());
+  } catch (err) {
+    log(`imagem das notificações: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  const reg = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'reg.exe');
+  for (const args of identityArgs(icon.appId, name, png)) {
+    execFile(reg, args, { windowsHide: true, timeout: 15_000 }, (err) => {
+      if (err) log(`nome nas notificações do Windows: ${err.message.trim().split('\n')[0]}`);
+    });
+  }
+}
+
 let deps: PinnedDeps | null = null;
 let running = false;
 let again = false;

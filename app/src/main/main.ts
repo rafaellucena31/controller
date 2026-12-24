@@ -11,7 +11,7 @@ import { accessSync, appendFileSync, closeSync, constants, existsSync, ftruncate
 import { homedir, hostname } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { initPinned, stopPinned, syncPinned, taskbarIcon } from './pinned';
+import { initPinned, stopPinned, syncPinned, nameIdentity, taskbarIcon } from './pinned';
 import { deleteEnv, listEnv, revealEnv, setEnv } from './envvars';
 import { confirmFileClose, registerFiles } from './files-ipc';
 import { browserSettingsChanged, browserTitleChanged, initBrowser, openBrowser, stopBrowser } from './browser';
@@ -465,7 +465,8 @@ function hideToTray(e: { preventDefault(): void }): void {
   settings.trayHint = true;
   saveSettings();
   tray.displayBalloon({
-    iconType: 'info',
+    iconType: 'custom',
+    icon: appIconImage(),
     noSound: true,
     title: `${appTitle()} continua a trabalhar`,
     content: 'Está aqui, junto ao relógio. Para o fechar mesmo, usa «Sair» neste ícone.',
@@ -518,6 +519,7 @@ function setTaskbarDetails(w: BrowserWindow): void {
   const icon = taskbarIcon(appearanceDir(), appIconImage());
   if (!icon) return;
   app.setAppUserModelId(icon.appId);
+  nameIdentity(icon, appTitle(), appIconImage(), (line) => fileLog(`${stamp()} COMPILOT: ${line}`));
   w.setAppDetails({
     appId: icon.appId,
     appIconPath: icon.file,

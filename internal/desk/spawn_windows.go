@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 	"unsafe"
 
@@ -57,8 +58,8 @@ func where(login bool) (place, error) {
 		if windows.WTSQueryUserToken(s.SessionID, &t) != nil {
 			continue // o ecrã de início de sessão: ainda não há utilizador
 		}
+		at := place{session: s.SessionID, login: login && (locked(s.SessionID) || signIn(t))}
 		t.Close()
-		at := place{session: s.SessionID, login: login && locked(s.SessionID)}
 		if s.SessionID == console {
 			return at, nil
 		}
@@ -71,6 +72,23 @@ func where(login bool) (place, error) {
 		return place{session: console, login: true}, nil
 	}
 	return place{}, errNobody
+}
+
+// signIn diz se a conta é uma das que o Windows usa, numa sessão à parte, para
+// mostrar páginas do próprio início de sessão (entrada web, repor a password).
+// Faz parte do ecrã de início de sessão: ainda ninguém entrou.
+func signIn(t windows.Token) bool {
+	u, err := t.GetTokenUser()
+	if err != nil {
+		return false
+	}
+	name, domain, _, err := u.User.Sid.LookupAccount("")
+	return err == nil && signInAccount(name, domain)
+}
+
+func signInAccount(name, domain string) bool {
+	host, err := os.Hostname()
+	return err == nil && strings.EqualFold(domain, host) && (strings.EqualFold(name, "WsiAccount") || strings.EqualFold(name, "defaultuser1"))
 }
 
 var procQuerySession = windows.NewLazySystemDLL("wtsapi32.dll").NewProc("WTSQuerySessionInformationW")

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"app/internal/screen"
@@ -179,6 +180,7 @@ type Remote struct {
 	viewer json.RawMessage // o nome de quem está a ver, para o ajudante seguinte
 	shown  string          // o id da sessão, tal como quem está a ver o conhece
 	inner  string          // o id dela no ajudante de agora
+	moves  atomic.Int64    // quantas vezes se trocou de ajudante
 }
 
 // oldProc é quanto o ajudante anterior ainda dura depois da troca, para
@@ -187,7 +189,9 @@ const oldProc = 4 * time.Second
 
 // switchWait é quanto se insiste a passar para o outro ajudante: enquanto se
 // entra ou se bloqueia, o ecrã pode não se deixar copiar por um instante.
-var switchWait = 6 * time.Second
+var switchWait = 12 * time.Second
+
+const retryPause = 300 * time.Millisecond
 
 func (r *Remote) spawn(at place) (*proc, error) {
 	p, err := r.launch(at)
@@ -241,37 +245,40 @@ func (r *Remote) start(ctx context.Context, data []byte) ([]byte, error) {
 }
 
 // follow devolve o ajudante e o id da sessão nele, depois de trocar de
-// ajudante se o ecrã passou para outro sítio.
-func (r *Remote) follow(ctx context.Context, session string, stop bool) (*proc, string, error) {
+// ajudante se o ecrã passou para outro sítio, ou se o de lá morreu com a sessão
+// do Windows onde estava (acontece ao entrar, quando ela muda). mine diz se o
+// pedido é da sessão em curso.
+func (r *Remote) follow(ctx context.Context, session string, stop bool, end time.Time) (p *proc, inner string, mine bool, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.p == nil || session == "" {
-		return nil, "", screen.ErrOver
+		return nil, "", false, screen.ErrOver
 	}
-	if session != r.shown || stop || !r.p.alive() || r.p.quiet(screen.DefaultEnv().Idle) {
-		if session == r.shown {
+	mine = session == r.shown
+	if !mine || stop || r.p.quiet(screen.DefaultEnv().Idle) {
+		if mine {
 			session = r.inner
 			if stop {
 				r.shown = "" // acabou: uma troca de ajudante já não a reabre
 			}
 		}
-		return r.p, session, nil // o ajudante diz porque é que já não vale
+		return r.p, session, false, nil // o ajudante diz porque é que já não vale
 	}
-	for end := time.Now().Add(switchWait); ; {
+	for {
 		at, err := r.where()
-		if err == nil && at == r.p.at {
-			return r.p, r.inner, nil
+		if err == nil && at == r.p.at && r.p.alive() {
+			return r.p, r.inner, true, nil
 		}
 		if err == nil {
-			err = r.move(ctx, at)
-			if err == nil {
-				return r.p, r.inner, nil
+			if err = r.move(ctx, at); err == nil {
+				return r.p, r.inner, true, nil
 			}
 		}
-		if time.Now().After(end) || ctx.Err() != nil {
-			return nil, "", err
+		if ctx.Err() != nil || time.Now().After(end) {
+			r.Logf("ecrã: não foi possível passar para onde o ecrã está agora: %v", err)
+			return nil, "", true, err
 		}
-		time.Sleep(300 * time.Millisecond)
+		time.Sleep(retryPause)
 	}
 }
 
@@ -298,6 +305,8 @@ func (r *Remote) move(ctx context.Context, at place) error {
 	old := r.p
 	time.AfterFunc(oldProc, old.close)
 	r.p, r.inner = p, s.Session
+	r.moves.Add(1)
+	r.Logf("ecrã: a imagem passou para a sessão %d (início de sessão: %v)", at.session, at.login)
 	return nil
 }
 
@@ -312,15 +321,54 @@ func (r *Remote) Call(ctx context.Context, method string, data []byte) ([]byte, 
 	}
 	var session string
 	json.Unmarshal(req["session"], &session)
-	p, inner, err := r.follow(ctx, session, method == "screen.stop")
-	if err != nil {
-		return nil, err
+	moves, end := r.moves.Load(), time.Now().Add(switchWait)
+	for {
+		p, inner, mine, err := r.follow(ctx, session, method == "screen.stop", end)
+		if err != nil {
+			return nil, err
+		}
+		if method == "screen.input" && r.moves.Load() != moves {
+			// Foi escrito para o ecrã de antes: o resto de uma password não
+			// pode ir parar a uma janela do ambiente de trabalho.
+			return dropped, nil
+		}
+		req["session"], _ = json.Marshal(inner)
+		body, err := json.Marshal(req)
+		if err != nil {
+			return nil, err
+		}
+		out, err := p.call(ctx, method, body)
+		if err == nil || !mine || ctx.Err() != nil {
+			return out, err
+		}
+		if p.alive() && final(err) {
+			return nil, err
+		}
+		if method != "screen.frame" { // repetir podia escrever duas vezes
+			if at, werr := r.where(); !p.alive() || werr != nil || at != p.at {
+				return dropped, nil // o ecrã está a mudar: a imagem seguinte já é a nova
+			}
+			return nil, err
+		}
+		if time.Now().After(end) {
+			r.Logf("ecrã: sem imagem: %v", err)
+			return nil, err
+		}
+		time.Sleep(retryPause)
 	}
-	req["session"], _ = json.Marshal(inner)
-	if data, err = json.Marshal(req); err != nil {
-		return nil, err
+}
+
+// dropped é a resposta a gestos que não se entregaram por o ecrã ter mudado.
+var dropped = []byte(`{"sent":0}`)
+
+// final diz se a sessão acabou mesmo (do ajudante só vem o texto do erro).
+func final(err error) bool {
+	for _, e := range []error{screen.ErrOver, screen.ErrEnded, screen.ErrIdle, screen.ErrOther} {
+		if err.Error() == e.Error() {
+			return true
+		}
 	}
-	return p.call(ctx, method, data)
+	return false
 }
 
 // reap acaba com o ajudante quando já ninguém o usa.

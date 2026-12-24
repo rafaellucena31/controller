@@ -266,20 +266,38 @@ func TestRemoteFollowsLogin(t *testing.T) {
 	mu.Unlock()
 	// Bloqueou-se outra vez.
 	move(place{session: 1, login: true})
+	// O que se escreveu para o ecrã de antes não chega ao novo; o seguinte sim.
+	if err := ask("screen.input", `{"session":"a","n":1}`); err != nil || last() != `d screen.start {"viewer":"Tablet"}` {
+		t.Fatalf("%v %s", err, last())
+	}
 	if err := ask("screen.input", `{"session":"a"}`); err != nil || last() != `d screen.input {"session":"d"}` {
 		t.Fatalf("%v %s", err, last())
 	}
+	// Ao entrar, o Windows fecha a sessão do ecrã de início e o ajudante morre
+	// com ela, com um pedido de imagem a meio: quem vê não dá por nada.
+	if err := ask("screen.frame", `{"session":"a"}`); err != nil {
+		t.Fatal(err)
+	}
+	r.p.close()
+	move(place{session: 2})
+	if err := ask("screen.frame", `{"session":"a"}`); err != nil || last() != `e screen.frame {"session":"e"}` {
+		t.Fatalf("%v %s", err, last())
+	}
+	r.p.close()
+	if err := ask("screen.input", `{"session":"a"}`); err != nil || last() != `f screen.start {"viewer":"Tablet"}` {
+		t.Fatalf("%v %s", err, last())
+	}
 	// Um id que não é o desta sessão não a apanha.
-	if err := ask("screen.input", `{"session":"zz"}`); err != nil || last() != `d screen.input {"session":"zz"}` {
+	if err := ask("screen.input", `{"session":"zz"}`); err != nil || last() != `f screen.input {"session":"zz"}` {
 		t.Fatalf("%v %s", err, last())
 	}
 	// Parada, uma mudança de ecrã já não a reabre.
-	if err := ask("screen.stop", `{"session":"a"}`); err != nil || last() != `d screen.stop {"session":"d"}` {
+	if err := ask("screen.stop", `{"session":"a"}`); err != nil || last() != `f screen.stop {"session":"f"}` {
 		t.Fatalf("%v %s", err, last())
 	}
 	move(place{session: 1})
 	ask("screen.frame", `{"session":"a"}`)
-	if n != 4 {
+	if n != 6 {
 		t.Fatalf("reabriu: %d ajudantes", n)
 	}
 	r.Close()

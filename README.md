@@ -362,7 +362,7 @@ app ──► hub ─┬─► controller-server --screen ──► ajudante na 
              └─► agent (COMPILOT), se não houver servidor com --screen
 ```
 
-- **Entrar no Windows à distância:** com `controller-server --screen --screen-login` (no instalador, `-ScreenLogin`) vê-se também o ecrã bloqueado e o de início de sessão, mesmo com a máquina acabada de reiniciar e sem ninguém. Desligado por omissão. Só nesses dois casos o ajudante corre como SYSTEM, porque o Windows não deixa lá chegar mais ninguém; mal se entra, passa sozinho para o ajudante normal, e quem está a ver continua na mesma sessão. Continua a ser precisa a password (ou o PIN) do Windows. Os pedidos de privilégios (UAC) não ficam acessíveis por aqui.
+- **Entrar no Windows à distância:** com `controller-server --screen --screen-login` (no instalador, `-ScreenLogin`) vê-se também o ecrã bloqueado e o de início de sessão, mesmo com a máquina acabada de reiniciar e sem ninguém. Desligado por omissão. Só nesses dois casos o ajudante corre como SYSTEM, porque o Windows não deixa lá chegar mais ninguém; mal se entra, passa sozinho para o ajudante normal, e quem está a ver continua na mesma sessão, também quando o Windows muda de sessão pelo caminho (trocar de utilizador, a página web de «Repor palavra-passe»). O que se escrever no instante da troca não é entregue, para o resto de uma password não ir parar a outra janela. Continua a ser precisa a password (ou o PIN) do Windows. Os pedidos de privilégios (UAC) não ficam acessíveis por aqui.
 
   ```text
   máquina reinicia ─► controller-server (SYSTEM, no arranque) ─► hub ─► app: ecrã de início de sessão

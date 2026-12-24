@@ -1,36 +1,42 @@
 ---
 name: controller
-description: Use para operar a máquina Windows remota EUPTFWW069 (192.168.68.119) através do serviço controller: correr comandos de shell, ler e escrever ficheiros, e atualizar o próprio servidor. Aciona quando o utilizador quer executar algo "na outra máquina", "na .119", "no servidor remoto", "na EUPTFWW069", ou copiar ficheiros de/para essa máquina. Tudo passa por um canal TCP cifrado e autenticado por password.
+description: Use para operar as máquinas Windows remotas do utilizador através do serviço controller — ALS (EUPTFWW069, "a .119"), WS (WSPTLWLB4M2W273, Whitestar, "a .103") e OS-G0VDC54 — e para instalar ou atualizar o controller-server e o controller-hub, incluindo o ecrã remoto e o início de sessão à distância (--screen, --screen-login). Serve para correr comandos de shell, ler e escrever ficheiros e atualizar o próprio servidor. Aciona quando o utilizador quer executar algo "na outra máquina", "na ALS", "na WS", "na OS", "na .119", "no servidor remoto", na EUPTFWW069, copiar ficheiros de/para essas máquinas, ou pergunta que opções de instalação usar. Tudo passa por um canal TCP cifrado e autenticado por password.
 ---
 
-# Controller: operar a máquina remota
+# Controller: operar as máquinas remotas
 
 O `controller-client` liga-se ao `controller-server` que corre na máquina remota e executa lá comandos, devolvendo stdout, stderr e código de saída. Cada pedido é síncrono e o tráfego é cifrado (Noise + Argon2id). Trata a máquina remota como se fosse local.
 
 ## Ligação (esta máquina)
 
-- **Cliente:** `C:\git\controller\bin\windows\controller-client.exe`
-- **Servidor:** 192.168.68.119, porta 3000
-- **Password:** ficheiro `C:\git\controller\controller.txt` (nunca abrir nem imprimir o conteúdo)
+- **Cliente:** `C:\git\controller\bin\windows\controller-client.exe`, porta 3000
+- **Máquinas:** cada uma com o seu ficheiro de password (nunca abrir nem imprimir o conteúdo)
 
-Para encurtar, define uma vez por sessão no PowerShell:
+| Máquina | Nome na rede | Ficheiro de password | Sala no relay | Shell padrão |
+|---|---|---|---|---|
+| ALS ("a .119") | `EUPTFWW069` | `C:\git\controller\controller.txt` | `euptfww069` | bash |
+| WS (Whitestar, "a .103") | `WSPTLWLB4M2W273` | `C:\git\controller\controller-103.txt` | `wsptlwlb4m2w273` | powershell |
+| OS-G0VDC54 | `OS-G0VDC54` | `C:\git\controller\controller-os-g0vdc54.txt` | `os-g0vdc54` | bash |
+
+Os IP são de DHCP e mudam: procurá-los sempre pelo nome, em **IPv4** (o nome pode resolver para IPv6, que o servidor recusa com «fechou a ligação no handshake»). Se o utilizador não disser a máquina e não for claro qual é, pergunta. Define uma vez por sessão no PowerShell, aqui para a ALS:
 
 ```powershell
 $cli = 'C:\git\controller\bin\windows\controller-client.exe'
-$cc  = @('--host','192.168.68.119','--port','3000','--password-file','C:\git\controller\controller.txt')
+$ip  = (Resolve-DnsName EUPTFWW069 -Type A).IPAddress | Select-Object -First 1
+$cc  = @('--host',$ip,'--port','3000','--password-file','C:\git\controller\controller.txt')
 ```
 
-Depois, todos os exemplos abaixo são `& $cli @cc ...`.
+Depois, todos os exemplos abaixo são `& $cli @cc ...`. Confirma com `--info` que o `hostname` é o esperado.
 
 ### Fora da rede local (relay)
 
-Se a .119 não estiver na mesma rede (viagem), a ligação direta falha com 255. Nesse caso usa o relay: troca `--host` e `--port` por `--relay`. Tudo o resto (comandos, ficheiros, códigos de saída) é igual.
+Se a máquina não estiver na mesma rede, a ligação direta falha com 255. Usa o relay, com a sala da tabela; o resto é igual:
 
 ```powershell
-$cc = @('--relay','<endereço wss:// do relay>','--relay-token-file','<ficheiro do token>','--relay-pin','<sha256>','--password-file','C:\git\controller\controller.txt')
+$cc = @('--relay','wss://feed.visualstudioblog.com:8443','--relay-room','euptfww069','--relay-token-file','C:\Users\raflu\controller-relay-token.txt','--password-file','C:\git\controller\controller.txt')
 ```
 
-O endereço, o token e o pin dependem de onde o relay foi instalado; pergunta ao utilizador se não os souberes. Nunca imprimas o ficheiro do token. `relay: ninguém à escuta nessa sala` quer dizer que o servidor da .119 não está ligado ao relay (desligada, sem rede, ou arrancada sem `--relay`).
+Nunca imprimas o ficheiro do token. `relay: ninguém à escuta nessa sala` quer dizer que o servidor dessa máquina não está ligado ao relay: desligada, sem rede, ou sem endereço em `C:\ProgramData\controller\relay.json`.
 
 ## Primeiro passo: confirmar o servidor
 
@@ -38,12 +44,12 @@ O endereço, o token e o pin dependem de onde o relay foi instalado; pergunta ao
 & $cli @cc --info
 ```
 
-Mostra SO, versão e as shells disponíveis. A shell padrão é **bash** (Git Bash no Windows), por isso os caminhos são estilo `/c/Users/...`. O servidor corre como SYSTEM, logo os comandos correm com privilégios de administrador.
+Mostra SO, versão e as shells disponíveis. A shell padrão muda de máquina para máquina (ver a tabela): indica sempre `--shell`. Em bash (Git Bash) os caminhos são estilo `/c/Users/...`. O servidor corre como SYSTEM, logo os comandos correm com privilégios de administrador.
 
 ## Correr comandos
 
 ```powershell
-& $cli @cc 'ls -la /c/Users | head'                 # bash (padrão)
+& $cli @cc --shell bash 'ls -la /c/Users | head'
 & $cli @cc --shell powershell 'Get-Process | Select -First 5'
 & $cli @cc --shell cmd 'dir /b C:\'
 & $cli @cc --shell direct git --version              # sem shell, programa + argumentos
@@ -81,6 +87,50 @@ cd C:\git\controller; powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 
 **Importante:** envia o `--push-update` sozinho, no seu próprio comando, nunca encadeado com outros. É uma ação sensível e o guarda de segurança bloqueia-a se vier junta. Após enviar, a ligação cai uns segundos; religa e confirma com `--info` que a versão subiu.
 
+## Instalar, e as opções de instalação
+
+Os instaladores estão em `C:\git\controller\deploy` e pedem os executáveis ao lado. Correr outra vez atualiza e mantém a password, o relay e o ecrã que lá estavam.
+
+**`install-server.ps1`** (serviço SYSTEM, arranca com a máquina, mesmo sem ninguém iniciar sessão):
+
+| Opção | Para que serve |
+|---|---|
+| `-Port`, `-Allow` | Porta (3000) e redes que podem ligar |
+| `-Relay`, `-RelayRoom`, `-RelayTokenFile`, `-RelayPin`, `-RelayUser` | Relay escrito em `relay.json`; a sala é, por omissão, o nome da máquina em minúsculas |
+| `-Screen -ScreenInstance <código>` | Ver e controlar o ecrã na app móvel com o COMPILOT fechado. O código é o da instância do COMPILOT dessa máquina. Precisa da password do **link** do hub em `link-password.txt` ao lado (ou `-LinkPasswordFile`) e do relay configurado |
+| `-ScreenRoom <sala>` | Sala do **hub** no relay (omissão `compilot`), não a do servidor |
+| `-ScreenLogin` | Junta o ecrã bloqueado e o de início de sessão, para entrar no Windows à distância depois de um reinício. Precisa de `-Screen`, ou de o ecrã já estar ligado |
+| `-NoScreen` | Desliga o ecrã e apaga a password do link dessa máquina |
+
+**`install-hub.ps1`** (arranca quando o utilizador inicia sessão): `-Relay` (obrigatório), `-Room`, `-HubOptions`, `-Listen`, `-MdnsName`, `-NoLocal`, `-NoStart`, `-Screen` (ecrã da máquina do hub; **é preciso repeti-lo ao atualizar**) e `-WithServer`, `-ServerRoom`, `-ServerPort`, `-ServerFiles` (instala também o controller-server, noutra sala e com outra password).
+
+Exemplo, para uma máquina onde se possa entrar à distância:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File install-server.ps1 -Relay wss://feed.visualstudioblog.com:8443 -Screen -ScreenInstance <código> -ScreenLogin
+```
+
+As mesmas opções no executável: `controller-server --screen --screen-instance <código> --screen-room compilot --screen-password-file <ficheiro> --screen-login` e `controller-hub --screen`.
+
+- `--push-update` troca só o executável, **não as opções**: essas estão na tarefa agendada `controller-server`. Atualiza primeiro o executável e só depois junta a opção: uma versão antiga não arranca com uma opção que não conhece.
+- Não ligues `-Screen` nem `-ScreenLogin` sem o utilizador pedir. Com elas, quem tem a password do link e o código da instância chega ao ecrã dessa máquina; para entrar no Windows continua a precisar da password dele.
+- Reiniciar um hub corta os pedidos em curso: pede sempre antes. O mesmo para fechar o COMPILOT.
+
+## Ecrã remoto e início de sessão
+
+```
+tablet ─► hub ─┬─► controller-server --screen ─► ajudante na sessão do Windows ─► ecrã
+               └─► COMPILOT, se o servidor não oferecer o ecrã
+```
+
+- Com `--screen-login`, o servidor mostra também o ecrã bloqueado e acompanha as mudanças de sessão do Windows ao entrar, sem cortar a ligação.
+- As janelas de administrador (UAC) não se veem nem se controlam.
+- A máquina tem de já ter aparecido uma vez no hub (com um COMPILOT ligado a ele).
+- O hub só corre com sessão iniciada: se for a máquina **do hub** a reiniciar, não há por onde chegar até alguém lá entrar.
+- Um só dispositivo a ver de cada vez: abrir o ecrã tira o lugar a quem estiver a ver. Vê antes no log do hub se há alguém («começou a ver» sem «deixou de ver»).
+- Nunca escrevas a password do Windows do utilizador nem tentes entrar por ele, a não ser que ele a dê para isso; não a guardes nem a ponhas num comando que fique em registo.
+- Diagnóstico: linhas `ecrã:` em `C:\ProgramData\controller\controller.log`. `ligado ao hub` = oferecido; `a imagem passou para a sessão N` = acompanhou uma mudança; `ninguém está a ver` = o ajudante fechou.
+
 ## Códigos de saída do cliente
 
 | Código | Significado |
@@ -93,15 +143,15 @@ cd C:\git\controller; powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 
 ## Resolução de problemas
 
-- **255, ligação recusada:** o servidor pode estar em baixo ou a porta errada. Testa `Test-NetConnection 192.168.68.119 -Port 3000`.
-- **255, handshake fechado:** password errada, IP fora de `--allow`, ou IP bloqueado após 5 falhas (10 min).
-- **Não consigo apagar uma pasta partilhada ("em uso"):** costuma ser uma sessão SMB desta máquina. Vê `net use` e fecha com `net use \\192.168.68.119\client /delete /y`.
-- **Estado do servidor na máquina remota:** corre via `--shell powershell` um `Get-ScheduledTask controller-server`, ou vê o log em `C:\ProgramData\controller\controller.log` e o de updates em `update.log`.
+- **255, ligação recusada:** o servidor pode estar em baixo ou a porta errada. Testa `Test-NetConnection $ip -Port 3000`.
+- **255, handshake fechado:** password errada, IP fora de `--allow`, ligação por IPv6, ou IP bloqueado após 5 falhas (10 min).
+- **Não consigo apagar uma pasta partilhada ("em uso"):** costuma ser uma sessão SMB desta máquina. Vê `net use` e fecha com `net use \\<ip>\client /delete /y`.
+- **Estado do servidor na máquina remota:** corre via `--shell powershell` um `Get-ScheduledTask controller-server` (se ficar pendurado, `schtasks /query /tn controller-server` em cmd), ou vê o log em `C:\ProgramData\controller\controller.log` e o de updates em `update.log`.
 
 ## Notas de segurança
 
 - Quem tem a password obtém uma shell de SYSTEM na máquina remota. Não exponhas a porta à internet e mantém a password só no ficheiro protegido.
-- Nunca imprimas nem envies o conteúdo de `controller.txt`.
+- Nunca imprimas nem envies o conteúdo dos ficheiros de password, do `link-password.txt` nem do token do relay.
 - O servidor e a password vivem em `C:\Program Files\controller` na máquina remota, acessível só a administradores.
 
 O código-fonte do serviço está em `C:\git\controller`.

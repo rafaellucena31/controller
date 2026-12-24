@@ -22,6 +22,7 @@ type screenOptions struct {
 	instance, pwFile, room, hub string
 	relay                       relay.Options
 	relayFile                   string
+	login                       bool // também o ecrã bloqueado e o de início de sessão
 }
 
 // startScreen oferece o ecrã desta máquina ao hub (ver internal/desk).
@@ -39,7 +40,7 @@ func startScreen(o screenOptions, lg *log.Logger) (stop func(), err error) {
 	if err != nil {
 		return nil, err
 	}
-	call, end, err := desk.Local(lg.Printf)
+	call, end, err := desk.Local(lg.Printf, o.login)
 	if err != nil {
 		return nil, err
 	}
@@ -49,6 +50,9 @@ func startScreen(o screenOptions, lg *log.Logger) (stop func(), err error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	lg.Printf("AVISO: ecrã ligado: os dispositivos com a password do link e o código da instância podem ver e controlar o ecrã desta máquina")
+	if o.login {
+		lg.Printf("AVISO: --screen-login: também com a máquina bloqueada ou sem ninguém (quem entra continua a precisar da password do Windows)")
+	}
 	go desk.Serve(ctx, desk.Config{
 		PSK: secure.DeriveKey(pw), Instance: o.instance, Host: host, HubAddr: o.hub,
 		Relay: func() (relay.Options, error) {

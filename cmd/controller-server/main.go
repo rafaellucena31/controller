@@ -31,6 +31,10 @@ func main() {
 		desk.RunHelper(os.Stdin, os.Stdout, (&screen.Host{}).Call)
 		return
 	}
+	if len(os.Args) == 2 && os.Args[1] == desk.LoginFlag {
+		desk.RunHelper(os.Stdin, os.Stdout, (&screen.Host{Env: screen.LoginEnv}).Call)
+		return
+	}
 	platformInit()
 
 	port := flag.Int("port", 0, "porta TCP a escutar (obrigatório)")
@@ -63,6 +67,7 @@ func main() {
 	screenPwFile := flag.String("screen-password-file", "", "com --screen: ficheiro com a password do link do hub (não é a do servidor)")
 	screenRoom := flag.String("screen-room", "compilot", "com --screen: sala do hub no relay (o relay é o de --relay ou --relay-config)")
 	screenHub := flag.String("screen-hub", "", "com --screen: liga diretamente ao hub em host:porta, em vez do relay")
+	screenLogin := flag.Bool("screen-login", false, "com --screen, a correr como SYSTEM: também o ecrã bloqueado e o de início de sessão, para entrar no Windows à distância (depois de um reinício, por exemplo)")
 	version := flag.Bool("version", false, "mostra a versão e sai")
 	flag.Parse()
 
@@ -178,9 +183,12 @@ func main() {
 		logger.Printf("configuração do relay em %s (a password continua a ser exigida)", *relayConfig)
 		go relay.Follow(ctx, *relayConfig, fileRoom, relay.FollowEvery, logger.Printf, func(ln net.Listener) { srv.ServeRelay(ln) })
 	}
+	if *screenLogin && !*screenOn {
+		logger.Printf("AVISO: --screen-login não faz nada sem --screen")
+	}
 	if *screenOn {
 		stop, err := startScreen(screenOptions{
-			instance: *screenInstance, pwFile: *screenPwFile, room: *screenRoom, hub: *screenHub,
+			instance: *screenInstance, pwFile: *screenPwFile, room: *screenRoom, hub: *screenHub, login: *screenLogin,
 			relay: relayOpts, relayFile: *relayConfig,
 		}, logger)
 		if err != nil {

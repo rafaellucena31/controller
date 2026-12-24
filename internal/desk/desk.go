@@ -7,6 +7,10 @@
 // ajudante (o mesmo executável, com --screen-helper) na sessão de quem está a
 // usar a máquina e com a conta dessa pessoa, sem privilégios de administrador.
 // O ajudante não recebe password nenhuma: só fala com o servidor, por pipes.
+//
+// Com a máquina bloqueada, ou reiniciada e ainda sem ninguém, o ecrã está num
+// sítio a que essa conta não chega. Só com --screen-login, e só nesses dois
+// casos, o ajudante corre como SYSTEM; mal alguém entra, volta a ser o normal.
 package desk
 
 import (

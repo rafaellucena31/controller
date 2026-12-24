@@ -8,8 +8,9 @@ import (
 )
 
 var (
-	user32 = syscall.NewLazyDLL("user32.dll")
-	gdi32  = syscall.NewLazyDLL("gdi32.dll")
+	user32   = syscall.NewLazyDLL("user32.dll")
+	gdi32    = syscall.NewLazyDLL("gdi32.dll")
+	kernel32 = syscall.NewLazyDLL("kernel32.dll")
 
 	procGetSystemMetrics   = user32.NewProc("GetSystemMetrics")
 	procGetDC              = user32.NewProc("GetDC")

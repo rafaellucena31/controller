@@ -362,9 +362,18 @@ app ──► hub ─┬─► controller-server --screen ──► ajudante na 
              └─► agent (COMPILOT), se não houver servidor com --screen
 ```
 
+- **Entrar no Windows à distância:** com `controller-server --screen --screen-login` (no instalador, `-ScreenLogin`) vê-se também o ecrã bloqueado e o de início de sessão, mesmo com a máquina acabada de reiniciar e sem ninguém. Desligado por omissão. Só nesses dois casos o ajudante corre como SYSTEM, porque o Windows não deixa lá chegar mais ninguém; mal se entra, passa sozinho para o ajudante normal, e quem está a ver continua na mesma sessão. Continua a ser precisa a password (ou o PIN) do Windows. Os pedidos de privilégios (UAC) não ficam acessíveis por aqui.
+
+  ```text
+  máquina reinicia ─► controller-server (SYSTEM, no arranque) ─► hub ─► app: ecrã de início de sessão
+  password do Windows ─► sessão aberta ─► COMPILOT arranca ─► as conversas voltam a ter ferramentas
+  ```
+
+  Exemplo: a máquina reiniciou com uma atualização. Na app, «Remote» → a máquina → uma tecla para acordar o ecrã → password (o olho ao lado do campo esconde-a) → Enter. O hub tem de estar a correr: se for ele a máquina que reiniciou, não há por onde chegar.
+
   Opções: `--screen-instance`, `--screen-password-file` (a password do **link**, não a do servidor), `--screen-room` (omissão `compilot`), `--screen-hub host:porta` (sem relay; por omissão usa o relay do servidor). Só dá o ecrã: as ferramentas das conversas continuam a precisar do agent.
 - **Hub com `--screen` e COMPILOT no mesmo PC** não dão conflito: a app mostra uma só linha e abre pelo hub, e há sempre uma só sessão (a que começa por último acaba com a outra; quem via a do hub recebe «outro dispositivo passou a ver…», quem via a do COMPILOT «a sessão do ecrã acabou»). Cada um tem o seu interruptor: desligar a opção no COMPILOT não desliga a do hub.
-- Limites: só Windows, só o ecrã principal; o ecrã de bloqueio do Windows e as janelas de administrador (UAC) não se deixam ver nem controlar; pela rede local dá para trabalhar, pelo relay são poucas imagens por segundo.
+- Limites: só Windows, só o ecrã principal; as janelas de administrador (UAC) não se deixam ver nem controlar, e o ecrã de bloqueio só com `--screen-login`; pela rede local dá para trabalhar, pelo relay são poucas imagens por segundo.
 - Exemplo: o Claude diz que o browser da ALS está à espera do código da autenticação → na app, em «Remote» (ou na linha da máquina no cabeçalho da conversa, «Ver o ecrã») → toca-se no campo, escreve-se o código, e volta-se à conversa.
 
 **Escrita.** Com `--serve`, um `chat.send` da interface com `"write": true` dá ao Claude, só nesse pedido, `write_file`, `edit_file`, `run_command` e `upload_file` dentro das pastas autorizadas (`"root"` limita o pedido a uma delas). Com `--unrestricted` e sem pasta nenhuma (nem `--root`, nem `"root"` no pedido), o ponto de partida é a pasta do utilizador, para o Claude poder sempre escrever e correr scripts nessa máquina. O agent emite um bilhete (`scope`) que viaja com o pedido e volta em cada chamada de ferramenta; o que o bilhete permite fica decidido no agent, não no hub, e deixa de valer quando o pedido acaba. `.git` e `.controller` nunca são escritos por `write_file`, `edit_file` ou `upload_file`.
@@ -480,6 +489,7 @@ Exit 124 é timeout, 125 é erro do servidor, 255 é falha de ligação ou passw
 - **Exposição:** quem tem a password tem uma shell com as permissões do utilizador que corre o servidor. Use uma password longa e única, `--allow` e a regra de firewall acima. Não exponha a porta à internet.
 - **Ecrã da máquina do hub:** com `--screen`, basta a password do link (sem código de instância), e fica acessível sempre que o hub estiver a correr. O resto é como na linha seguinte.
 - **Ecrã pelo controller-server:** com `--screen`, a password do link fica também na pasta do servidor (só administradores), e o ecrã fica acessível à instância mesmo com o COMPILOT fechado. A opção do COMPILOT não o desliga: desliga-se com `-NoScreen`.
+- **Início de sessão à distância:** com `--screen-login`, quem tiver a password do link e o código da instância chega ao ecrã de início de sessão da máquina, como se estivesse sentado à frente dela, e pode tentar passwords (contam para o bloqueio de conta do Windows). Ligue-o só onde for preciso.
 - **Ecrã da máquina:** com a opção ligada, quem tem a password do link e o código da instância vê o ecrã dessa máquina e mexe-lhe o rato e o teclado, com tudo o que a sessão do Windows aberta lá permite. Está desligada por omissão, cada máquina decide por si, não há aviso no ecrã dela enquanto alguém vê (o hub regista quem começou e quem parou), e o que se escreve não fica em registo nenhum. Não a ligue numa máquina que não é sua.
 - **Links de coworking:** um link com acesso completo vale tanto como o COMPILOT dessa máquina (ficheiros e comandos), para quem tiver o link e a password; envie-os por caminhos diferentes. O relay não vê a conversa nem o segredo, mas é ele que serve a página: quem o controlasse podia servir uma alterada que apanhasse a password. Use-o só num relay seu.
 - **Auditoria:** o log regista cada sessão, cada comando, o código de saída, a duração e as falhas de autenticação.

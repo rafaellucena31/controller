@@ -16,8 +16,9 @@ import (
 var errNobody = errors.New("ninguém tem a sessão do Windows aberta nessa máquina: não há ecrã para mostrar")
 
 // Local responde aos pedidos screen.*: diretamente, se este processo já estiver
-// numa sessão com ecrã, ou por um ajudante, se for um serviço.
-func Local(logf func(string, ...any)) (call func(context.Context, string, []byte) ([]byte, error), stop func(), err error) {
+// numa sessão com ecrã, ou por um ajudante, se for um serviço. Com login (só num
+// serviço), também o ecrã bloqueado e o de início de sessão.
+func Local(logf func(string, ...any), login bool) (call func(context.Context, string, []byte) ([]byte, error), stop func(), err error) {
 	var own uint32
 	if err := windows.ProcessIdToSessionId(uint32(os.Getpid()), &own); err != nil {
 		return nil, nil, err
@@ -30,22 +31,24 @@ func Local(logf func(string, ...any)) (call func(context.Context, string, []byte
 	if err != nil {
 		return nil, nil, err
 	}
-	r := &Remote{Logf: logf, session: activeSession, idle: 45 * time.Second,
-		launch: func(s uint32) (*proc, error) { return launch(exe, s) }}
+	r := &Remote{Logf: logf, idle: 45 * time.Second,
+		where:  func() (place, error) { return where(login) },
+		launch: func(at place) (*proc, error) { return launch(exe, at) }}
 	return r.Call, r.Close, nil
 }
 
-// activeSession é a sessão de quem está a usar a máquina: a do monitor ou, se
-// não houver lá ninguém, uma de ambiente de trabalho remoto.
-func activeSession() (uint32, error) {
+// where é onde está o ecrã de quem está a usar a máquina: a sessão do monitor
+// ou, se não houver lá ninguém, uma de ambiente de trabalho remoto. Com login,
+// também o ecrã bloqueado e o de início de sessão, antes de alguém entrar.
+func where(login bool) (place, error) {
 	var list *windows.WTS_SESSION_INFO
 	var n uint32
 	if err := windows.WTSEnumerateSessions(0, 0, 1, &list, &n); err != nil {
-		return 0, fmt.Errorf("ler as sessões do Windows: %w", err)
+		return place{}, fmt.Errorf("ler as sessões do Windows: %w", err)
 	}
 	defer windows.WTSFreeMemory(uintptr(unsafe.Pointer(list)))
 	console := windows.WTSGetActiveConsoleSessionId()
-	found := uint32(0)
+	var found *place
 	for _, s := range unsafe.Slice(list, n) {
 		if s.State != windows.WTSActive || s.SessionID == 0 {
 			continue
@@ -55,26 +58,84 @@ func activeSession() (uint32, error) {
 			continue // o ecrã de início de sessão: ainda não há utilizador
 		}
 		t.Close()
+		at := place{session: s.SessionID, login: login && locked(s.SessionID)}
 		if s.SessionID == console {
-			return console, nil
+			return at, nil
 		}
-		found = s.SessionID
+		found = &at
 	}
-	if found == 0 {
-		return 0, errNobody
+	switch {
+	case found != nil:
+		return *found, nil
+	case login && console != 0 && console != 0xFFFFFFFF:
+		return place{session: console, login: true}, nil
 	}
-	return found, nil
+	return place{}, errNobody
 }
 
-// launch lança o ajudante na sessão dada, com a conta de quem lá está.
-func launch(exe string, session uint32) (*proc, error) {
-	var tok windows.Token
+var procQuerySession = windows.NewLazySystemDLL("wtsapi32.dll").NewProc("WTSQuerySessionInformationW")
+
+// locked diz se a sessão está bloqueada. O pedido de privilégios (UAC) usa o
+// mesmo ambiente protegido mas não conta: aí continua o ajudante sem privilégios.
+func locked(session uint32) bool {
+	const sessionInfoEx = 25 // WTSSessionInfoEx
+	var buf uintptr
+	var size uint32
+	r, _, _ := procQuerySession.Call(0, uintptr(session), sessionInfoEx, uintptr(unsafe.Pointer(&buf)), uintptr(unsafe.Pointer(&size)))
+	if r == 0 || buf == 0 {
+		return false
+	}
+	defer windows.WTSFreeMemory(buf)
+	// WTSINFOEXW: o nível e, alinhados a 8, o id, o estado e SessionFlags (0 = bloqueada).
+	info := *(**struct {
+		level, _  uint32
+		id, state uint32
+		flags     int32
+	})(unsafe.Pointer(&buf))
+	return size >= 20 && info.level == 1 && info.flags == 0
+}
+
+// userToken é a conta de quem está na sessão; systemToken, a deste serviço
+// (SYSTEM) posta nessa sessão.
+func userToken(session uint32) (tok windows.Token, err error) {
 	if err := windows.WTSQueryUserToken(session, &tok); err != nil {
-		return nil, fmt.Errorf("conta da sessão: %w", err)
+		return 0, fmt.Errorf("conta da sessão: %w", err)
+	}
+	return tok, nil
+}
+
+func systemToken(session uint32) (windows.Token, error) {
+	var own, tok windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_DUPLICATE|windows.TOKEN_QUERY, &own); err != nil {
+		return 0, err
+	}
+	defer own.Close()
+	if err := windows.DuplicateTokenEx(own, windows.MAXIMUM_ALLOWED, nil, windows.SecurityIdentification, windows.TokenPrimary, &tok); err != nil {
+		return 0, err
+	}
+	if err := windows.SetTokenInformation(tok, windows.TokenSessionId, (*byte)(unsafe.Pointer(&session)), uint32(unsafe.Sizeof(session))); err != nil {
+		tok.Close()
+		return 0, fmt.Errorf("pôr o ajudante na sessão: %w", err)
+	}
+	return tok, nil
+}
+
+// launch lança o ajudante na sessão dada: com a conta de quem lá está ou, no
+// ecrã bloqueado e no de início de sessão, com a deste serviço.
+func launch(exe string, at place) (*proc, error) {
+	get, flag, desktop := userToken, HelperFlag, `winsta0\default`
+	if at.login {
+		get, flag, desktop = systemToken, LoginFlag, `winsta0\winlogon`
+	}
+	tok, err := get(at.session)
+	if err != nil {
+		return nil, err
 	}
 	defer tok.Close()
-	if err := allowUsers(exe); err != nil {
-		return nil, fmt.Errorf("permissões do executável: %w", err)
+	if !at.login {
+		if err := allowUsers(exe); err != nil {
+			return nil, fmt.Errorf("permissões do executável: %w", err)
+		}
 	}
 
 	// Dois pipes; só as pontas do ajudante são herdadas, e só por ele.
@@ -109,7 +170,7 @@ func launch(exe string, session uint32) (*proc, error) {
 	si.Cb = uint32(unsafe.Sizeof(si))
 	si.Flags = windows.STARTF_USESTDHANDLES
 	si.StdInput, si.StdOutput = handles[0], handles[1]
-	si.Desktop, _ = windows.UTF16PtrFromString(`winsta0\default`)
+	si.Desktop, _ = windows.UTF16PtrFromString(desktop)
 
 	// O ambiente é o dessa conta: o do servidor não sai daqui.
 	var env *uint16
@@ -121,7 +182,7 @@ func launch(exe string, session uint32) (*proc, error) {
 	if err != nil {
 		return fail(err)
 	}
-	cmd, _ := windows.UTF16PtrFromString(windows.ComposeCommandLine([]string{exe, HelperFlag}))
+	cmd, _ := windows.UTF16PtrFromString(windows.ComposeCommandLine([]string{exe, flag}))
 	sys, err := windows.GetSystemDirectory()
 	if err != nil {
 		return fail(err)
@@ -133,7 +194,7 @@ func launch(exe string, session uint32) (*proc, error) {
 		return fail(fmt.Errorf("lançar o ajudante: %w", err))
 	}
 	windows.CloseHandle(pi.Thread)
-	return &proc{session: session, in: in, out: out, kill: func() {
+	return &proc{in: in, out: out, kill: func() {
 		// Com o stdin fechado ele sai sozinho; se não sair, acaba-se com ele.
 		go func() {
 			defer windows.CloseHandle(pi.Process)

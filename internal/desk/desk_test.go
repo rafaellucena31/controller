@@ -110,12 +110,12 @@ func TestThroughHub(t *testing.T) {
 }
 
 // helper lança o ajudante dentro do teste, com os pipes verdadeiros.
-func helper(call func(context.Context, string, []byte) ([]byte, error), killed *atomic.Int32) func(uint32) (*proc, error) {
-	return func(s uint32) (*proc, error) {
+func helper(call func(context.Context, string, []byte) ([]byte, error), killed *atomic.Int32) func(place) (*proc, error) {
+	return func(place) (*proc, error) {
 		inR, inW := io.Pipe()
 		outR, outW := io.Pipe()
 		go func() { RunHelper(inR, outW, call); outW.Close() }()
-		return &proc{session: s, in: inW, out: outR, kill: func() { killed.Add(1) }}, nil
+		return &proc{in: inW, out: outR, kill: func() { killed.Add(1) }}, nil
 	}
 }
 
@@ -126,6 +126,8 @@ func TestRemote(t *testing.T) {
 	hold := make(chan struct{})
 	call := func(ctx context.Context, m string, data []byte) ([]byte, error) {
 		switch m {
+		case "screen.start":
+			return []byte(`{"session":"s1"}`), nil
 		case "screen.frame":
 			select {
 			case <-hold:
@@ -139,26 +141,29 @@ func TestRemote(t *testing.T) {
 	}
 	run := helper(call, &killed)
 	r := &Remote{Logf: t.Logf, idle: time.Minute,
-		session: func() (uint32, error) {
+		where: func() (place, error) {
 			if who.Load() == 0 {
-				return 0, errors.New("ninguém")
+				return place{}, errors.New("ninguém")
 			}
-			return who.Load(), nil
+			return place{session: who.Load()}, nil
 		},
-		launch: func(s uint32) (*proc, error) { launched.Add(1); return run(s) }}
+		launch: func(at place) (*proc, error) { launched.Add(1); return run(at) }}
 
 	// Sem sessão aberta não se lança nada.
-	if _, err := r.Call(t.Context(), "screen.frame", []byte(`{}`)); !errors.Is(err, screen.ErrOver) || launched.Load() != 0 {
+	if _, err := r.Call(t.Context(), "screen.frame", []byte(`{"session":"s1"}`)); !errors.Is(err, screen.ErrOver) || launched.Load() != 0 {
 		t.Fatalf("%v, lançados %d", err, launched.Load())
 	}
-	if out, err := r.Call(t.Context(), "screen.start", []byte(`{"viewer":"Tablet"}`)); err != nil || string(out) != `"screen.start"` {
+	if out, err := r.Call(t.Context(), "screen.start", []byte(`{"viewer":"Tablet"}`)); err != nil || string(out) != `{"session":"s1"}` {
 		t.Fatalf("%s %v", out, err)
 	}
 	// Uma imagem à espera não prende o rato.
 	frame := make(chan string, 1)
-	go func() { b, _ := r.Call(context.Background(), "screen.frame", []byte(`{}`)); frame <- string(b) }()
+	go func() {
+		b, _ := r.Call(context.Background(), "screen.frame", []byte(`{"session":"s1"}`))
+		frame <- string(b)
+	}()
 	time.Sleep(30 * time.Millisecond)
-	if out, err := r.Call(t.Context(), "screen.input", []byte(`{}`)); err != nil || string(out) != `"screen.input"` {
+	if out, err := r.Call(t.Context(), "screen.input", []byte(`{"session":"s1"}`)); err != nil || string(out) != `"screen.input"` {
 		t.Fatalf("%s %v", out, err)
 	}
 	close(hold)
@@ -166,7 +171,7 @@ func TestRemote(t *testing.T) {
 		t.Fatalf("imagem: %s", got)
 	}
 	// O erro do ajudante chega tal como é.
-	if _, err := r.Call(t.Context(), "screen.stop", []byte(`{}`)); err == nil || err.Error() != screen.ErrIdle.Error() {
+	if _, err := r.Call(t.Context(), "screen.stop", []byte(`{"session":"s1"}`)); err == nil || err.Error() != screen.ErrIdle.Error() {
 		t.Fatal(err)
 	}
 	// O mesmo ajudante serve outra vez; noutra sessão do Windows, outro.
@@ -193,12 +198,12 @@ func TestRemote(t *testing.T) {
 // Um ajudante que morre não deixa ninguém à espera, e o seguinte arranca.
 func TestRemoteDies(t *testing.T) {
 	var killed atomic.Int32
-	r := &Remote{Logf: t.Logf, idle: 200 * time.Millisecond, session: func() (uint32, error) { return 1, nil },
-		launch: func(s uint32) (*proc, error) {
+	r := &Remote{Logf: t.Logf, idle: 200 * time.Millisecond, where: func() (place, error) { return place{session: 1}, nil },
+		launch: func(place) (*proc, error) {
 			inR, inW := io.Pipe()
 			outR, outW := io.Pipe()
 			go func() { io.ReadFull(inR, make([]byte, 5)); inR.Close(); outW.Close() }()
-			return &proc{session: s, in: inW, out: outR, kill: func() { killed.Add(1) }}, nil
+			return &proc{in: inW, out: outR, kill: func() { killed.Add(1) }}, nil
 		}}
 	if _, err := r.Call(t.Context(), "screen.start", []byte(`{}`)); err == nil || err.Error() != errHelper.Error() {
 		t.Fatalf("%v", err)
@@ -209,4 +214,73 @@ func TestRemoteDies(t *testing.T) {
 	}
 	// Ninguém pede mais nada: o ajudante sai.
 	until(t, "o ajudante sair", func() bool { return killed.Load() == 2 })
+}
+
+// A máquina bloqueia-se e alguém entra, com a sessão do tablet aberta: ela
+// continua, no ajudante certo de cada vez, e só o do início de sessão é que
+// corre com o SYSTEM.
+func TestRemoteFollowsLogin(t *testing.T) {
+	var mu sync.Mutex
+	at := place{session: 1, login: true} // acabada de reiniciar: ninguém entrou
+	var got []string
+	n, refuse := 0, 0
+	r := &Remote{Logf: t.Logf, idle: time.Minute,
+		where: func() (place, error) { mu.Lock(); defer mu.Unlock(); return at, nil }}
+	var killed atomic.Int32
+	r.launch = func(where place) (*proc, error) {
+		n++
+		id := string(rune('a' + n - 1))
+		return helper(func(_ context.Context, m string, data []byte) ([]byte, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if m == "screen.start" && refuse > 0 {
+				refuse--
+				return nil, errors.New("ainda não se deixa copiar")
+			}
+			got = append(got, id+" "+m+" "+string(data))
+			return json.Marshal(map[string]string{"session": id})
+		}, &killed)(where)
+	}
+	last := func() string { mu.Lock(); defer mu.Unlock(); return got[len(got)-1] }
+	move := func(to place) { mu.Lock(); at = to; mu.Unlock() }
+	ask := func(m, body string) error { _, err := r.Call(t.Context(), m, []byte(body)); return err }
+
+	if err := ask("screen.start", `{"viewer":"Tablet"}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := ask("screen.input", `{"session":"a","events":[]}`); err != nil || last() != `a screen.input {"events":[],"session":"a"}` {
+		t.Fatalf("%v %s", err, last())
+	}
+	// Entrou: à primeira o ambiente de trabalho ainda não se deixa copiar.
+	move(place{session: 1})
+	mu.Lock()
+	refuse = 1
+	mu.Unlock()
+	if err := ask("screen.frame", `{"session":"a","have":7}`); err != nil || last() != `c screen.frame {"have":7,"session":"c"}` {
+		t.Fatalf("%v %s", err, last())
+	}
+	mu.Lock()
+	if s := got[len(got)-2]; s != `c screen.start {"viewer":"Tablet"}` {
+		t.Fatalf("o nome de quem vê perdeu-se: %s", s)
+	}
+	mu.Unlock()
+	// Bloqueou-se outra vez.
+	move(place{session: 1, login: true})
+	if err := ask("screen.input", `{"session":"a"}`); err != nil || last() != `d screen.input {"session":"d"}` {
+		t.Fatalf("%v %s", err, last())
+	}
+	// Um id que não é o desta sessão não a apanha.
+	if err := ask("screen.input", `{"session":"zz"}`); err != nil || last() != `d screen.input {"session":"zz"}` {
+		t.Fatalf("%v %s", err, last())
+	}
+	// Parada, uma mudança de ecrã já não a reabre.
+	if err := ask("screen.stop", `{"session":"a"}`); err != nil || last() != `d screen.stop {"session":"d"}` {
+		t.Fatalf("%v %s", err, last())
+	}
+	move(place{session: 1})
+	ask("screen.frame", `{"session":"a"}`)
+	if n != 4 {
+		t.Fatalf("reabriu: %d ajudantes", n)
+	}
+	r.Close()
 }

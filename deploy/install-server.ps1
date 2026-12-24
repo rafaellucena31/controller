@@ -28,6 +28,9 @@
 #     script (ou -LinkPasswordFile) e do relay configurado. -ScreenRoom e a sala
 #     do hub (por omissao, compilot). Sem -Screen, uma reinstalacao mantem o que
 #     estava; -NoScreen desliga.
+#   -ScreenLogin junta o ecra bloqueado e o de inicio de sessao: permite entrar
+#     no Windows a distancia, por exemplo depois de um reinicio. Desligado por
+#     omissao; pode ir sozinho numa maquina que ja tenha o ecra ligado.
 #
 # Password: se houver um 'controller.txt' ao lado deste script, e essa (e o
 # ficheiro e apagado daqui no fim); senao mantem a instalada ou gera uma nova.
@@ -43,6 +46,7 @@ param(
     [string]$RelayUser = '',
     [switch]$Screen,
     [switch]$NoScreen,
+    [switch]$ScreenLogin,
     [string]$ScreenInstance = '',
     [string]$ScreenRoom = 'compilot',
     [string]$LinkPasswordFile = ''
@@ -66,6 +70,7 @@ if (-not $prc.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) 
     }
     if ($Screen) { $fwd += " -Screen -ScreenInstance `"$ScreenInstance`" -ScreenRoom `"$ScreenRoom`" -LinkPasswordFile `"$LinkPasswordFile`"" }
     if ($NoScreen) { $fwd += ' -NoScreen' }
+    if ($ScreenLogin) { $fwd += ' -ScreenLogin' }
     Start-Process powershell -Verb RunAs -ArgumentList $fwd
     exit
 }
@@ -116,6 +121,10 @@ try {
         # Uma reinstalacao mantem o ecra como estava.
         $was = "$((Get-ScheduledTask -TaskName $task -EA SilentlyContinue).Actions | ForEach-Object { $_.Arguments })"
         if ($was -match ' --screen .*$') { $arg += $Matches[0]; Write-Host 'O ecra pela app movel fica ligado, como estava (-NoScreen desliga).' }
+    }
+    if ($ScreenLogin -and $arg -notmatch ' --screen-login\b') {
+        if ($arg -notmatch ' --screen ') { throw '-ScreenLogin precisa do ecra ligado: use tambem -Screen -ScreenInstance <codigo>.' }
+        $arg += ' --screen-login'
     }
 
     # Ja elevado de origem (por exemplo, pelo proprio controller): o utilizador

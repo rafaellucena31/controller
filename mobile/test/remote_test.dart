@@ -313,7 +313,7 @@ void main() {
     final app = (await tester.runAsync(() => openWithMachines(hub)))!;
     await tester.pumpWidget(host(app, const RemoteScreen()));
     await settle(tester);
-    expect(find.text('online · pelo servidor · COMPILOT fechado', findRichText: true), findsOneWidget);
+    expect(find.text('online · pelo servidor · COMPILOT não ligado a este hub', findRichText: true), findsOneWidget);
     expect(canSeeScreen(app, app.desktops.single), true);
     await tester.tap(_openOf('ALS EUPTFWW069'));
     await settle(tester);

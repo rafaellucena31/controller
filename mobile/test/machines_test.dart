@@ -500,6 +500,34 @@ void main() {
     expect(b.deviceLabel, 'Tablet da sala');
   });
 
+  testWidgets('máquina só com o controller-server ligado: «só ecrã», e não «offline»', (tester) async {
+    setSurface(tester, tablet);
+    final hub = hubWith([
+      {...als(online: false), 'screen_server': true},
+      ws(online: false),
+      phoneSelf(),
+    ]);
+    final app = (await tester.runAsync(() => openWithMachines(hub)))!;
+    await tester.pumpWidget(host(
+        app,
+        Scaffold(
+          body: Column(children: [
+            const MachineLine(machineId: 'maq-als-0001'),
+            Expanded(child: ConversationList(selected: null, onOpen: (_) {})),
+          ]),
+        )));
+    await settle(tester);
+    expect(find.text('só ecrã'), findsOneWidget);
+    expect(find.textContaining('offline'), findsNothing);
+    expect(find.textContaining('só ecrã · sem os ficheiros dela', findRichText: true), findsOneWidget);
+
+    await tester.tap(find.text('só ecrã'));
+    await tester.pumpAndSettle();
+    expect(find.text('só ecrã · pelo servidor · COMPILOT não ligado a este hub'), findsOneWidget);
+    // Uma máquina sem servidor nenhum continua offline.
+    expect(find.textContaining('offline · só leitura'), findsOneWidget);
+  });
+
   testWidgets('a lista mostra a máquina e o estado, e a folha deixa trocar', (tester) async {
     setSurface(tester, phone);
     final hub = hubWith([als(), ws(online: false), phoneSelf()]);

@@ -185,11 +185,11 @@ class _RemoteTile extends StatelessWidget {
                 if (m.online || !m.screenServer)
                   TextSpan(text: machineStatus(m), style: TextStyle(color: m.online ? p.ok : p.muted)),
                 if (m.id == hubMachine) TextSpan(text: ' · pelo hub', style: TextStyle(color: p.muted)),
-                // O COMPILOT está fechado, mas o ecrã vê-se na mesma.
+                // O COMPILOT está fechado ou noutro hub, mas o ecrã vê-se na mesma.
                 if (m.screenServer && !m.online) TextSpan(text: 'online', style: TextStyle(color: p.ok)),
                 if (m.screenServer) TextSpan(text: ' · pelo servidor', style: TextStyle(color: p.muted)),
                 if (m.screenServer && !m.online)
-                  TextSpan(text: ' · COMPILOT fechado', style: TextStyle(color: p.muted)),
+                  TextSpan(text: ' · COMPILOT não ligado a este hub', style: TextStyle(color: p.muted)),
                 if (other) TextSpan(text: ' · outra instância', style: TextStyle(color: p.muted)),
               ]),
               style: const TextStyle(fontSize: 12.5),

@@ -20,9 +20,14 @@ import 'common.dart';
 import 'screen/screen_page.dart';
 import 'theme.dart';
 
-/// «online», ou «offline · há 2 h».
+/// Só o ecrã da máquina se alcança por este hub: o controller-server dela está
+/// ligado a ele, mas o COMPILOT não (está fechado, ou ligado a outro hub).
+bool machineScreenOnly(Machine m) => !m.online && m.screenServer;
+
+/// «online», «só ecrã», ou «offline · há 2 h».
 String machineStatus(Machine m) {
   if (m.online) return 'online';
+  if (machineScreenOnly(m)) return 'só ecrã';
   if (m.seen == null) return 'offline';
   final ago = fmtAgo(m.seen);
   if (ago == 'agora') return 'offline · agora mesmo';
@@ -115,11 +120,16 @@ class MachineSwitchBack extends StatelessWidget {
   }
 }
 
-/// O ponto do estado de uma máquina: verde ligada, cinzento desligada.
+/// O ponto do estado de uma máquina: verde ligada, cinzento desligada, só o
+/// contorno a verde se dela só se alcança o ecrã.
 class MachineDot extends StatelessWidget {
   final bool online;
+  final bool screenOnly;
   final double size;
-  const MachineDot({super.key, required this.online, this.size = 9});
+  const MachineDot({super.key, required this.online, this.screenOnly = false, this.size = 9});
+
+  MachineDot.of(Machine m, {Key? key, double size = 9})
+      : this(key: key, online: m.online, screenOnly: machineScreenOnly(m), size: size);
 
   @override
   Widget build(BuildContext context) {
@@ -130,7 +140,7 @@ class MachineDot extends StatelessWidget {
       decoration: BoxDecoration(
         color: online ? p.ok : Colors.transparent,
         shape: BoxShape.circle,
-        border: online ? null : Border.all(color: p.muted, width: 1.5),
+        border: online ? null : Border.all(color: screenOnly ? p.ok : p.muted, width: 1.5),
       ),
     );
   }
@@ -176,7 +186,7 @@ class MachineBar extends StatelessWidget {
           padding: const EdgeInsets.fromLTRB(16, 1, 8, 1),
           constraints: const BoxConstraints(minHeight: switchBackHeight + 3),
           child: Row(children: [
-            if (m != null) MachineDot(online: m.online) else Icon(Icons.dns_outlined, size: 15, color: p.muted),
+            if (m != null) MachineDot.of(m) else Icon(Icons.dns_outlined, size: 15, color: p.muted),
             const SizedBox(width: 10),
             // O nome tem prioridade: o estado só ocupa o que sobrar.
             Expanded(
@@ -303,14 +313,15 @@ class _MachineSheet extends StatelessWidget {
           selectedTileColor: p.accent.withValues(alpha: 0.12),
           leading: Padding(
             padding: const EdgeInsets.only(top: 6, left: 4),
-            child: MachineDot(online: m.online, size: 11),
+            child: MachineDot.of(m, size: 11),
           ),
           title: Text(m.name, maxLines: 1, overflow: TextOverflow.ellipsis),
           subtitle: Text(
             [
               machineStatus(m),
               if (m.busy > 0) machineBusyText(m),
-              machineShareText(m),
+              // Sem o COMPILOT ligado aqui não há pedidos a aceitar ou recusar.
+              machineScreenOnly(m) ? 'pelo servidor · COMPILOT não ligado a este hub' : machineShareText(m),
               if (m.instance != app.instance) 'outra instância',
             ].join(' · '),
             style: TextStyle(color: p.muted, fontSize: 12),
@@ -405,9 +416,9 @@ class MachineLine extends StatelessWidget {
       name = 'Máquina desconhecida';
       note = 'os pedidos correm sem os ficheiros dela';
     } else if (!m.online) {
-      lead = const MachineDot(online: false);
+      lead = MachineDot.of(m);
       name = m.name;
-      note = 'offline · sem os ficheiros dela';
+      note = '${machineScreenOnly(m) ? 'só ecrã' : 'offline'} · sem os ficheiros dela';
     } else {
       lead = const MachineDot(online: true);
       name = m.name;

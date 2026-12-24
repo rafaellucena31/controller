@@ -177,7 +177,9 @@ test('Voltar ao editor conserva bandeja e agent até a saída ser confirmada', a
     return exports;
   }
   const { confirmFileClose } = await load('files-ipc');
-  confirmFileClose({ webContents });
+  let visible = false;
+  let stayed = 0;
+  confirmFileClose({ webContents, isVisible: () => visible, show: () => { visible = true; } }, () => stayed++);
   await load('main', `tray = { destroy: () => stopped.push('tray') }; child = { kill: () => stopped.push('agent') };`);
   function quit() {
     app.emit('before-quit');
@@ -187,8 +189,11 @@ test('Voltar ao editor conserva bandeja e agent até a saída ser confirmada', a
   }
   quit();
   assert.deepEqual(stopped, []);
+  assert.ok(visible, 'da bandeja, a pergunta mostra primeiro a janela');
+  assert.equal(stayed, 1, 'ficou: a app já não está a sair');
   answer = 1;
   quit();
+  assert.equal(stayed, 1);
   assert.deepEqual(stopped.sort(), ['agent', 'browser', 'pinned', 'tray']);
 });
 

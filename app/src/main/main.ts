@@ -40,6 +40,11 @@ interface StoredSettings {
   machineShare: MachineShare;
   machineVisible: boolean;
   machineScreen: boolean;
+  /** A bandeja e o arranque com o Windows: ver a secção «bandeja». */
+  closeToTray: boolean;
+  openAtLogin: boolean;
+  /** Já se avisou que fechar a janela não fecha a app. */
+  trayHint?: boolean;
   /** Modelo e esforço quando o compositor está em «omissão» (vazio = os do Claude Code). */
   defaultModel: string;
   defaultEffort: string;
@@ -82,6 +87,8 @@ const defaults: StoredSettings = {
   machineShare: 'read',
   machineVisible: true,
   machineScreen: false,
+  closeToTray: true,
+  openAtLogin: true,
   defaultModel: '',
   defaultEffort: '',
   locked: false,
@@ -146,6 +153,8 @@ function loadSettings(): void {
   if (settings.machineShare !== '' && settings.machineShare !== 'read' && settings.machineShare !== 'write') settings.machineShare = defaults.machineShare;
   settings.machineVisible = settings.machineVisible !== false;
   settings.machineScreen = settings.machineScreen === true;
+  settings.closeToTray = settings.closeToTray !== false;
+  settings.openAtLogin = settings.openAtLogin !== false;
   // O id da máquina também nasce com a instalação e não muda: é por ele que o
   // hub sabe de que máquina são as conversas, mesmo que o nome mude.
   if (typeof settings.machineId !== 'string' || !instanceRe.test(settings.machineId)) {
@@ -270,7 +279,7 @@ function writeServerRelay(): void {
 }
 
 function publicSettings(): PublicSettings {
-  const { tokenEnc, passwordEnc, lockHash, ...rest } = settings;
+  const { tokenEnc, passwordEnc, lockHash, trayHint, ...rest } = settings;
   return {
     ...rest,
     serverRoomDefault: serverRoomDefault(),
@@ -408,7 +417,60 @@ function trayImage(src: NativeImage): NativeImage {
   return out;
 }
 
+// ---------------------------------------------------------------- bandeja
+//
+// Fechar a janela no X só a esconde: o agent, a ligação ao hub e os pedidos em
+// curso continuam, por isso as conversas (também as da app móvel) não perdem as
+// ferramentas desta máquina. Sai-se por «Sair», no ícone. A app arranca com a
+// sessão do Windows da mesma maneira, sem abrir a janela.
+
 let tray: Tray | null = null;
+
+/** A app está a sair: fechar a janela já não a esconde. */
+let quitting = false;
+
+/** O argumento com que o Windows arranca a app ao iniciar a sessão. */
+const HIDDEN_FLAG = '--hidden';
+/** O nome no registo do Windows: fixo, porque o AppUserModelID muda com o ícone. */
+const LOGIN_NAME = 'COMPILOT';
+
+/**
+ * Acerta o arranque com o Windows com as definições. Sem force não se mexe no
+ * que já lá está: quem o desligou no Gestor de Tarefas não o vê ligar-se outra vez.
+ */
+function applyLogin(force = false): void {
+  // Só na app instalada: em desenvolvimento o exe é o electron.exe.
+  if (process.platform !== 'win32' || !app.isPackaged) return;
+  // Entre aspas: o Electron escreve o caminho tal como vem, e a pasta pode ter espaços.
+  const item = { path: `"${process.execPath}"`, args: [HIDDEN_FLAG] };
+  try {
+    // launchItems e não openAtLogin: esse vem falso com argumentos ou desligado no Gestor de Tarefas.
+    const there = app.getLoginItemSettings(item).launchItems.filter((i) => i.name === LOGIN_NAME);
+    const same = there.some((i) => i.path.toLowerCase() === process.execPath.toLowerCase());
+    if (settings.openAtLogin ? same && !force : !there.length) return;
+    app.setLoginItemSettings({ ...item, name: LOGIN_NAME, openAtLogin: settings.openAtLogin });
+  } catch (err) {
+    fileLog(`${stamp()} COMPILOT: arranque com o Windows: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+/** O X da janela: esconde-a, se for essa a opção e houver por onde voltar. */
+function hideToTray(e: { preventDefault(): void }): void {
+  if (quitting || !settings.closeToTray || !tray || !win) return;
+  e.preventDefault();
+  // Com password, abrir a app pede-a sempre: voltar da bandeja também.
+  if (settings.lockHash && !settings.locked) setLocked(true);
+  win.hide();
+  if (settings.trayHint || process.platform !== 'win32') return;
+  settings.trayHint = true;
+  saveSettings();
+  tray.displayBalloon({
+    iconType: 'info',
+    noSound: true,
+    title: `${appTitle()} continua a trabalhar`,
+    content: 'Está aqui, junto ao relógio. Para o fechar mesmo, usa «Sair» neste ícone.',
+  });
+}
 
 function showMain(): void {
   if (!win) return;
@@ -565,6 +627,11 @@ function applyPatch(p: SettingsPatch): void {
   if (p.machineShare === '' || p.machineShare === 'read' || p.machineShare === 'write') settings.machineShare = p.machineShare;
   if (typeof p.machineVisible === 'boolean') settings.machineVisible = p.machineVisible;
   if (typeof p.machineScreen === 'boolean') settings.machineScreen = p.machineScreen;
+  if (typeof p.closeToTray === 'boolean') settings.closeToTray = p.closeToTray;
+  if (typeof p.openAtLogin === 'boolean' && p.openAtLogin !== settings.openAtLogin) {
+    settings.openAtLogin = p.openAtLogin;
+    applyLogin(true);
+  }
   if (typeof p.defaultModel === 'string') {
     const m = p.defaultModel.trim();
     if (m !== '' && !modelRe.test(m)) throw new Error('Nome de modelo inválido (ex.: opus, sonnet ou claude-opus-5-5).');
@@ -881,7 +948,7 @@ function showArtifact(a: ArtifactPayload): void {
   void win.loadURL(`${ART_SCHEME}://${host}/index.html`);
 }
 
-function createWindow(): void {
+function createWindow(hidden: boolean): void {
   win = new BrowserWindow({
     width: 1240,
     height: 820,
@@ -904,8 +971,11 @@ function createWindow(): void {
   win.removeMenu();
   // O título é o das Definições, não o <title> da página.
   win.on('page-title-updated', (e) => e.preventDefault());
-  confirmFileClose(win);
-  win.show();
+  confirmFileClose(win, () => {
+    quitting = false;
+  });
+  win.on('close', hideToTray);
+  if (!hidden) win.show();
   win.loadFile(join(__dirname, 'index.html'));
   // Ligações nas respostas do Claude (artefactos incluídos) abrem no browser
   // do COMPILOT, que navega pelo hub: nunca na rede local.
@@ -926,11 +996,9 @@ function createWindow(): void {
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
-  app.on('second-instance', () => {
-    if (!win) return;
-    if (win.isMinimized()) win.restore();
-    if (!win.isVisible()) win.show();
-    win.focus();
+  // O arranque com o Windows não abre a janela de uma app que já esteja a correr.
+  app.on('second-instance', (_e, argv) => {
+    if (!argv.includes(HIDDEN_FLAG)) showMain();
   });
 
   app.whenReady().then(() => {
@@ -998,7 +1066,7 @@ if (!app.requestSingleInstanceLock()) {
       // que a interface mostra), o prefixo e a máquina (a interface manda-os ao agent) e o
       // modelo e esforço por omissão (vão em cada pedido) mudam sem desligar do hub.
       const agentView = () => {
-        const { roots, sessionPrefix, machineName, machineShare, machineVisible, machineScreen, defaultModel, defaultEffort, lockHash, locked, autoLockMinutes, serverRelay, serverRoom, windowTitle, appIcon, lockBackground, lockHideForm, notifySound, notifyOnlyAway, notifyVolume, ...rest } = settings;
+        const { roots, sessionPrefix, machineName, machineShare, machineVisible, machineScreen, closeToTray, openAtLogin, trayHint, defaultModel, defaultEffort, lockHash, locked, autoLockMinutes, serverRelay, serverRoom, windowTitle, appIcon, lockBackground, lockHideForm, notifySound, notifyOnlyAway, notifyVolume, ...rest } = settings;
         return JSON.stringify(rest);
       };
       const before = agentView();
@@ -1117,8 +1185,9 @@ if (!app.requestSingleInstanceLock()) {
       return { mime, data: data.toString('base64') };
     });
 
-    createWindow();
+    createWindow(process.argv.includes(HIDDEN_FLAG));
     updateTray();
+    applyLogin();
     // Só na app instalada: em desenvolvimento o exe é o electron.exe.
     if (app.isPackaged) {
       initPinned({
@@ -1133,6 +1202,9 @@ if (!app.requestSingleInstanceLock()) {
   });
 
   app.on('window-all-closed', () => app.quit());
+  app.on('before-quit', () => {
+    quitting = true;
+  });
   // O editor ainda pode cancelar a saída depois de before-quit.
   app.on('will-quit', () => {
     tray?.destroy();

@@ -128,10 +128,14 @@ function saveHasShares(on: boolean): void {
   }
 }
 
-/** Ao abrir liga-se sozinho? Só se ficou ligado e com conversas em controlo remoto ou links de coworking. */
-function linksOnOpen(): boolean {
+/**
+ * Ao abrir liga-se sozinho? Só se ficou ligado, e se houver para quê: a app
+ * arranca com o Windows (é para estar ligada sem ninguém lhe mexer), ou há
+ * conversas em controlo remoto ou links de coworking.
+ */
+function linksOnOpen(atLogin: boolean): boolean {
   try {
-    return localStorage.getItem('compilot.link') === 'on' && (Object.keys(loadRemotes()).length > 0 || localStorage.getItem('compilot.cowork') === 'on');
+    return localStorage.getItem('compilot.link') === 'on' && (atLogin || Object.keys(loadRemotes()).length > 0 || localStorage.getItem('compilot.cowork') === 'on');
   } catch {
     return false;
   }
@@ -695,6 +699,8 @@ function SettingsPage(props: {
   const [machineShare, setMachineShare] = useState<MachineShare>(s.machineShare ?? 'read');
   const [machineVisible, setMachineVisible] = useState(s.machineVisible !== false);
   const [machineScreen, setMachineScreen] = useState(s.machineScreen === true);
+  const [closeToTray, setCloseToTray] = useState(s.closeToTray !== false);
+  const [openAtLogin, setOpenAtLogin] = useState(s.openAtLogin !== false);
   const [defaultModel, setDefaultModel] = useState(s.defaultModel ?? '');
   // «outro…»: um modelo escrito à mão (um id completo, por exemplo).
   const [otherModel, setOtherModel] = useState(() => !!s.defaultModel && !MODELS.includes(s.defaultModel));
@@ -846,6 +852,8 @@ function SettingsPage(props: {
         machineShare,
         machineVisible,
         machineScreen,
+        closeToTray,
+        openAtLogin,
         defaultModel,
         defaultEffort,
         hubMode,
@@ -981,6 +989,15 @@ function SettingsPage(props: {
           Nome da máquina
           <input value={machineName} onChange={(e) => setMachineName(e.target.value)} placeholder={machineDisplayName('', sessionPrefix, s.hostName ?? '')} maxLength={MAX_MACHINE_NAME} spellCheck={false} />
         </label>
+        <label className="check">
+          <input type="checkbox" checked={closeToTray} onChange={(e) => setCloseToTray(e.target.checked)} />
+          Ao fechar a janela, continuar a trabalhar junto ao relógio
+        </label>
+        <label className="check">
+          <input type="checkbox" checked={openAtLogin} onChange={(e) => setOpenAtLogin(e.target.checked)} />
+          Arrancar com o Windows, sem abrir a janela
+        </label>
+        <p className="hint">Com o COMPILOT a correr, as conversas (também as da app móvel) continuam a ter os ficheiros e os comandos desta máquina, e um pedido a meio não para quando fechas a janela. Para o fechar mesmo, usa «Sair» no ícone junto ao relógio. Com password de bloqueio, voltar a abrir a janela pede-a. O arranque é ao iniciares a sessão do Windows.</p>
         <label>
           Pedidos feitos noutros dispositivos
           <select value={machineShare} onChange={(e) => setMachineShare(e.target.value as MachineShare)}>
@@ -1886,14 +1903,14 @@ function App() {
     };
   }, [memEnabled, review.refresh]);
 
-  // Ao abrir (mesmo bloqueado), se ficou ligado e com conversas em controlo
-  // remoto ou links de coworking, liga-se sozinho, para elas voltarem a ter as
+  // Ao abrir (mesmo bloqueado, ou na bandeja), se ficou ligado e há para quê
+  // (linksOnOpen), liga-se sozinho, para as conversas voltarem a ter as
   // ferramentas desta máquina.
   const opened = useRef(false);
   useEffect(() => {
     if (!client || !settings || opened.current) return;
     opened.current = true;
-    if (!linksOnOpen()) return;
+    if (!linksOnOpen(settings.openAtLogin)) return;
     setConnecting(true);
     client
       .call('link.connect', { keep: true })

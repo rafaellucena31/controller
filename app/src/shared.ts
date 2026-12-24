@@ -73,6 +73,10 @@ export interface PublicSettings {
   machineVisible: boolean;
   /** Os outros dispositivos desta instância (a app móvel) podem ver e controlar o ecrã desta máquina. */
   machineScreen: boolean;
+  /** Fechar a janela no X deixa a app a trabalhar na bandeja; sai-se por «Sair», no ícone. */
+  closeToTray: boolean;
+  /** A app arranca com a sessão do Windows, na bandeja e sem abrir a janela. */
+  openAtLogin: boolean;
   /** O nome desta máquina na rede. */
   hostName: string;
   /** Modelo quando o compositor está em «omissão» (vazio = o do Claude Code). */
@@ -186,6 +190,8 @@ export interface SettingsPatch {
   machineShare?: MachineShare;
   machineVisible?: boolean;
   machineScreen?: boolean;
+  closeToTray?: boolean;
+  openAtLogin?: boolean;
   defaultModel?: string;
   defaultEffort?: string;
   autoLockMinutes?: number;

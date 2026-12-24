@@ -2,13 +2,16 @@ import { dialog, ipcMain, shell, type BrowserWindow } from 'electron';
 import type { AgentState } from '../shared';
 import { FileAccess, fetchFiles, fileInfo, openText, saveText } from './files';
 
-export function confirmFileClose(win: BrowserWindow) {
+/** stay: a pessoa quis ficar no editor (se a app estava a sair, já não sai). */
+export function confirmFileClose(win: BrowserWindow, stay: () => void) {
   win.webContents.on('will-prevent-unload', event => {
+    if (!win.isVisible()) win.show(); // estava na bandeja: a pergunta é sobre o que está nesta janela
     const answer = dialog.showMessageBoxSync(win, {
       type: 'warning', message: 'Há alterações por guardar. Queres descartá-las?',
       buttons: ['Voltar ao editor', 'Descartar'], defaultId: 0, cancelId: 0,
     });
     if (answer === 1) event.preventDefault();
+    else stay();
   });
 }
 

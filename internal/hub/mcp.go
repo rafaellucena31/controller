@@ -108,6 +108,7 @@ type mcpSession struct {
 	// feita com a ligação em baixo espera que ele volte (até reconnectWait
 	// depois da queda) em vez de falhar logo.
 	patient bool
+	guest   bool          // o pedido veio de um convidado, por um link de coworking
 	wait    time.Duration // quanto espera; 0 = reconnectWait
 	// renew, num processo vivo, pede outro bilhete à máquina quando o atual
 	// acabou: ela só guarda os últimos que deu, e o processo dura dias.
@@ -638,6 +639,8 @@ type turnTools struct {
 	// local diz que as ferramentas embutidas do Claude estão ligadas: correm
 	// na máquina do hub, e o Claude tem de saber que não é a do projeto.
 	local bool
+	// skills: o pedido pode usar as skills instaladas no hub (ver skillGuidance).
+	skills bool
 	// session, se existir, é a sessão MCP a usar para as ferramentas do agent
 	// (quem chama fica com ela para a poder redirigir). nil = uma nova.
 	session *mcpSession
@@ -651,6 +654,12 @@ type turnTools struct {
 	codexDir  string
 	emit      func([]byte)
 }
+
+// skillGuidance abre a exceção das skills instaladas no hub: sem ela, a regra de
+// só usar as ferramentas do hub para o que é do hub afastava o modelo de uma
+// skill que trabalha noutra máquina. Um pedido de um convidado não a leva.
+const skillGuidance = " The exception is the skills installed on the hub: when the user asks for something one of them covers (for example, operating another of the user's computers), " +
+	"use it in any conversation, with the shell and file tools it needs, and follow the skill's own rules."
 
 // mcpArgs prepara um turno: regista os segredos, escreve o ficheiro de
 // configuração MCP e devolve os argumentos a dar ao Claude. Sem connectors a
@@ -773,6 +782,9 @@ func (m *mcpServer) mcpArgs(tt turnTools) (args []string, cleanup func(), err er
 			prompt += " The two machines do not share files."
 		} else {
 			prompt += " A file you create or download with the built-in tools stays on the hub until you copy it with the file copy tools described above."
+		}
+		if tt.skills {
+			prompt += skillGuidance
 		}
 	}
 

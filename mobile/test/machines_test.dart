@@ -500,6 +500,35 @@ void main() {
     expect(b.deviceLabel, 'Tablet da sala');
   });
 
+  testWidgets('máquina registada só pelo ecrã: não se escolhe para conversar, e as conversas dela passam ao hub',
+      (tester) async {
+    setSurface(tester, tablet);
+    final hub = hubWith([
+      {...als(online: false, share: ''), 'screen_server': true, 'screen_only': true},
+      ws(),
+      phoneSelf(),
+    ]);
+    final app = (await tester.runAsync(() => openWithMachines(hub)))!;
+    expect(app.desktops.map((m) => m.id), contains('maq-als-0001'), reason: 'a página «Remote» continua a vê-la');
+    expect(app.chatDesktops.map((m) => m.id), ['maq-ws-00001']);
+    expect(app.machineId, hubMachine);
+    await tester.pumpWidget(host(app, Scaffold(body: ConversationList(selected: null, onOpen: (_) {}))));
+    await settle(tester);
+    expect(find.text('[ALS] Corrigir o build'), findsOneWidget, reason: 'a conversa não se perde');
+
+    await tester.tap(find.text('conversas sem máquina'));
+    await tester.pumpAndSettle();
+    expect(find.text('ALS EUPTFWW069'), findsNothing);
+    expect(find.text('WS WSPTLWLB4M2W273'), findsOneWidget);
+
+    // O COMPILOT dela liga-se a este hub: volta a ser uma máquina como as outras.
+    await tester.runAsync(() async {
+      pushers[hub]!([als(), ws(), phoneSelf()]);
+      await pump(5);
+    });
+    expect(app.chatDesktops.map((m) => m.id), contains('maq-als-0001'));
+  });
+
   testWidgets('máquina só com o controller-server ligado: «só ecrã», e não «offline»', (tester) async {
     setSurface(tester, tablet);
     final hub = hubWith([

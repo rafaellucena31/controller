@@ -135,6 +135,25 @@ func waitMachines(t *testing.T, lc *link.Conn, all bool, want string) []Machine 
 	}
 }
 
+// Uma máquina registada só pelo ecrã aparece marcada, sem emprestar nada, e
+// deixa de o ser quando o COMPILOT dela se apresenta.
+func TestMachineScreenOnly(t *testing.T) {
+	st, _ := OpenStore(t.TempDir())
+	h := New(Config{PSK: testPSK, Store: st, Backend: &fakeBackend{}})
+	const a = "instancia-a-0001"
+	phone := dialMachine(t, h, a, Machine{ID: "maq-tel-0001", Name: "Telemóvel", Kind: KindMobile, ScreenOnly: true}, false)
+	reg := dialMachine(t, h, a, Machine{ID: "maq-os-00001", Name: "OS", Host: "OS", Share: ShareWrite, Screen: true, ScreenOnly: true}, false)
+	reg.lc.Close()
+	list := waitMachines(t, phone.lc, false, "Telemóvel+* OS")
+	if !list[1].ScreenOnly || list[1].Share != "" || list[1].Screen || list[0].ScreenOnly {
+		t.Fatalf("lista = %+v", list)
+	}
+	dialMachine(t, h, a, Machine{ID: "maq-os-00001", Name: "OS", Host: "OS", Share: ShareWrite}, true)
+	if list = waitMachines(t, phone.lc, false, "OS+ Telemóvel+*"); list[0].ScreenOnly || list[0].Share != ShareWrite {
+		t.Fatalf("com o COMPILOT ligado: %+v", list[0])
+	}
+}
+
 // As máquinas ligadas aparecem na lista da sua instância; as de outra só com
 // "all" e só se se declararam visíveis. Ao desligar ficam na lista, desligadas.
 func TestMachineListAndPresence(t *testing.T) {

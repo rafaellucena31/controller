@@ -74,7 +74,7 @@ class _ConversationListState extends State<ConversationList> {
     // Respostas por ver nos projetos que não estão à vista: sobem ao cabeçalho.
     final unseenElsewhere = app.chats.unseenCount - app.chats.unseenIn(app.currentProject);
     // Há máquinas de outras instâncias a que se pode chegar a partir daqui.
-    final elsewhere = app.desktops.any((m) => m.instance != app.instance);
+    final elsewhere = app.chatDesktops.any((m) => m.instance != app.instance);
 
     return Material(
       color: p.panel,

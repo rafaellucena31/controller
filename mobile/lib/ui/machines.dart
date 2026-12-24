@@ -295,7 +295,7 @@ class _MachineSheet extends StatelessWidget {
         ),
       ];
     }
-    final desktops = app.desktops;
+    final desktops = app.chatDesktops;
     final others = (app.machines ?? const <Machine>[]).where((m) => !m.isDesktop).toList();
     return [
       if (desktops.isEmpty)

@@ -965,6 +965,7 @@ func agentTools(ctx context.Context, lc *link.Conn, scope string, copies bool) (
 // modo de permissões do turno (decide o que esses agentes podem fazer no hub).
 func (h *Hub) turnArgs(ctx context.Context, lc *link.Conn, scope, projectDir string, sess *mcpSession, emit func([]byte), mode string) (args []string, cleanup func(), names []string, err error) {
 	tt := turnTools{lc: lc, scope: scope, connectors: h.cfg.Connectors, local: h.cfg.LocalTools, session: sess, codex: h.cfg.Codex, emit: emit}
+	tt.skills = h.cfg.LocalTools && mode == "bypassPermissions" && (sess == nil || !sess.guest)
 	if tt.files, err = h.hubFiles(projectDir, mode); err != nil {
 		return nil, nil, nil, err
 	}
@@ -1102,7 +1103,7 @@ func (h *Hub) chat(ctx context.Context, lc *link.Conn, inst string, req ChatRequ
 			run.base = len(before)
 		}
 	}
-	sess := &mcpSession{patient: req.Detach, wait: req.wait, away: req.via.away()}
+	sess := &mcpSession{patient: req.Detach, wait: req.wait, away: req.via.away(), guest: req.by != ""}
 	// A memória do turno. Um fork só sabe o seu id no fim: até lá usa um
 	// provisório, que depois fica ligado ao definitivo no diário.
 	newSession := existing == nil || req.Fork

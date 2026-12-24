@@ -162,7 +162,10 @@ class AppState extends ChangeNotifier {
     return [...own, ...list.where((m) => m.instance != _instance)];
   }
 
-  List<Machine> get _ownDesktops => desktops.where((m) => m.instance == _instance).toList();
+  /// As que se escolhem para conversar: sem as que estão aqui só pelo ecrã.
+  List<Machine> get chatDesktops => desktops.where((m) => !m.remoteOnly).toList();
+
+  List<Machine> get _ownDesktops => chatDesktops.where((m) => m.instance == _instance).toList();
 
   /// Uma máquina desta instância pelo id.
   Machine? machine(String id) {
@@ -177,9 +180,9 @@ class AppState extends ChangeNotifier {
 
   /// De que máquina é uma conversa: a dela ou, numa conversa anterior às
   /// máquinas, a única máquina da instância (se só houver uma). [hubMachine]
-  /// = não é de máquina nenhuma.
+  /// = não é de máquina nenhuma, ou é de uma que aqui só mostra o ecrã.
   String machineOf(Session s) {
-    if (s.machine.isNotEmpty) return s.machine;
+    if (s.machine.isNotEmpty) return machine(s.machine)?.remoteOnly ?? false ? hubMachine : s.machine;
     final own = _ownDesktops;
     return own.length == 1 ? own.first.id : hubMachine;
   }
@@ -190,7 +193,7 @@ class AppState extends ChangeNotifier {
     if (p == null || p.prevMachine.isEmpty || p.prevMachine == hubMachine) return null;
     if (p.prevMachine == machineId && p.prevInstance == _instance) return null;
     for (final m in machines ?? const <Machine>[]) {
-      if (m.isDesktop && m.id == p.prevMachine && m.instance == p.prevInstance) return m;
+      if (m.isDesktop && !m.remoteOnly && m.id == p.prevMachine && m.instance == p.prevInstance) return m;
     }
     return null;
   }
@@ -237,7 +240,8 @@ class AppState extends ChangeNotifier {
     machines = list;
     // Sem escolha (ou com uma máquina que já não existe): a única máquina da
     // instância, ou a primeira ligada; sem nenhuma, as conversas do hub.
-    if (machineId.isEmpty || (machineId != hubMachine && machine(machineId) == null)) {
+    final here = machineId == hubMachine ? null : machine(machineId);
+    if (machineId.isEmpty || (machineId != hubMachine && (here == null || here.remoteOnly))) {
       final own = _ownDesktops;
       final pick = own.length == 1
           ? own.first

@@ -58,11 +58,21 @@ class _RemoteScreenState extends State<RemoteScreen> {
     // um instante: a página do ecrã abre já, a dizer que está a ligar.
     if (m.instance != app.instance) {
       setState(() => _opening = _key(app, m));
+      final before = app.currentMachine;
       try {
         await Navigator.of(context).push(MaterialPageRoute<void>(
             builder: (_) => ScreenPage(app: app, machine: m, prepare: () => _goTo(app, m))));
       } finally {
         if (mounted) setState(() => _opening = '');
+      }
+      // Nessa instância não há conversas para ver: volta-se à máquina de antes.
+      if (m.remoteOnly && app.instance == m.instance) {
+        try {
+          await app.selectMachine(before);
+          app.reopen = null;
+        } catch (_) {
+          // Sem ligação: a app fica no ecrã de ligação, que mostra o erro.
+        }
       }
       return;
     }

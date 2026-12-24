@@ -60,6 +60,10 @@ type Machine struct {
 	// controlar o ecrã dela (screen.go). É a própria máquina que o decide, e
 	// é ela que volta a conferir em cada pedido.
 	Screen bool `json:"screen,omitempty"`
+	// ScreenOnly: a máquina foi registada aqui só para se chegar ao ecrã dela
+	// pelo controller-server (screen.offer): o COMPILOT dela usa outro hub, e
+	// não há conversas dela neste. Se um dia ele se apresentar aqui, deixa de o ser.
+	ScreenOnly bool `json:"screen_only,omitempty"`
 	// ScreenServer, só em machine.list: o controller-server dessa máquina
 	// mostra o ecrã dela, mesmo com o COMPILOT fechado (screen.offer).
 	ScreenServer bool      `json:"screen_server,omitempty"`
@@ -115,7 +119,10 @@ func (m *Machine) clean() error {
 	}
 	if m.Kind == KindMobile {
 		m.Share = "" // não tem ferramentas para emprestar
-		m.Screen = false
+		m.Screen, m.ScreenOnly = false, false
+	}
+	if m.ScreenOnly {
+		m.Share, m.Screen = "", false // não há aqui COMPILOT que os cumpra
 	}
 	m.Online, m.Self, m.ScreenServer = false, false, false
 	return nil

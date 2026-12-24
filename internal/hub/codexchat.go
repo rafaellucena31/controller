@@ -292,6 +292,9 @@ func (h *Hub) codexChat(ctx context.Context, lc *link.Conn, inst string, p Proje
 		run.tools, run.write = sess, hasName(n, "write_file")
 	}
 	x.Instructions = codexInstructions(x.Open, x.Remote)
+	if x.Open && req.by == "" {
+		x.Instructions += skillGuidance
+	}
 	if away := req.via.away(); away != "" && x.Remote == nil {
 		x.Instructions += " " + away
 	}

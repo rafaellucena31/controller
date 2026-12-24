@@ -282,6 +282,10 @@ class Machine {
   /// COMPILOT fechado (nesse caso [online] é falso e o ecrã abre-se na mesma).
   final bool screenServer;
 
+  /// Registada neste hub só para se chegar ao ecrã dela: o COMPILOT dela usa
+  /// outro hub e não há conversas dela neste.
+  final bool screenOnly;
+
   const Machine({
     required this.id,
     required this.name,
@@ -295,11 +299,15 @@ class Machine {
     this.busy = 0,
     this.screen = false,
     this.screenServer = false,
+    this.screenOnly = false,
   });
 
   bool get isDesktop => kind != 'mobile';
   bool get shares => share == 'read' || share == 'write';
   bool get canWrite => share == 'write';
+
+  /// Só serve para a página «Remote»: não se escolhe para conversar.
+  bool get remoteOnly => screenOnly && !online;
 
   factory Machine.fromJson(Json j) {
     final seen = parseTime(j['seen']);
@@ -316,6 +324,7 @@ class Machine {
       busy: intOf(j['busy']),
       screen: j['screen'] == true,
       screenServer: j['screen_server'] == true,
+      screenOnly: j['screen_only'] == true,
     );
   }
 }

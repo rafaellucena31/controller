@@ -242,6 +242,37 @@ void main() {
     await tester.runAsync(app.close);
   });
 
+  testWidgets('máquina registada só pelo ecrã: abre-se em «Remote» e, no fim, volta-se à máquina de antes',
+      (tester) async {
+    setSurface(tester, tablet);
+    final t = TwoCompanies(machines: [
+      {...machine(alsId, alsName, instA), 'screen': true},
+      {...machine(wsId, wsName, instB), 'online': false, 'share': '', 'screen_server': true, 'screen_only': true},
+    ]);
+    _screens(t.a);
+    _screens(t.b);
+    final app = (await tester.runAsync(t.open))!;
+    await tester.pumpWidget(host(app, const Shell()));
+    await breathe(tester);
+    expect(app.machineId, alsId);
+    await tester.tap(find.text('Remote'));
+    await breathe(tester);
+    await tester.tap(_openOf(wsName));
+    await breathe(tester);
+    await breathe(tester);
+    expect(t.b.sent('screen.start').single, {'machine': wsId});
+    expect(app.instance, instB);
+
+    await tester.pageBack();
+    await breathe(tester);
+    await breathe(tester);
+    expect(app.instance, instA);
+    expect(app.machineId, alsId);
+    expect(app.previousMachine, isNull, reason: 'não é um sítio aonde voltar');
+    expect(find.byType(RemoteScreen), findsOneWidget);
+    await tester.runAsync(app.close);
+  });
+
   /// Um hub que mostra o ecrã da máquina dele ([own]), com estas máquinas.
   Future<(FakeHub, AppState)> ownScreen(WidgetTester tester, String own, List<Json> machines) async {
     setSurface(tester, tablet);

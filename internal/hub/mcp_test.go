@@ -242,6 +242,36 @@ func TestArtifactTurn(t *testing.T) {
 	}
 }
 
+// As skills do hub: só num pedido do dono, sem planeamento, e com as
+// ferramentas embutidas ligadas.
+func TestSkillGuidance(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		local, want bool
+		mode        string
+		sess        *mcpSession
+	}{
+		{"dono", true, true, "bypassPermissions", &mcpSession{}},
+		{"sem sessão", true, true, "bypassPermissions", nil},
+		{"convidado", true, false, "bypassPermissions", &mcpSession{guest: true}},
+		{"plano", true, false, "plan", &mcpSession{}},
+		{"sem ferramentas do hub", false, false, "bypassPermissions", &mcpSession{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, _, _ := filesFixture(t)
+			h.cfg.LocalTools = tc.local
+			args, cleanup, _, err := h.turnArgs(t.Context(), nil, "", t.TempDir(), tc.sess, nil, tc.mode)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { cleanup(); h.mcp.ln.Close() })
+			if got := strings.Contains(strings.Join(args, " "), skillGuidance); got != tc.want {
+				t.Fatalf("instruções das skills = %v, queria %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestBuiltinTools(t *testing.T) {
 	init := []string{"Artifact", "ArtifactComments", "ArtifactData", "Read", "mcp__remote__read_file"}
 	if bad := builtinTools(init, strings.Join(ArtifactTools, ",")); len(bad) != 0 {

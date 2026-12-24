@@ -16,6 +16,7 @@ import 'package:flutter/foundation.dart';
 import '../api/models.dart';
 import '../core/core_session.dart';
 import '../core/device.dart';
+import 'app_lock.dart';
 import 'app_state.dart';
 import 'chat_store.dart';
 import 'settings.dart';
@@ -27,6 +28,9 @@ class HubSet extends ChangeNotifier {
 
   /// O ecrã inteiro é do aparelho, não de um hub.
   late final FullScreen fullScreen;
+
+  /// O bloqueio também: tapa a app toda, seja qual for o hub.
+  late final AppLock lock;
 
   final List<AppState> _all = [];
   late AppState _current;
@@ -42,6 +46,8 @@ class HubSet extends ChangeNotifier {
   HubSet(AppState first, {required this.settings, required this.startCore, required this.device}) {
     _current = first;
     fullScreen = FullScreen(device)..setting = settings.fullScreen;
+    lock = AppLock(settings)..addListener(_onLock);
+    if (lock.enabled) _onLock();
     // Outro Wi-Fi, dados móveis, a rede voltou: não se espera pelo próximo
     // ping para saber se as ligações ainda servem.
     device.onNetwork = () {
@@ -68,14 +74,31 @@ class HubSet extends ChangeNotifier {
     a.addListener(() => _changed(a));
   }
 
-  bool _foreground = true;
+  bool _front = true;
+  bool _private = false;
+
+  /// Vê-se o que a app tem no ecrã: está à frente e não está bloqueada. Só
+  /// assim o que chega conta como visto.
+  bool get _foreground => _front && !lock.locked;
 
   /// A app está à frente, com o ecrã ligado.
   set foreground(bool v) {
-    _foreground = v;
+    _front = v;
+    _applyFront();
+  }
+
+  void _applyFront() {
     for (final a in _all) {
-      a.chats.foreground = v;
+      a.chats.foreground = _foreground;
     }
+  }
+
+  void _onLock() {
+    _applyFront();
+    // Com password, a lista das apps recentes também não mostra o ecrã dela.
+    if (_private == lock.enabled) return;
+    _private = lock.enabled;
+    unawaited(device.hideInRecents(_private).catchError((_) {}));
   }
 
   // --- o que está ligado ---
@@ -262,6 +285,7 @@ class HubSet extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    lock.dispose();
     for (final a in _all) {
       a.dispose();
     }

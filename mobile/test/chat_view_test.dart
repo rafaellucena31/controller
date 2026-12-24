@@ -172,6 +172,90 @@ void main() {
     expect(chat.remoteUrl, '');
   });
 
+  testWidgets('controlo remoto a meio de um pedido: fica marcado, desmarca-se e liga no fim', (tester) async {
+    ChatStore.laterLook = const Duration(milliseconds: 10);
+    addTearDown(() => ChatStore.laterLook = const Duration(seconds: 2));
+    final hub = demoHub();
+    final end = Completer<void>();
+    Map<String, dynamic>? later;
+    var live = false;
+    hub.on('hub.info', (p, _) => {'version': 't', 'features': <String>['attach.watch', 'remote.later']});
+    hub.on('chat.send', (p, emit) async {
+      emit({'type': 'compilot_session', 'session_id': 's1', 'turn': 't9'});
+      await end.future;
+      return {'session_id': 's1', 'text': 'feito', 'is_error': false};
+    });
+    hub.on('remote.set', (p, _) {
+      later = p['enabled'] == true ? {} : null;
+      return p['enabled'] == true ? {'enabled': false, 'later': true} : {'enabled': false};
+    });
+    hub.on('remote.watch', (p, emit) => Completer<dynamic>().future);
+    final (app, chat, _) = await openChat(tester, hub, 's1');
+    final project = chat.project;
+    hub.on('session.list', (p, _) => [
+          {
+            'id': 's1',
+            'project': project,
+            'title': 'Conversa',
+            if (later != null) 'remote_later': later,
+            if (live) 'remote': {'url': 'https://claude.ai/code/session_x'},
+          }
+        ]);
+    await submit(tester, 'trabalho longo');
+    expect(chat.busy, isTrue);
+
+    await tester.tap(find.byTooltip('Ligar o controlo remoto quando o pedido acabar'));
+    await settle(tester);
+    expect(hub.sent('remote.set').single['when_done'], true);
+    expect(chat.remoteLater, isTrue);
+    expect(chat.remoteUrl, '');
+    expect(find.textContaining('liga-se sozinho quando este pedido acabar'), findsOneWidget);
+
+    await tester.tap(find.byTooltip('Já não ligar o controlo remoto no fim do pedido'));
+    await settle(tester);
+    expect(hub.sent('remote.set').last, {'session': 's1', 'enabled': false});
+    expect(chat.remoteLater, isFalse);
+
+    await tester.tap(find.byTooltip('Ligar o controlo remoto quando o pedido acabar'));
+    await settle(tester);
+    end.complete();
+    await tester.pump(const Duration(milliseconds: 5));
+    expect(chat.remoteUrl, '');
+    live = true;
+    later = null;
+    for (var i = 0; i < 10; i++) {
+      await tester.pump(const Duration(milliseconds: 20));
+    }
+    expect(chat.remoteUrl, 'https://claude.ai/code/session_x');
+    expect(chat.remoteLater, isFalse);
+    expect(find.byTooltip('Desligar o controlo remoto'), findsOneWidget);
+
+    // Não ligou: a conversa diz porquê.
+    chat.remoteUrl = '';
+    live = false;
+    later = {'error': 'sem sessão no claude.ai'};
+    await app.refreshSessions(project);
+    await settle(tester);
+    expect(find.textContaining('não ligou: sem sessão no claude.ai'), findsOneWidget);
+  });
+
+  testWidgets('controlo remoto a meio de um pedido: num hub antigo o botão espera', (tester) async {
+    final hub = demoHub();
+    final end = Completer<void>();
+    hub.on('chat.send', (p, emit) async {
+      emit({'type': 'compilot_session', 'session_id': 's1', 'turn': 't9'});
+      await end.future;
+      return {'session_id': 's1', 'text': 'feito', 'is_error': false};
+    });
+    await openChat(tester, hub, 's1');
+    await submit(tester, 'trabalho longo');
+    await tester.tap(find.byTooltip('Ligar o controlo remoto (claude.ai)'), warnIfMissed: false);
+    await settle(tester);
+    expect(hub.sent('remote.set'), isEmpty);
+    end.complete();
+    await settle(tester);
+  });
+
   // Sem a máquina, o processo vivo ficava com as ferramentas do tablet: nenhumas.
   testWidgets('controlo remoto: leva a máquina da conversa, com escrita só no modo que a tem', (tester) async {
     final hub = demoHub();

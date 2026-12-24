@@ -129,6 +129,12 @@ class FakeDevice implements Device {
   @override
   Future<void> fullScreen(bool on) async => fullScreens.add(on);
 
+  /// O que foi pedido para a lista das apps recentes, por ordem.
+  final List<bool> recentsHidden = [];
+
+  @override
+  Future<void> hideInRecents(bool on) async => recentsHidden.add(on);
+
   /// Os ecrãs das definições que a app pediu para abrir.
   final List<SystemScreen> screens = [];
   Object? screenError;

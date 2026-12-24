@@ -605,7 +605,7 @@ func (h *Hub) machineBack(inst string, m Machine, lc *link.Conn) {
 		if cur, _ := r.tools.target(); cur != nil && !linkDown(cur) {
 			continue // alguém já as retomou (o próprio COMPILOT, com chat.attach)
 		}
-		g, err := machineGrant(context.Background(), lc, r.project, r.session, r.write)
+		g, err := machineGrant(context.Background(), lc, r.project, r.session, r.write.Load())
 		if err != nil || !r.running() {
 			continue
 		}

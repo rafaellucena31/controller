@@ -466,6 +466,15 @@ O núcleo corre sem ferramentas (`tools.New(nil, nil)`), como o `--serve` sem
   tiver «guardar» ligado, e nesse caso vão para o cofre do sistema
   (`flutter_secure_storage`: Keystore no Android, Keychain no iOS).
 - O resto do perfil (endereços, instância) fica nas preferências.
+- Do bloqueio da app (`state/app_lock.dart`) guarda-se no cofre um resumo da
+  password (PBKDF2-HMAC-SHA256, 100 000 voltas, sal próprio) e as tentativas
+  erradas; nas preferências, só que há bloqueio (`lockOn`). Se o cofre falhar,
+  a app fica bloqueada em vez de abrir. Tapa o ecrã; não cifra o que a app
+  guarda, que já está na pasta privada dela e no cofre.
+- O ecrã do bloqueio (`ui/lock/lock_gate.dart`) está no `builder` do
+  `MaterialApp`, por cima de todas as páginas e diálogos; a app fica montada
+  por baixo, sem foco nem toques. Bloqueada conta como não estar à vista
+  (`HubSet.foreground`), por isso nada se dá por visto.
 - O WebSocket local só escuta em `127.0.0.1` e pede um token aleatório por arranque.
 
 ## Por fazer

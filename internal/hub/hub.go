@@ -88,6 +88,7 @@ type Hub struct {
 	running     map[string]runningTurn  // sessão -> turno em curso
 	finished    map[string]*turnRun     // sessão -> pedido acabado há pouco, à espera de quem o retome
 	live        map[string]*liveSession // sessão -> processo vivo (controlo remoto)
+	later       map[string]*laterRemote // sessão -> controlo remoto a ligar quando o pedido acabar (later.go)
 	arts        *artifactCache
 	usage       usageCache
 	accounts    *accounts               // o último uso visto das contas do Claude e do Codex
@@ -153,7 +154,7 @@ func New(cfg Config) *Hub {
 	if cfg.Lockout <= 0 {
 		cfg.Lockout = 10 * time.Minute
 	}
-	h := &Hub{cfg: cfg, running: map[string]runningTurn{}, finished: map[string]*turnRun{}, live: map[string]*liveSession{}, cowork: newCowork(), machines: newMachineSet(), screens: newMachineSet(), arts: newArtifactCache(filepath.Join(cfg.Store.dir, "artifacts")), accounts: newAccounts(filepath.Join(cfg.Store.dir, "usage-accounts.json")), extract: &extractor{now: time.Now}, conns: newConnSyncer(), exts: newExtSyncer()}
+	h := &Hub{cfg: cfg, running: map[string]runningTurn{}, finished: map[string]*turnRun{}, live: map[string]*liveSession{}, later: map[string]*laterRemote{}, cowork: newCowork(), machines: newMachineSet(), screens: newMachineSet(), arts: newArtifactCache(filepath.Join(cfg.Store.dir, "artifacts")), accounts: newAccounts(filepath.Join(cfg.Store.dir, "usage-accounts.json")), extract: &extractor{now: time.Now}, conns: newConnSyncer(), exts: newExtSyncer()}
 	h.conversations = make(map[conversationKey]*conversationLock)
 	h.turns = openTurnLog(filepath.Join(cfg.Store.dir, "turns.json"), cfg.Log.Printf)
 	h.reconcileConnectorMarks()
@@ -423,9 +424,10 @@ type Info struct {
 // pedidos acabados há pouco e chat.send aceita "instance" (ver done.go).
 // "screen.offer" = o controller-server de uma máquina pode oferecer o ecrã dela
 // (screen.offer) e machine.list diz "screen_server" (ver screen.go).
+// "remote.later" = remote.set aceita "when_done" (ver later.go).
 // Só com --screen: "screen.hub" = screen.* aceita "machine": "hub", o ecrã da
 // máquina do próprio hub (ver screen.go).
-var hubFeatures = []string{"attach.watch", "machines", "files.read", "files.raw", "turn.lookup", "memory.over", "images", "screen", "screen.offer", "turn.done"}
+var hubFeatures = []string{"attach.watch", "machines", "files.read", "files.raw", "turn.lookup", "memory.over", "images", "screen", "screen.offer", "turn.done", "remote.later"}
 
 func (h *Hub) info(ctx context.Context, _ []byte, _ func([]byte) error) ([]byte, error) {
 	hn, _ := os.Hostname()
@@ -504,7 +506,7 @@ func (h *Hub) sessionList(inst string, data []byte) ([]byte, error) {
 	listed := map[string]bool{}
 	for i := range list {
 		listed[list[i].ID] = true
-		list[i].Remote, list[i].Running = nil, nil
+		list[i].Remote, list[i].Running, list[i].RemoteLater = nil, nil, h.laterInfo(list[i].ID)
 		if lv := h.live[list[i].ID]; lv != nil {
 			lv.mu.Lock()
 			if lv.url != "" {
@@ -521,7 +523,7 @@ func (h *Hub) sessionList(inst string, data []byte) ([]byte, error) {
 	var fresh []Session
 	for id, rt := range h.running {
 		if r := rt.run; r != nil && r.keep && !listed[id] && r.project == req.Project && r.instance == inst {
-			fresh = append(fresh, Session{ID: id, Project: r.project, Title: title(r.prompt), Created: r.started, Updated: r.started, Engine: r.engine, Running: r.info()})
+			fresh = append(fresh, Session{ID: id, Project: r.project, Title: title(r.prompt), Created: r.started, Updated: r.started, Engine: r.engine, Running: r.info(), RemoteLater: h.laterInfo(id)})
 		}
 	}
 	h.mu.Unlock()
@@ -717,6 +719,7 @@ func (h *Hub) sessionDelete(inst string, data []byte) ([]byte, error) {
 	}
 	h.mu.Lock()
 	delete(h.finished, s.ID)
+	delete(h.later, s.ID)
 	h.mu.Unlock()
 	h.forgetFiles(s.ID)
 	h.dropShares(s.ID)
@@ -1072,6 +1075,9 @@ func (h *Hub) chat(ctx context.Context, lc *link.Conn, inst string, req ChatRequ
 	} else {
 		s := *existing
 		t.SessionID, t.Resume = s.ID, true
+		if !req.Fork {
+			h.remoteNow(s.ID)
+		}
 		// Em controlo remoto a conversa já tem um processo vivo: o pedido vai
 		// para ele (um fork, que cria outra conversa, segue o caminho normal).
 		if lv := h.liveOf(s.ID, inst); lv != nil && !req.Fork {
@@ -1142,7 +1148,8 @@ func (h *Hub) chat(ctx context.Context, lc *link.Conn, inst string, req ChatRequ
 	}
 	t.ExtraArgs = args
 	h.permissionMode(&t)
-	run.tools, run.write = sess, hasName(names, "write_file")
+	run.write.Store(hasName(names, "write_file"))
+	run.tools = sess
 
 	// O agent precisa do id logo no início, para poder cancelar uma sessão nova;
 	// "turn" identifica este pedido, para o retomar com chat.attach.

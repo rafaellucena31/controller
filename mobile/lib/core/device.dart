@@ -26,6 +26,10 @@ abstract class Device {
   /// aparecem por instantes ao deslizar do topo (ou com o rato lá).
   Future<void> fullScreen(bool on);
 
+  /// Esconde o conteúdo da app na lista das apps recentes (a partir do
+  /// Android 13; antes não há forma sem impedir também as capturas de ecrã).
+  Future<void> hideInRecents(bool on);
+
   /// Abre um ecrã das definições do aparelho, por cima da app.
   Future<void> openSystemScreen(SystemScreen screen);
 
@@ -77,6 +81,9 @@ class NoDevice implements Device {
 
   @override
   Future<void> fullScreen(bool on) async {}
+
+  @override
+  Future<void> hideInRecents(bool on) async {}
 
   @override
   Future<void> openSystemScreen(SystemScreen screen) => Future.error(DeviceException(_noSettings));
@@ -198,6 +205,9 @@ class NativeDevice implements Device {
       return null;
     }
   }
+
+  @override
+  Future<void> hideInRecents(bool on) => _quiet<void>('hideInRecents', {'on': on});
 
   @override
   Future<void> askNotifications() => _quiet<void>('askNotifications');

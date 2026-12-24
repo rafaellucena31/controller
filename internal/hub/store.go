@@ -59,6 +59,9 @@ type Session struct {
 	// Running só existe em session.list (nunca no índice): a conversa tem um
 	// pedido a correr no hub que pode ser retomado com chat.attach.
 	Running *RunInfo `json:"running,omitempty"`
+	// RemoteLater também só existe em session.list: o controlo remoto liga-se
+	// quando o pedido acabar (later.go).
+	RemoteLater *RemoteLater `json:"remote_later,omitempty"`
 	// Machine é a máquina da conversa (o id de Machine): o COMPILOT onde ela
 	// começou, ou a que foi escolhida ao criá-la noutro dispositivo. É a
 	// máquina cujas ferramentas os pedidos feitos de fora (a app móvel) usam.

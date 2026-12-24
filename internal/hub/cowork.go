@@ -481,7 +481,7 @@ func (h *Hub) coworkAttach(lc *link.Conn, inst string, data []byte) ([]byte, err
 	// Um pedido feito pelo link que ficou à espera desta máquina continua nela.
 	if r := h.runOf(s.Session, inst, false); r != nil && r.by != "" && r.tools != nil {
 		scope := req.ReadScope
-		if r.write {
+		if r.write.Load() {
 			scope = req.Scope
 		}
 		r.tools.retarget(lc, scope)

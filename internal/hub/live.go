@@ -628,6 +628,9 @@ type RemoteRequest struct {
 	// empresta as ferramentas, como no chat.send; MachineWrite pede escrita.
 	Machine      string `json:"machine,omitempty"`
 	MachineWrite bool   `json:"machine_write,omitempty"`
+	// WhenDone: com um pedido a correr, em vez de recusar, liga-se quando ele
+	// acabar (later.go). A resposta diz então "later": true.
+	WhenDone bool `json:"when_done,omitempty"`
 }
 
 // remoteSet liga ou desliga o controlo remoto de uma conversa. Ligar uma que
@@ -642,6 +645,9 @@ func (h *Hub) remoteSet(lc *link.Conn, pr *peer, data []byte) ([]byte, error) {
 	}
 	s, ok := h.cfg.Store.Session(req.Session)
 	if !ok {
+		s, ok = h.freshSession(req.Session, inst)
+	}
+	if !ok {
 		return nil, errors.New("sessão desconhecida")
 	}
 	p, ok := h.cfg.Store.Project(s.Project, inst)
@@ -653,12 +659,16 @@ func (h *Hub) remoteSet(lc *link.Conn, pr *peer, data []byte) ([]byte, error) {
 	}
 	defer h.lockLive(s.ID)()
 	if !req.Enabled {
+		h.mu.Lock()
+		delete(h.later, s.ID)
+		h.mu.Unlock()
 		if lv := h.liveOf(s.ID, inst); lv != nil {
 			h.dropLive(lv)
 			lv.shutdown()
 			h.cfg.Log.Printf("controlo remoto desligado: projeto=%s sessão=%s", p.Name, s.ID)
 		}
-		if s.Remote != nil {
+		// Lê-se de novo: enquanto se esperava pelo cadeado pode ter sido ligado.
+		if cur, ok := h.cfg.Store.Session(s.ID); ok && cur.Remote != nil {
 			h.cfg.Store.SetRemote(s.ID, nil)
 		}
 		return reply(map[string]any{"enabled": false})
@@ -671,7 +681,8 @@ func (h *Hub) remoteSet(lc *link.Conn, pr *peer, data []byte) ([]byte, error) {
 		return nil, errors.New("memory inválido: use \"read\" ou nada")
 	}
 	conf := RemoteConf{Model: req.Model, Effort: req.Effort, Mode: req.Mode, Memory: req.Memory}
-	if self, _ := pr.Machine(); req.Machine != "" && req.Machine != self && req.Machine != MachineHub {
+	self, kind := pr.Machine()
+	if req.Machine != "" && req.Machine != self && req.Machine != MachineHub {
 		m, ok := h.cfg.Store.Machine(req.Machine, inst)
 		if !ok || m.Kind != KindDesktop {
 			return nil, errors.New("máquina desconhecida nesta instância")
@@ -682,7 +693,16 @@ func (h *Hub) remoteSet(lc *link.Conn, pr *peer, data []byte) ([]byte, error) {
 	h.mu.Lock()
 	rt, running := h.running[s.ID]
 	lv := h.live[s.ID]
+	delete(h.later, s.ID) // manda o último pedido
+	wait := running && rt.live == nil && rt.run != nil && req.WhenDone && (conf.Machine != "" || kind == KindMobile)
+	if wait {
+		h.later[s.ID] = &laterRemote{inst: inst, conf: conf}
+	}
 	h.mu.Unlock()
+	if wait {
+		h.cfg.Log.Printf("controlo remoto: liga quando o pedido acabar: projeto=%s sessão=%s", p.Name, s.ID)
+		return reply(map[string]any{"enabled": false, "later": true})
+	}
 	if running && rt.live == nil {
 		return nil, errors.New("esta conversa tem um pedido em curso: espera que acabe")
 	}

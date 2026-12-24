@@ -170,6 +170,8 @@ class DoneStore {
   /// Mostra a notificação de um pedido acabado.
   void post(String key, {required String title, required String text, String detail = ''}) {
     _posted.add(key);
+    // Bloqueada, a notificação não diz de que conversa é nem o que ela tem.
+    if (app.hubs.lock.locked) (title, text, detail) = ('COMPILOT', 'Um pedido acabou.', '');
     unawaited(app.device.notify(key, title: title, text: text, detail: detail).catchError((_) {}));
   }
 

@@ -16,6 +16,7 @@ import 'package:flutter/material.dart';
 
 import '../common.dart';
 import '../theme.dart';
+import 'lock_section.dart';
 import 'settings_sections.dart';
 
 class _Section {
@@ -47,6 +48,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       if (app.memoryEnabled) const _Section('memory', 'Memória', Icons.psychology_alt_outlined, MemorySection()),
       const _Section('usage', 'Uso das contas', Icons.data_usage, UsageSection()),
       const _Section('look', 'Aparência', Icons.palette_outlined, LookSection()),
+      const _Section('lock', 'Bloqueio', Icons.lock_outline, LockSection()),
       const _Section('about', 'Sobre', Icons.info_outline, AboutSection()),
     ];
 
@@ -57,7 +59,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final title = Text('Definições', style: TextStyle(color: p.text, fontSize: 20, fontWeight: FontWeight.w700));
 
     if (!isWide(context)) {
-      // Uma coluna e não uma lista preguiçosa: são seis cartões, e assim a
+      // Uma coluna e não uma lista preguiçosa: são poucos cartões, e assim a
       // caixa do prefixo não perde o que tem ao sair do ecrã.
       return SingleChildScrollView(
         padding: const EdgeInsets.only(bottom: 24),

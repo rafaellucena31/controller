@@ -138,7 +138,7 @@ class _ChatViewState extends State<ChatView> {
   /// nenhum). Não com outra página ou janela por cima, nem com o foco numa
   /// caixa de texto: essa recebe o que se escreve pelo teclado do sistema.
   KeyEventResult _lateKey(KeyEvent ev) {
-    if (!mounted || !(_route?.isCurrent ?? true) || _inTextField()) return KeyEventResult.ignored;
+    if (!mounted || _app.hubs.lock.locked || !(_route?.isCurrent ?? true) || _inTextField()) return KeyEventResult.ignored;
     return _key(ev);
   }
 
@@ -214,10 +214,11 @@ class _ChatViewState extends State<ChatView> {
           ok: 'Desligar');
       if (!ok || !mounted) return;
     }
-    final was = chat.remoteUrl.isNotEmpty;
+    final was = chat.remoteUrl.isNotEmpty || chat.remoteLater;
     var changed = true;
     final ok = await guard(context, () async => changed = await _app.chats.toggleRemote(chat));
-    if (!ok || was || !mounted) return;
+    // Marcado para o fim do pedido: o aviso por cima da conversa já o diz.
+    if (!ok || was || !mounted || chat.remoteLater) return;
     showInfo(
         context,
         changed
@@ -301,6 +302,17 @@ class _ChatViewState extends State<ChatView> {
               text: 'Controlo remoto ligado: a conversa está aberta no claude.ai.',
               color: p.ok,
             ),
+          if (chat.remoteLater)
+            _Notice(
+              icon: Icons.schedule,
+              text: chat.busy
+                  ? 'O controlo remoto liga-se sozinho quando este pedido acabar, mesmo com a app fechada.'
+                  : 'A ligar o controlo remoto…',
+              color: p.accent,
+            ),
+          if (chat.remoteError.isNotEmpty)
+            _Notice(
+                icon: Icons.phonelink_off_outlined, text: 'O controlo remoto não ligou: ${chat.remoteError}', color: p.warn),
           Expanded(
             child: _Focusable(
               focusNode: _listFocus,
@@ -505,7 +517,12 @@ class _Header extends StatelessWidget {
     final s = session;
     final remoteOn = chat.remoteUrl.isNotEmpty;
     // O controlo remoto só existe nas conversas com o Claude que já estão no hub.
-    final canRemote = s != null && !s.isCodex && app.connected && !chat.remotePending && !(chat.busy && !chat.remoteTurn);
+    // A meio de um pedido só se marca para o fim dele, se o hub o souber fazer.
+    final canRemote = s != null &&
+        !s.isCodex &&
+        app.connected &&
+        !chat.remotePending &&
+        (!chat.busy || chat.remoteTurn || app.hub.remoteLater);
     final shares = s == null ? const <Share>[] : (app.cowork?.ofSession(s.id) ?? const <Share>[]);
     final guests = shares.fold<int>(0, (n, x) => n + x.guests.length);
     final coworkOn = s != null && app.cowork != null && (app.cowork!.enabled || shares.isNotEmpty);
@@ -566,10 +583,22 @@ class _Header extends StatelessWidget {
             ),
           if (s != null && !s.isCodex)
             IconButton(
-              tooltip: remoteOn ? 'Desligar o controlo remoto' : 'Ligar o controlo remoto (claude.ai)',
+              tooltip: remoteOn
+                  ? 'Desligar o controlo remoto'
+                  : chat.remoteLater
+                      ? 'Já não ligar o controlo remoto no fim do pedido'
+                      : chat.busy && app.hub.remoteLater
+                          ? 'Ligar o controlo remoto quando o pedido acabar'
+                          : 'Ligar o controlo remoto (claude.ai)',
               icon: chat.remotePending
                   ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
-                  : Icon(remoteOn ? Icons.smartphone : Icons.phonelink_off_outlined, color: remoteOn ? p.ok : null),
+                  : Icon(
+                      remoteOn
+                          ? Icons.smartphone
+                          : chat.remoteLater
+                              ? Icons.schedule
+                              : Icons.phonelink_off_outlined,
+                      color: remoteOn ? p.ok : (chat.remoteLater ? p.accent : null)),
               onPressed: canRemote ? () => onMenu('remote') : null,
             ),
           PopupMenuButton<String>(

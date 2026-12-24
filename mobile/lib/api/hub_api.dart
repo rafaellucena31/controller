@@ -187,9 +187,12 @@ class HubApi {
 
   // --- controlo remoto ---
 
-  /// Liga ou desliga. Devolve o link do claude.ai quando liga, '' quando desliga.
-  Future<String> setRemote(String session, bool enabled, {Json options = const {}}) async =>
-      str((await _map('remote.set', {'session': session, 'enabled': enabled, ...options}))['url']);
+  /// Liga ou desliga. Devolve o link do claude.ai quando liga, '' quando desliga,
+  /// e null quando fica à espera do fim do pedido em curso (`when_done`).
+  Future<String?> setRemote(String session, bool enabled, {Json options = const {}}) async {
+    final r = await _map('remote.set', {'session': session, 'enabled': enabled, ...options});
+    return r['later'] == true ? null : str(r['url']);
+  }
 
   /// Fica a receber os eventos do processo vivo enquanto o controlo remoto
   /// estiver ligado. Devolve "off" ou "replaced".

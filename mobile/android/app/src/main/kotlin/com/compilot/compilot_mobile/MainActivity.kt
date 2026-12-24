@@ -60,6 +60,12 @@ class MainActivity : FlutterActivity() {
                     applyBars()
                     result.success(null)
                 }
+                "hideInRecents" -> {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        setRecentsScreenshotEnabled(call.argument<Boolean>("on") != true)
+                    }
+                    result.success(null)
+                }
                 "settings" -> openScreen(call.argument<String>("screen") ?: "", result)
                 "askNotifications" -> {
                     askNotifications()

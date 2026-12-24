@@ -335,6 +335,12 @@ class AppSettings extends ChangeNotifier {
   /// barra das sugestões.
   bool keyboardSuggestions = true;
 
+  /// A app tem password (o resumo dela está no cofre: ver app_lock.dart), e ao
+  /// fim de quantos minutos sem uso se bloqueia sozinha (0 = logo que se sai
+  /// dela, -1 = só ao abrir).
+  bool lockOn = false;
+  int lockAfter = 5;
+
   /// Na lista dos ficheiros de uma conversa, esconder os apagados.
   bool hideGoneFiles = false;
 
@@ -360,6 +366,8 @@ class AppSettings extends ChangeNotifier {
         fullScreen = j['fullScreen'] == true;
         keyboardSuggestions = j['keyboardSuggestions'] != false;
         hideGoneFiles = j['hideGoneFiles'] == true;
+        lockOn = j['lockOn'] == true;
+        lockAfter = const [-1, 0, 1, 5, 15, 30, 60].contains(j['lockAfter']) ? j['lockAfter'] as int : 5;
         options = ChatOptions.fromJson(asJson(j['options']));
       } catch (_) {
         // Preferências ilegíveis: começa de novo em vez de não abrir.
@@ -398,6 +406,8 @@ class AppSettings extends ChangeNotifier {
           'fullScreen': fullScreen,
           'keyboardSuggestions': keyboardSuggestions,
           'hideGoneFiles': hideGoneFiles,
+          'lockOn': lockOn,
+          'lockAfter': lockAfter,
           'options': options.toJson(),
         }));
     notifyListeners();

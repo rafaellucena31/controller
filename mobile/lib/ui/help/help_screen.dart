@@ -131,6 +131,7 @@ class _KeysCard extends StatelessWidget {
     ('↑ ↓', 'nas mensagens: rolam um pouco'),
     ('PgUp PgDn', 'nas mensagens: rolam uma página'),
     ('Home End', 'nas mensagens: vão ao princípio (do que está carregado) e ao fim'),
+    ('Ctrl + L', 'bloqueia a app, se tiver password (Definições → Bloqueio)'),
     ('uma letra', 'fora da caixa: volta à caixa e fica lá escrita'),
   ];
 

@@ -289,7 +289,8 @@ func (h *Hub) codexChat(ctx context.Context, lc *link.Conn, inst string, p Proje
 		sess.changes = x.changes
 		sess.retarget(lc, req.Scope)
 		x.Remote, names = sess, n
-		run.tools, run.write = sess, hasName(n, "write_file")
+		run.write.Store(hasName(n, "write_file"))
+		run.tools = sess
 	}
 	x.Instructions = codexInstructions(x.Open, x.Remote)
 	if x.Open && req.by == "" {

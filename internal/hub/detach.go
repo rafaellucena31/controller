@@ -70,7 +70,7 @@ type turnRun struct {
 	prompt    string
 	started   time.Time
 	keep      bool // sobrevive à ligação e pode ser retomado
-	write     bool
+	write     atomic.Bool
 	by        string // dispositivo que o fez por um link de coworking (vazio = o COMPILOT)
 	via       string // a máquina cujas ferramentas usa, num pedido feito noutro dispositivo
 	home      string // a máquina da conversa (vazio = não se sabe aqui: vê-se no índice)
@@ -217,7 +217,7 @@ func (r *turnRun) info() *RunInfo {
 	if rs := []rune(p); len(rs) > maxRunPrompt {
 		p = string(rs[:maxRunPrompt]) + "…"
 	}
-	return &RunInfo{Turn: r.id, Prompt: p, Started: r.started, Write: r.write, By: r.by}
+	return &RunInfo{Turn: r.id, Prompt: p, Started: r.started, Write: r.write.Load(), By: r.by}
 }
 
 // startRun regista um pedido como o que está a correr na conversa.
@@ -232,6 +232,9 @@ func (h *Hub) startRun(r *turnRun, rt runningTurn) error {
 	}
 	rt.instance, rt.project, rt.run = r.instance, r.project, r
 	h.running[r.session] = rt
+	if l := h.later[r.session]; l != nil && l.err != "" {
+		delete(h.later, r.session) // o que falhou antes já foi visto
+	}
 	delete(h.finished, r.session) // o anterior já não pode ser retomado
 	h.turns.begin(r)
 	return nil
@@ -263,6 +266,7 @@ func (h *Hub) endRun(r *turnRun, res []byte, err error) {
 	h.turns.end(r, out.SessionID, err)
 	h.noteRunDone(r, res, err)
 	r.finish(res, err)
+	go h.remoteNow(r.session)
 	h.cowork.bump()
 	h.machines.bump() // a máquina da conversa tem menos um pedido a correr
 }

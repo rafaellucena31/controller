@@ -104,6 +104,12 @@ class Chat extends ChangeNotifier {
   bool remoteTurn = false;
   bool remotePending = false;
 
+  /// O controlo remoto liga-se quando o pedido em curso acabar (é o hub que o
+  /// faz, mesmo com a app fechada). [remoteError]: tentou-se e não ligou.
+  bool remoteLater = false;
+  String remoteError = '';
+  bool _laterLook = false;
+
   /// Conversa de origem, numa bifurcação ainda sem id.
   String forkOf = '';
 
@@ -572,6 +578,7 @@ class ChatStore {
       if (c.machine.isEmpty && app.byMachine) c.machine = app.machineOf(s);
       if (!c.busy && c.title != s.title) c.setTitle(s.title);
       if (s.engine.isNotEmpty) c.engine = 'codex';
+      _noteLater(c, s);
       if (_shown.contains(c)) {
         if (s.remote != null) {
           _adoptRemote(c, s);
@@ -1186,10 +1193,47 @@ class ChatStore {
       // máquina da conversa, como num pedido normal (_sendParams).
       if (via.isNotEmpty) 'machine': via,
       if (via.isNotEmpty && via != hubMachine && o.mode == 'bypassPermissions') 'machine_write': true,
+      if (app.hub.remoteLater) 'when_done': true,
     };
   }
 
-  /// Liga ou desliga o controlo remoto da conversa.
+  /// O que o hub diz do controlo remoto à espera do fim do pedido.
+  void _noteLater(Chat chat, Session s) {
+    if (chat.remotePending) return; // vai a caminho uma mudança feita aqui
+    final later = s.remote == null && s.remoteLater == '';
+    final error = s.remote == null ? s.remoteLater ?? '' : '';
+    if (chat.remoteLater != later || chat.remoteError != error) {
+      chat
+        ..remoteLater = later
+        ..remoteError = error
+        ..touch();
+    }
+    if (later && s.running == null) unawaited(_awaitLater(chat));
+  }
+
+  /// O pedido acabou e o hub está a ligar o controlo remoto, o que leva uns
+  /// segundos: vai-se vendo a lista até ele aparecer (ou o hub dizer que não deu).
+  Future<void> _awaitLater(Chat chat) async {
+    if (chat._laterLook) return;
+    chat._laterLook = true;
+    final gen = _gen;
+    try {
+      for (var i = 0; i < 45; i++) {
+        await Future<void>.delayed(laterLook);
+        if (gen != _gen || !chat.remoteLater || !app.connected) return;
+        await app.refreshSessions(chat.project, quiet: true);
+      }
+    } finally {
+      chat._laterLook = false;
+    }
+  }
+
+  /// De quanto em quanto tempo se vê se o controlo remoto já ligou.
+  static Duration laterLook = const Duration(seconds: 2);
+
+  /// Liga ou desliga o controlo remoto da conversa. Com um pedido a correr, num
+  /// hub que o saiba fazer, fica marcado para o fim dele ([Chat.remoteLater]), e
+  /// chamar outra vez desmarca-o.
   ///
   /// Ligar o que já está ligado relançava o processo no hub e mudava as
   /// ferramentas de sítio (tirava-as ao computador). Por isso, antes de ligar,
@@ -1197,7 +1241,7 @@ class ChatStore {
   /// app só passa a acompanhar. Devolve false nesse caso.
   Future<bool> toggleRemote(Chat chat) async {
     if (chat.isNew || chat.remotePending) return true;
-    final on = chat.remoteUrl.isNotEmpty;
+    final on = chat.remoteUrl.isNotEmpty || chat.remoteLater;
     chat.remotePending = true;
     chat.touch();
     try {
@@ -1211,8 +1255,11 @@ class ChatStore {
         }
       }
       final url = await _api.setRemote(chat.key, !on, options: on ? const {} : _remoteOptions(chat));
-      chat.remoteUrl = on ? '' : url;
-      if (!on) unawaited(_watchRemote(chat));
+      chat
+        ..remoteUrl = on ? '' : url ?? ''
+        ..remoteLater = url == null
+        ..remoteError = '';
+      if (!on && url != null) unawaited(_watchRemote(chat));
       return true;
     } finally {
       chat.remotePending = false;

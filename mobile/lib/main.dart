@@ -5,6 +5,7 @@ import 'state/app_state.dart';
 import 'state/settings.dart';
 import 'ui/common.dart';
 import 'ui/connect_screen.dart';
+import 'ui/lock/lock_gate.dart';
 import 'ui/shell.dart';
 import 'package:flutter/services.dart';
 import 'ui/theme.dart';
@@ -42,9 +43,17 @@ class _CompilotAppState extends State<CompilotApp> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     // Com a app atrás (ou o ecrã desligado), o que chega fica por ver.
     final hubs = widget.state.hubs;
+    // Só «inactive» não chega: é outra janela com o foco (no DeX) ou um
+    // diálogo do sistema, e a app continua à vista.
+    hubs.lock.hidden(state != AppLifecycleState.resumed && state != AppLifecycleState.inactive);
     hubs.foreground = state == AppLifecycleState.resumed;
     if (state == AppLifecycleState.resumed) hubs.onResume();
   }
+
+  /// Bloqueada, o «voltar» do sistema não mexe nas páginas que estão por baixo.
+  /// Este observador entra antes do da navegação, por isso decide primeiro.
+  @override
+  Future<bool> didPopRoute() async => widget.state.hubs.lock.locked;
 
   @override
   Widget build(BuildContext context) {
@@ -69,7 +78,7 @@ class _CompilotAppState extends State<CompilotApp> with WidgetsBindingObserver {
                   statusBarColor: Colors.transparent,
                   systemNavigationBarColor: Colors.transparent,
                 ),
-                child: child!,
+                child: LockGate(lock: hubs.lock, child: child!),
               );
             },
             theme: buildTheme(Brightness.light),

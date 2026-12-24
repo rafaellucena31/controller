@@ -482,11 +482,18 @@ class _ShellState extends State<Shell> {
       ...dests.take(doneAt),
       (Icons.check_circle_outline, Icons.check_circle, 'Concluídas', app.hubs.apps.fold<int>(0, (n, a) => n + a.done.count), palette.ok as Color?),
       ...dests.skip(doneAt),
+      // Também não é uma área. No telemóvel a barra já está cheia: bloqueia-se
+      // nas Definições.
+      if (wide && app.hubs.lock.enabled) (Icons.lock_outline, Icons.lock, 'Bloquear', 0, null),
     ];
     final selected = _tab < doneAt ? _tab : _tab + 1;
     void select(int i) {
       if (i == doneAt) {
         unawaited(_showDone());
+        return;
+      }
+      if (i > dests.length) {
+        app.hubs.lock.lock();
         return;
       }
       setState(() => _tab = i < doneAt ? i : i - 1);
@@ -543,10 +550,17 @@ class _ShellState extends State<Shell> {
       Expanded(child: body),
     ]);
 
+    // Ctrl+L bloqueia, como no COMPILOT. Só aqui: no ecrã de uma máquina, que
+    // é outra página, a combinação vai para a máquina.
+    Widget keys(Widget child) => CallbackShortcuts(
+          bindings: {const SingleActivator(LogicalKeyboardKey.keyL, control: true): app.hubs.lock.lock},
+          child: child,
+        );
+
     if (wide) {
       return Scaffold(
         backgroundColor: palette.panel,
-        body: Row(children: [
+        body: keys(Row(children: [
           SafeArea(
             right: false,
             child: NavigationRail(
@@ -569,12 +583,12 @@ class _ShellState extends State<Shell> {
               child: SafeArea(left: false, child: ColoredBox(color: palette.bg, child: content)),
             ),
           ),
-        ]),
+        ])),
       );
     }
     return Scaffold(
       backgroundColor: top,
-      body: SafeArea(bottom: false, child: ColoredBox(color: palette.bg, child: content)),
+      body: keys(SafeArea(bottom: false, child: ColoredBox(color: palette.bg, child: content))),
       bottomNavigationBar: NavigationBar(
         selectedIndex: selected,
         onDestinationSelected: select,

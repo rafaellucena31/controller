@@ -107,6 +107,9 @@ class HubInfo {
   /// O hub dá os pedidos acabados há pouco (turn.watch) e aceita chat.send
   /// numa conversa de outra instância em que a app também está.
   bool get turnDone => features.contains('turn.done');
+
+  /// O controlo remoto pode pedir-se a meio de um pedido: liga no fim dele.
+  bool get remoteLater => features.contains('remote.later');
 }
 
 /// Um pedido que acabou, como o hub o dá em turn.watch: o que a área
@@ -468,6 +471,10 @@ class Session {
   final RemoteConf? remote;
   final RunInfo? running;
 
+  /// O controlo remoto à espera do fim do pedido: null = não está; '' = está;
+  /// com texto = tentou-se e não ligou.
+  final String? remoteLater;
+
   /// null = segue o projeto; lista (mesmo vazia) = escolha desta conversa.
   final List<String>? memoryFrom;
 
@@ -485,6 +492,7 @@ class Session {
     this.contextWindow = 0,
     this.remote,
     this.running,
+    this.remoteLater,
     this.memoryFrom,
     this.machine = '',
   });
@@ -501,6 +509,7 @@ class Session {
         contextWindow: intOf(j['context_window']),
         remote: j['remote'] is Map ? RemoteConf.fromJson(asJson(j['remote'])) : null,
         running: j['running'] is Map ? RunInfo.fromJson(asJson(j['running'])) : null,
+        remoteLater: j['remote_later'] is Map ? str(asJson(j['remote_later'])['error']) : null,
         memoryFrom: j['memory_from'] is List ? strings(j['memory_from']) : null,
         machine: str(j['machine']),
       );
@@ -515,6 +524,7 @@ class Session {
         contextWindow: contextWindow,
         remote: remote,
         running: running,
+        remoteLater: remoteLater,
         memoryFrom: memoryFrom,
         machine: machine,
       );

@@ -121,6 +121,13 @@ func fakeLiveClaude() {
 }
 
 func fakeClaude() {
+	// Numa conversa nova o Claude responde com o id que o hub escolheu.
+	id := "s"
+	for i, a := range os.Args {
+		if a == "--session-id" && i+1 < len(os.Args) {
+			id = os.Args[i+1]
+		}
+	}
 	lines := make(chan string)
 	go func() {
 		sc := bufio.NewScanner(os.Stdin)
@@ -146,7 +153,7 @@ func fakeClaude() {
 	}()
 	out := json.NewEncoder(os.Stdout)
 	result := func(text string) {
-		out.Encode(map[string]any{"type": "result", "subtype": "success", "result": text, "session_id": "s"})
+		out.Encode(map[string]any{"type": "result", "subtype": "success", "result": text, "session_id": id})
 	}
 	first, ok := <-lines
 	if !ok {

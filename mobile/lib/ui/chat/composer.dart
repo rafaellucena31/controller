@@ -95,6 +95,7 @@ class ComposerState extends State<Composer> {
       if (_sent.isNotEmpty && _text.text.trim() == _sent && DateTime.now().isBefore(_sentUntil)) {
         scheduleMicrotask(_text.clear); // depois de o teclado acabar de escrever
       }
+      AppScope.read(context).hubs.lock.touch(); // o teclado do ecrã não dá teclas nem toques à app
       setState(() {});
     });
   }

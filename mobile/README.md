@@ -199,6 +199,31 @@ app ── session.file ──► hub ── lê aqui (ficheiro do hub)
 - Precisa de um hub que o saiba fazer (`files.read`); com um anterior, tocar
   copia o caminho, como antes. O COMPILOT das máquinas não precisa de mudar.
 
+### Bloquear a app com password
+
+Em **Definições → Bloqueio** define-se uma password só desta app. Não é a do
+COMPILOT do computador nem a do link, e não sai do aparelho.
+
+```
+abrir a app · N minutos sem uso · «Bloquear» · Ctrl+L ──► só a caixa da password
+```
+
+- Com password, a app **abre sempre bloqueada**. Também se bloqueia sozinha:
+  depois de 1, 5 (por omissão), 15, 30 ou 60 minutos sem se lhe mexer, logo
+  que se sai dela, ou só ao abrir.
+- À mão: **Bloquear** na calha (tablet), «Bloquear agora» nas Definições, ou
+  Ctrl+L num teclado físico (menos no ecrã de uma máquina, onde vai para ela).
+- Bloquear não para nada: os hubs continuam ligados, os pedidos seguem, e ao
+  desbloquear está tudo onde estava, com o texto a meio.
+- Bloqueada, o que acaba fica por ver, e a notificação diz só «Um pedido
+  acabou.». Uma notificação que já lá estava antes de bloquear não muda.
+- Com password, a lista das apps recentes não mostra o conteúdo da app
+  (Android 13 ou mais recente).
+- Cinco passwords erradas obrigam a esperar 30 s, e o dobro a cada nova, até
+  1 h. Fechar a app não recomeça a conta.
+- **Password esquecida**: não se recupera. Nas definições do Android, limpar os
+  dados da app põe-na como nova, e é preciso voltar a escrever as ligações.
+
 ### Vários hubs ao mesmo tempo
 
 Em **Definições → Ligação** estão os hubs guardados, cada um com um interruptor.

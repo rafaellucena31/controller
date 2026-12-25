@@ -52,6 +52,10 @@ func parseFile(raw []byte, defaultRoom string) (Options, error) {
 	return o, o.Validate()
 }
 
+// ParseFile lê o conteúdo de um ficheiro de configuração do relay, como
+// LoadFile.
+func ParseFile(raw []byte, defaultRoom string) (Options, error) { return parseFile(raw, defaultRoom) }
+
 // Follow mantém a ligação ao relay de acordo com o ficheiro path, que relê de
 // every em every. Sem ficheiro, ou sem "url" nele, não há ligação. Quando a
 // configuração muda, fecha o Listener anterior e entrega um novo a serve, numa
@@ -62,11 +66,36 @@ func Follow(ctx context.Context, path, defaultRoom string, every time.Duration, 
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
+	parse := func(raw []byte, exists bool) (Options, error) {
+		if !exists {
+			logf("relay: à espera da configuração em %s", path)
+			return Options{}, nil
+		}
+		o, err := parseFile(raw, defaultRoom)
+		if err == nil && !o.Enabled() {
+			logf("relay desligado: sem endereço em %s", path)
+		}
+		return o, err
+	}
+	active := func(o Options) { logf("relay ativo: %s, sala %q (de %s)", o.URL, o.Room, path) }
+	FollowWith(ctx, path, every, parse, active, logf, serve)
+}
+
+// FollowWith é o Follow com outra leitura do ficheiro: parse recebe o conteúdo
+// sempre que ele muda (nil e exists=false quando o ficheiro não existe) e diz
+// que relay vale; com erro, não muda nada. active é chamada quando uma escuta
+// nova fica montada. É o que um servidor selado usa: o ficheiro vem cifrado e,
+// sem ele, vale o relay do executável.
+func FollowWith(ctx context.Context, path string, every time.Duration, parse func(raw []byte, exists bool) (Options, error), active func(Options), logf func(format string, a ...any), serve func(net.Listener)) {
+	if logf == nil {
+		logf = func(string, ...any) {}
+	}
 	var (
 		cur  Options
 		ln   *Listener
 		last []byte // conteúdo já tratado
-		seen bool   // last é válido (o ficheiro existia)
+		had  bool   // o ficheiro existia nessa leitura
+		seen bool   // last e had são válidos
 		note string // último aviso, para não o repetir a cada leitura
 	)
 	say := func(format string, a ...any) {
@@ -76,9 +105,6 @@ func Follow(ctx context.Context, path, defaultRoom string, every time.Duration, 
 		}
 	}
 	apply := func(want Options) {
-		if !want.Enabled() {
-			say("relay desligado: sem endereço em %s", path)
-		}
 		if want.URL == cur.URL && want.Room == cur.Room && want.Token == cur.Token && want.Pin == cur.Pin {
 			return
 		}
@@ -91,34 +117,30 @@ func Follow(ctx context.Context, path, defaultRoom string, every time.Duration, 
 			return
 		}
 		l, err := NewListener(want, logf)
-		if err != nil { // já validado em parseFile; não deve acontecer
+		if err != nil { // parse já validou; não deve acontecer
 			say("relay: %v", err)
 			cur = Options{}
 			return
 		}
 		ln = l
-		say("relay ativo: %s, sala %q (de %s)", want.URL, want.Room, path)
+		if active != nil {
+			active(want)
+		}
 		go serve(l)
 	}
 	t := time.NewTicker(every)
 	defer t.Stop()
 	for {
 		raw, err := os.ReadFile(path)
+		exists := err == nil
 		switch {
-		case errors.Is(err, fs.ErrNotExist):
-			seen, last = false, nil
-			if ln != nil {
-				ln.Close()
-				ln = nil
-			}
-			cur = Options{}
-			say("relay: à espera da configuração em %s", path)
-		case err != nil:
+		case err != nil && !errors.Is(err, fs.ErrNotExist):
 			say("relay: não consigo ler %s: %v", path, err)
-		case seen && bytes.Equal(raw, last):
+		case seen && exists == had && bytes.Equal(raw, last):
 		default:
-			seen, last = true, raw
-			want, err := parseFile(raw, defaultRoom)
+			seen, had, last = true, exists, raw
+			note = ""
+			want, err := parse(raw, exists)
 			if err != nil {
 				say("relay: %s ignorado: %v", path, err)
 			} else {

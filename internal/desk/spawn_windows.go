@@ -18,8 +18,9 @@ var errNobody = errors.New("ninguém tem a sessão do Windows aberta nessa máqu
 
 // Local responde aos pedidos screen.*: diretamente, se este processo já estiver
 // numa sessão com ecrã, ou por um ajudante, se for um serviço. Com login (só num
-// serviço), também o ecrã bloqueado e o de início de sessão.
-func Local(logf func(string, ...any), login bool) (call func(context.Context, string, []byte) ([]byte, error), stop func(), err error) {
+// serviço), também o ecrã bloqueado e o de início de sessão. Com private, o
+// executável tem segredos (é selado) e os utilizadores não o podem ler.
+func Local(logf func(string, ...any), login, private bool) (call func(context.Context, string, []byte) ([]byte, error), stop func(), err error) {
 	var own uint32
 	if err := windows.ProcessIdToSessionId(uint32(os.Getpid()), &own); err != nil {
 		return nil, nil, err
@@ -34,7 +35,7 @@ func Local(logf func(string, ...any), login bool) (call func(context.Context, st
 	}
 	r := &Remote{Logf: logf, idle: 45 * time.Second,
 		where:  func() (place, error) { return where(login) },
-		launch: func(at place) (*proc, error) { return launch(exe, at) }}
+		launch: func(at place) (*proc, error) { return launch(exe, at, private) }}
 	return r.Call, r.Close, nil
 }
 
@@ -140,7 +141,7 @@ func systemToken(session uint32) (windows.Token, error) {
 
 // launch lança o ajudante na sessão dada: com a conta de quem lá está ou, no
 // ecrã bloqueado e no de início de sessão, com a deste serviço.
-func launch(exe string, at place) (*proc, error) {
+func launch(exe string, at place, private bool) (*proc, error) {
 	get, flag, desktop := userToken, HelperFlag, `winsta0\default`
 	if at.login {
 		get, flag, desktop = systemToken, LoginFlag, `winsta0\winlogon`
@@ -150,7 +151,9 @@ func launch(exe string, at place) (*proc, error) {
 		return nil, err
 	}
 	defer tok.Close()
-	if !at.login {
+	// Quem abre o executável para criar o processo é este serviço, não a
+	// conta do ajudante: um executável selado fica fechado aos utilizadores.
+	if !at.login && !private {
 		if err := allowUsers(exe); err != nil {
 			return nil, fmt.Errorf("permissões do executável: %w", err)
 		}
@@ -225,8 +228,8 @@ func launch(exe string, at place) (*proc, error) {
 }
 
 // allowUsers deixa os utilizadores da máquina ler e correr o executável (a
-// pasta dele é só de administradores, e continua a ser). O executável não tem
-// segredos; a password e o registo ficam como estavam.
+// pasta dele é só de administradores, e continua a ser). Só para um executável
+// sem segredos; a password e o registo ficam como estavam.
 func allowUsers(exe string) error {
 	users, err := windows.CreateWellKnownSid(windows.WinBuiltinUsersSid)
 	if err != nil {
@@ -248,6 +251,43 @@ func allowUsers(exe string) error {
 	}}, old)
 	if err != nil {
 		return err
+	}
+	return windows.SetNamedSecurityInfo(exe, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION, nil, nil, acl, nil)
+}
+
+// DenyUsers tira aos utilizadores da máquina a leitura deste executável que
+// allowUsers lhe tenha dado (numa instalação anterior, sem segredos lá
+// dentro). Fica com as permissões da pasta.
+func DenyUsers() error {
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	users, err := windows.CreateWellKnownSid(windows.WinBuiltinUsersSid)
+	if err != nil {
+		return err
+	}
+	sd, err := windows.GetNamedSecurityInfo(exe, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return err
+	}
+	old, _, err := sd.DACL()
+	if err != nil {
+		return err
+	}
+	if old == nil { // sem lista não há nada a tirar (e não se cria uma aberta)
+		return nil
+	}
+	acl, err := windows.ACLFromEntries([]windows.EXPLICIT_ACCESS{{
+		AccessMode: windows.REVOKE_ACCESS,
+		Trustee: windows.TRUSTEE{TrusteeForm: windows.TRUSTEE_IS_SID, TrusteeType: windows.TRUSTEE_IS_GROUP,
+			TrusteeValue: windows.TrusteeValueFromSID(users)},
+	}}, old)
+	if err != nil {
+		return err
+	}
+	if acl == nil {
+		return errors.New("lista de permissões vazia")
 	}
 	return windows.SetNamedSecurityInfo(exe, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION, nil, nil, acl, nil)
 }

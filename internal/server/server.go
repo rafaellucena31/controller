@@ -30,6 +30,7 @@ type Config struct {
 	DefaultShell     string        // shell quando o pedido não indica uma; vazio = padrão do SO
 	AllowUpdate      bool          // aceita pedidos de atualização do executável
 	UpdateTask       string        // nome da tarefa agendada que aplica a atualização
+	Sealed           bool          // executável selado: uma atualização só pode ser outro executável selado
 	DefaultTimeout   time.Duration // timeout quando o pedido não indica um
 	MaxTimeout       time.Duration // teto para o timeout pedido pelo cliente
 	MaxOutput        int           // bytes máximos por stream (stdout e stderr)

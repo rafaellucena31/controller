@@ -57,6 +57,8 @@ export interface PublicSettings {
   serverRelayFile: string;
   /** O ficheiro pode ser escrito: no Windows, só depois de o install-server.ps1 o criar. */
   serverRelayReady: boolean;
+  /** O servidor desta máquina é selado: traz o relay no executável e recebe o daqui cifrado. */
+  serverSealed: boolean;
   roots: string[];
   executor: Executor;
   /** Código da instância: máquinas com o mesmo código partilham projetos e conversas. */

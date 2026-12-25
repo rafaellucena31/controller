@@ -116,6 +116,26 @@ As mesmas opções no executável: `controller-server --screen --screen-instance
 - Não ligues `-Screen` nem `-ScreenLogin` sem o utilizador pedir. Com elas, quem tem a password do link e o código da instância chega ao ecrã dessa máquina; para entrar no Windows continua a precisar da password dele.
 - Reiniciar um hub corta os pedidos em curso: pede sempre antes. O mesmo para fechar o COMPILOT.
 
+### Servidor selado (parâmetros dentro do executável)
+
+`scripts\build-sealed.ps1` compila um `controller-server` para uma máquina com tudo cifrado lá dentro: porta, redes, shell, relay, ecrã, password do servidor, token do relay e password do link. Corre sem argumentos e sem ficheiros de password. Cada build tem a sua chave aleatória, que vai no mesmo executável.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File C:\git\controller\scripts\build-sealed.ps1 `
+    -Name <pasta de saída> -Machine <NOME-DA-MAQUINA> -Port 3000 -Shell bash `
+    -Allow '127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16' -PasswordFile <ficheiro da password> `
+    -Relay wss://... -RelayRoom <sala> -RelayTokenFile <ficheiro do token> `
+    -Screen -ScreenInstance <código> -LinkPasswordFile <ficheiro> -ScreenLogin
+```
+
+- Obrigatórios: `-Name`, `-Port`, `-Allow`, `-Shell`, `-PasswordFile`. Usa sempre `-Machine`: sem ele, o executável de uma máquina arranca noutra.
+- Sai `bin\sealed\<Name>\` com o executável e o `install-server.ps1`. O instalador dá pelo executável selado: tarefa sem argumentos, e apaga `controller.txt`, `link-password.txt`, `relay-token.txt` e `relay.json` da instalação anterior. `-Relay`, `-Screen` e `-Port` do instalador não contam.
+- Para mudar um parâmetro compila-se outro executável. Atualizar é `--push-update` com um selado para a mesma máquina; um servidor selado recusa um executável normal ou de outra máquina. De normal para selado, só pelo instalador.
+- O `relay.json` não é lido. Só o relay muda sem outro build: o COMPILOT da máquina («Servidor desta máquina») entrega-o cifrado para o executável em `C:\ProgramData\controller\relay\relay.sealed`. O servidor apaga o ficheiro se o relay for igual ao do build, por isso só existe quando é diferente. Um build novo volta ao relay dele (chaves novas), até o COMPILOT o entregar outra vez. Não escrevas esse ficheiro à mão nem apagues o `relay.pub`.
+- Na máquina, o executável selado só pode ser lido por SYSTEM e Administradores (`icacls` não deve mostrar `Users`); o ecrã funciona sem essa leitura. Se a vires lá, é um problema: tira-a e avisa.
+- O executável é o segredo (tem a password e a chave que a abre). Nunca o deixes em pastas partilhadas nem o envies para fora, e não o guardes no repositório (`bin/` está ignorado).
+- Não instales um selado numa máquina sem o utilizador pedir.
+
 ## Ecrã remoto e início de sessão
 
 ```

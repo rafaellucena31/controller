@@ -32,6 +32,16 @@
 #     no Windows a distancia, por exemplo depois de um reinicio. Desligado por
 #     omissao; pode ir sozinho numa maquina que ja tenha o ecra ligado.
 #
+# Executavel selado (compilado com scripts\build-sealed.ps1): os parametros, a
+# password e o token do relay vao dentro dele. Este script da por isso e so
+# instala: a tarefa corre sem argumentos, -Relay, -Screen e -Port nao contam
+# (valem os do build; -Allow so serve para a regra da firewall), e os ficheiros
+# de password e de token de uma instalacao anterior sao apagados. Para mudar
+# qualquer coisa, compila-se outro executavel. So o relay pode mudar sem outro
+# build: o COMPILOT desta maquina (-RelayUser) entrega o novo, cifrado para o
+# executavel, em C:\ProgramData\controller\relay\relay.sealed, e o ficheiro so
+# fica a existir enquanto o relay for diferente do do build.
+#
 # Password: se houver um 'controller.txt' ao lado deste script, e essa (e o
 # ficheiro e apagado daqui no fim); senao mantem a instalada ou gera uma nova.
 # Correr outra vez atualiza o executavel.
@@ -84,6 +94,8 @@ $tokF    = Join-Path $dir 'relay-token.txt'
 $logDir  = 'C:\ProgramData\controller'
 $log     = Join-Path $logDir 'controller.log'
 $cfgF    = Join-Path $logDir 'relay.json'
+$pubF    = Join-Path $logDir 'relay.pub'    # servidor selado: a chave publica dele
+$boxDir  = Join-Path $logDir 'relay'        # servidor selado: onde o COMPILOT entrega o relay
 $task    = 'controller-server'
 $upTask  = 'controller-update'
 $fwRule  = 'controller'
@@ -92,6 +104,23 @@ $failed  = $false   # codigo de saida, para o install-hub.ps1 -WithServer
 
 try {
     if (-not (Test-Path $srcExe)) { throw "Falta o controller-server.exe ao lado deste script ($PSScriptRoot)." }
+
+    # Selado? O proprio executavel diz, pelo codigo de saida (0 serve aqui;
+    # 3, ou 2 num executavel antigo, nao e selado).
+    $chk = Start-Process -FilePath $srcExe -ArgumentList '--sealed-check' -Wait -PassThru -WindowStyle Hidden
+    $sealed = $chk.ExitCode -eq 0
+    switch ($chk.ExitCode) {
+        4 { throw 'O executavel e selado e pede uma shell que esta maquina nao tem (para bash, instale o Git for Windows).' }
+        5 { throw 'O executavel e selado, mas a configuracao dele nao abre: compile-o outra vez.' }
+        6 { throw 'O executavel foi selado para outra maquina: nao o instalo nesta.' }
+    }
+    if ($sealed) {
+        Write-Host 'Executavel selado: os parametros, a password e o token sao os do build.' -ForegroundColor Cyan
+        if ($Relay -or $Screen -or $NoScreen -or $ScreenLogin) {
+            Write-Host '   -Relay, -Screen, -NoScreen e -ScreenLogin nao contam aqui.' -ForegroundColor Yellow
+        }
+        $Relay = ''; $Screen = $false; $NoScreen = $false; $ScreenLogin = $false
+    }
     if ($Relay) {
         if ($Relay -notmatch '^wss?://') { throw "-Relay tem de comecar por wss:// (ou ws://): $Relay" }
         if ($RelayRoom -notmatch '^[A-Za-z0-9._-]{1,64}$') { throw "-RelayRoom invalida (letras, digitos, '.', '_' e '-', ate 64): $RelayRoom" }
@@ -117,7 +146,7 @@ try {
 
     if ($Screen) {
         $arg += " --screen --screen-instance $ScreenInstance --screen-room $ScreenRoom --screen-password-file `"$linkF`""
-    } elseif (-not $NoScreen) {
+    } elseif (-not $NoScreen -and -not $sealed) {
         # Uma reinstalacao mantem o ecra como estava.
         $was = "$((Get-ScheduledTask -TaskName $task -EA SilentlyContinue).Actions | ForEach-Object { $_.Arguments })"
         if ($was -match ' --screen .*$') { $arg += $Matches[0]; Write-Host 'O ecra pela app movel fica ligado, como estava (-NoScreen desliga).' }
@@ -126,6 +155,7 @@ try {
         if ($arg -notmatch ' --screen ') { throw '-ScreenLogin precisa do ecra ligado: use tambem -Screen -ScreenInstance <codigo>.' }
         $arg += ' --screen-login'
     }
+    if ($sealed) { $arg = '' }   # recusava arrancar com argumentos
 
     # Ja elevado de origem (por exemplo, pelo proprio controller): o utilizador
     # da maquina e o dono do explorer.exe.
@@ -139,7 +169,7 @@ try {
 
     # Uma instalacao antiga tinha o relay nos argumentos da tarefa: passa para o ficheiro.
     $old = $null
-    if (-not $Relay -and -not (Test-Path $cfgF) -and (Test-Path $tokF)) {
+    if (-not $sealed -and -not $Relay -and -not (Test-Path $cfgF) -and (Test-Path $tokF)) {
         $oldArgs = (Get-ScheduledTask -TaskName $task -EA SilentlyContinue).Actions | ForEach-Object { $_.Arguments }
         if ("$oldArgs" -match '--relay (\S+)') {
             $old = @{ url = $Matches[1]; room = $env:COMPUTERNAME.ToLower(); pin = '' }
@@ -164,7 +194,13 @@ try {
 
     Write-Host "4) A preparar a password..."
     $srcPw = Join-Path $PSScriptRoot 'controller.txt'
-    if (Test-Path $srcPw) {
+    if ($sealed) {
+        # Vai no executavel: em ficheiro so ficava uma copia a mais, ou a antiga.
+        $gone = @($pwF, $linkF, $tokF, $cfgF | Where-Object { Test-Path $_ })
+        $gone | ForEach-Object { Remove-Item -LiteralPath $_ -Force }
+        if ($gone) { Write-Host "   Esta no executavel. Apagados os ficheiros da instalacao anterior: $(($gone | Split-Path -Leaf) -join ', ')." }
+        else { Write-Host '   Esta no executavel: nao ha ficheiro de password.' }
+    } elseif (Test-Path $srcPw) {
         # Password preparada de antemao (a mesma que o cliente ja tem guardada).
         $pw = (Get-Content $srcPw -Raw).Trim()
         if ($pw.Length -lt 12) { throw "A password em $srcPw tem menos de 12 caracteres." }
@@ -191,6 +227,30 @@ try {
     # SIDs em vez de nomes, para funcionar em Windows noutra lingua.
     icacls $dir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
 
+    if ($sealed) {
+    # O executavel e o segredo: fica so com as permissoes da pasta. Uma versao
+    # anterior, nao selada, dava leitura dele aos utilizadores (para o ecra).
+    icacls $exe /reset | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Nao consegui repor as permissoes de $exe." }
+    # O COMPILOT desta maquina pode trocar o relay do build: entrega o novo
+    # nesta pasta, cifrado para a chave publica que o servidor deixa em $pubF.
+    Write-Host "   A preparar a pasta onde o COMPILOT entrega um relay novo ($boxDir) ..."
+    New-Item -ItemType Directory -Force -Path $boxDir | Out-Null
+    $grant = @('*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F')
+    if ($RelayUser) { $grant += "${RelayUser}:(OI)(CI)M" }
+    icacls $boxDir /inheritance:r /grant:r $grant | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Nao consegui definir as permissoes de $boxDir (o utilizador '$RelayUser' existe?)." }
+    # Vazia: o servidor escreve a deste executavel ao arrancar. Todos a podem
+    # ler (com ela so se cifra), so SYSTEM e os Administradores a mudam.
+    [IO.File]::WriteAllText($pubF, '')
+    icacls $pubF /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' '*S-1-5-32-545:R' | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Nao consegui definir as permissoes de $pubF." }
+    if ($RelayUser) { Write-Host "   $RelayUser pode trocar o relay do build (pelo COMPILOT)." }
+    else { Write-Host "   Sem -RelayUser: so um administrador pode trocar o relay do build." -ForegroundColor Yellow }
+    } else {
+    # Restos de um servidor selado: o COMPILOT tomava este por selado.
+    Remove-Item -LiteralPath $pubF -Force -EA SilentlyContinue
+    Remove-Item -LiteralPath $boxDir -Recurse -Force -EA SilentlyContinue
     Write-Host "   A preparar a configuracao do relay em $cfgF ..."
     $cfg = $null
     if ($Relay) {
@@ -217,13 +277,14 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Nao consegui definir as permissoes de $cfgF (o utilizador '$RelayUser' existe?)." }
     if ($RelayUser) { Write-Host "   $RelayUser pode alterar o relay (pelo COMPILOT)." }
     else { Write-Host "   Sem -RelayUser: so um administrador pode alterar o relay." -ForegroundColor Yellow }
+    }
 
-    Write-Host "6) A registar a tarefa do servidor (SYSTEM, arranque, shell $shell)..."
+    Write-Host "6) A registar a tarefa do servidor (SYSTEM, arranque$(if (-not $sealed) { ", shell $shell" }))..."
     $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
     $settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
         -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew `
         -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
-    $action = New-ScheduledTaskAction -Execute $exe -Argument $arg
+    $action = if ($arg) { New-ScheduledTaskAction -Execute $exe -Argument $arg } else { New-ScheduledTaskAction -Execute $exe }
     Register-ScheduledTask -TaskName $task -Action $action -Trigger (New-ScheduledTaskTrigger -AtStartup) `
         -Principal $principal -Settings $settings -Force `
         -Description 'controller-server como SYSTEM no arranque, elevado, sem tray' | Out-Null
@@ -234,24 +295,44 @@ try {
     Register-ScheduledTask -TaskName $upTask -Action $upAction -Principal $principal -Settings $settings -Force `
         -Description 'Aplica uma atualizacao preparada do controller-server' | Out-Null
 
-    Write-Host "8) A abrir a porta $Port na firewall (so redes privadas)..."
     Get-NetFirewallRule -DisplayName $fwRule -EA SilentlyContinue | Remove-NetFirewallRule
     $remote = $Allow.Split(',') | Where-Object { $_ -and $_ -ne '127.0.0.1' }
-    New-NetFirewallRule -DisplayName $fwRule -Direction Inbound -Protocol TCP -LocalPort $Port `
-        -RemoteAddress $remote -Action Allow -Program $exe | Out-Null
+    if ($sealed) {
+        # A porta esta no executavel: a regra e para o programa, na porta que ele abrir.
+        Write-Host "8) A abrir a firewall para o servidor (so as redes de -Allow)..."
+        New-NetFirewallRule -DisplayName $fwRule -Direction Inbound -Protocol TCP `
+            -RemoteAddress $remote -Action Allow -Program $exe | Out-Null
+    } else {
+        Write-Host "8) A abrir a porta $Port na firewall (so redes privadas)..."
+        New-NetFirewallRule -DisplayName $fwRule -Direction Inbound -Protocol TCP -LocalPort $Port `
+            -RemoteAddress $remote -Action Allow -Program $exe | Out-Null
+    }
 
     Write-Host "9) A arrancar o servidor..."
     Start-ScheduledTask -TaskName $task
     Start-Sleep -Seconds 3
 
     Write-Host "`n--- Verificacao ---" -ForegroundColor Green
-    Get-CimInstance Win32_Process -Filter "Name='controller-server.exe'" | ForEach-Object {
+    $procs = @(Get-CimInstance Win32_Process -Filter "Name='controller-server.exe'")
+    $procs | ForEach-Object {
         $o = Invoke-CimMethod -InputObject $_ -MethodName GetOwner
         "servidor pid=$($_.ProcessId) dono=$($o.Domain)\$($o.User) caminho=$($_.ExecutablePath)"
     }
-    $listening = [bool](Get-NetTCPConnection -LocalPort $Port -State Listen -EA SilentlyContinue)
-    "a escutar na porta ${Port}: $listening"
+    if ($sealed) {
+        # Sem dizer a porta: basta o processo do servidor ter uma aberta.
+        $listening = [bool]($procs | Where-Object { Get-NetTCPConnection -State Listen -OwningProcess $_.ProcessId -EA SilentlyContinue })
+        "a escutar: $listening"
+    } else {
+        $listening = [bool](Get-NetTCPConnection -LocalPort $Port -State Listen -EA SilentlyContinue)
+        "a escutar na porta ${Port}: $listening"
+    }
     if (-not $listening) { $failed = $true; Write-Host "O servidor nao subiu. Ver o log: $log" -ForegroundColor Red }
+    if ($sealed) {
+        Write-Host "`n--- Dados para o cliente ---" -ForegroundColor Green
+        'Porta, password e relay: os que foram dados ao build (nao ficam em ficheiros nesta maquina).'
+        'Para os mudar, compile outro executavel e instale-o outra vez, ou envie-o com --push-update.'
+        'So o relay se troca sem outro build: no COMPILOT desta maquina, Definicoes > Servidor desta maquina.'
+    } else {
 
     $ips = (Get-NetIPAddress -AddressFamily IPv4 -EA SilentlyContinue |
         Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' }).IPAddress -join ', '
@@ -281,9 +362,13 @@ try {
     if ($Relay -and (Test-Path (Join-Path $PSScriptRoot 'relay-token.txt'))) {
         Write-Host "Apague o 'relay-token.txt' de ${PSScriptRoot}: ja esta copiado para $cfgF." -ForegroundColor Yellow
     }
+    }
 } catch {
     $failed = $true
     Write-Host "`nERRO: $($_.Exception.Message)" -ForegroundColor Red
 }
-Read-Host "`nTerminado. Prima Enter para fechar"
+# Sem ninguem a frente (tarefa agendada, controller) nao ha a quem pedir o Enter.
+if ([Environment]::UserInteractive -and -not ([Environment]::GetCommandLineArgs() -contains '-NonInteractive')) {
+    Read-Host "`nTerminado. Prima Enter para fechar"
+}
 if ($failed) { exit 1 }

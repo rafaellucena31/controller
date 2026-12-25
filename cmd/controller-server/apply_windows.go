@@ -16,7 +16,7 @@ import (
 // lançado pela tarefa de atualização. Para o servidor, troca o executável,
 // reinicia o serviço e, se o novo não subir, repõe a versão anterior.
 // Corre como SYSTEM, fora do processo do servidor, por isso sobrevive à paragem.
-func runApplyUpdate(target, serverTask string) {
+func runApplyUpdate(target, serverTask string, port int) {
 	if target == "" {
 		self, err := os.Executable()
 		if err == nil {
@@ -53,9 +53,9 @@ func runApplyUpdate(target, serverTask string) {
 	if err := copyFile(target, backup); err != nil {
 		log("aviso: não foi possível guardar backup: %v", err)
 	}
-	if err := copyFile(staging, target); err != nil {
+	if err := replaceExe(staging, target); err != nil {
 		log("ERRO: não foi possível escrever o executável novo: %v; a repor", err)
-		copyFile(backup, target)
+		replaceExe(backup, target)
 		schtasks("/run", "/tn", serverTask)
 		return
 	}
@@ -63,15 +63,15 @@ func runApplyUpdate(target, serverTask string) {
 	// 3) reiniciar e confirmar que subiu; senão, rollback.
 	schtasks("/run", "/tn", serverTask)
 	time.Sleep(4 * time.Second)
-	if listening(3000) {
-		log("apply: concluído; servidor no ar na porta 3000")
+	if listening(port) {
+		log("apply: concluído; servidor no ar")
 		os.Remove(staging)
 	} else {
 		log("apply: o servidor novo não subiu; a repor a versão anterior")
 		schtasks("/end", "/tn", serverTask)
 		killServer()
 		time.Sleep(2 * time.Second)
-		if err := copyFile(backup, target); err == nil {
+		if err := replaceExe(backup, target); err == nil {
 			schtasks("/run", "/tn", serverTask)
 			log("apply: rollback feito")
 		} else {
@@ -92,6 +92,22 @@ func killServer() {
 	c := exec.Command("taskkill.exe", "/IM", "controller-server.exe", "/F")
 	c.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
 	_ = c.Run()
+}
+
+// replaceExe escreve src por cima do executável do servidor. Depois de um
+// processo acabar, o Windows ainda segura o ficheiro dele por uns instantes (e
+// o ajudante do ecrã é outro processo do mesmo executável): insiste durante
+// uns 20 s, voltando a parar o que ainda estiver a correr.
+func replaceExe(src, target string) error {
+	var err error
+	for try := 0; try < 40; try++ {
+		if err = copyFile(src, target); err == nil {
+			return nil
+		}
+		killServer()
+		time.Sleep(500 * time.Millisecond)
+	}
+	return err
 }
 
 func copyFile(src, dst string) error {

@@ -133,6 +133,37 @@ controller-client --push-update .\bin\windows\controller-server.exe
 
 A troca precisa da tarefa `controller-update`, criada pelo script de instalação em [deploy/relocate-and-harden.ps1](deploy/relocate-and-harden.ps1). Para desligar a atualização remota, arranque o servidor com `--allow-update=false`.
 
+## Servidor selado (parâmetros dentro do executável)
+
+Para uma máquina onde nada deve ficar à vista, compila-se um `controller-server` só para ela: a porta, as redes, a shell, o relay, o ecrã, a password do servidor, o token do relay e a password do link vão cifrados dentro do executável. Depois corre sem argumentos e sem ficheiros de password.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\build-sealed.ps1 `
+    -Name maquina-um -Machine MAQUINA-UM -Port 3000 -Shell bash `
+    -Allow '127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16' `
+    -PasswordFile C:\caminho\controller.txt `
+    -Relay wss://relay.exemplo:8443 -RelayRoom maquina-um -RelayTokenFile C:\caminho\relay-token.txt `
+    -Screen -ScreenInstance <código> -LinkPasswordFile C:\caminho\link-password.txt -ScreenLogin
+```
+
+- **Obrigatórios:** `-Name`, `-Port`, `-Allow`, `-Shell` e `-PasswordFile`. Sem eles o script não compila. O relay e o ecrã são opcionais, mas cada um pede os seus (`-RelayRoom` e `-RelayTokenFile`; `-ScreenInstance` e `-LinkPasswordFile`).
+- **Passwords e token:** entram por ficheiro, na máquina onde se compila, para não ficarem no histórico da consola. O script não os mostra nem os copia.
+- **Saída:** a pasta `bin\sealed\<Name>\`, com o `controller-server.exe` e o `install-server.ps1`. Leva-se para a máquina e corre-se lá o instalador, que dá pelo executável selado: regista a tarefa sem argumentos, abre a firewall para o programa e apaga os ficheiros de password e de token de uma instalação anterior (`controller.txt`, `link-password.txt`, `relay-token.txt` e `relay.json`).
+- **`-Machine <nome>`** (recomendado): o executável só arranca na máquina com esse nome. Sem isto, o de uma máquina enviado para outra por engano punha as duas com a mesma password e na mesma sala do relay.
+
+Como funciona: cada build gera uma chave aleatória, cifra a configuração com ela (XChaCha20-Poly1305) e põe as duas no executável ([internal/sealed](internal/sealed/sealed.go)). Ao arrancar, o servidor abre a configuração com essa chave.
+
+- **Argumentos:** um executável selado recusa-os todos (fora o `--version`). Para mudar um parâmetro compila-se outro.
+- **Relay:** é o do build, e é a única coisa que pode mudar sem outro build. O `relay.json` não é lido. Quando o COMPILOT da máquina liga o «Servidor desta máquina», entrega o relay das Definições cifrado para o executável, em `C:\ProgramData\controller\relay\relay.sealed`, e o servidor passa a usá-lo em segundos.
+  - **Só existe se for diferente:** se o relay entregue for igual ao do build, o servidor apaga o ficheiro. Também apaga um ficheiro vazio ou de outro build. Sem ficheiro vale o do build; daqui não se desliga o relay.
+  - **Quem o abre:** só o executável. Cada build tem um par de chaves X25519; a pública fica em `C:\ProgramData\controller\relay.pub` e o COMPILOT cifra para ela ([sealedrelay.ts](app/src/main/sealedrelay.ts), [relaybox.go](internal/sealed/relaybox.go)), sem conseguir ler de volta o que escreveu.
+  - **Quem o escreve:** só a conta do COMPILOT (`-RelayUser` do instalador) e os Administradores podem criar ficheiros na pasta `relay`. A app móvel e o hub não mexem nisto.
+  - **Outro build:** traz chaves novas, por isso o relay entregue antes deixa de valer e volta o do build, até o COMPILOT o entregar outra vez (guardando as Definições).
+- **Quem lê o executável:** só SYSTEM e os Administradores, como a pasta. Um servidor normal com `--screen` dá leitura do executável aos utilizadores da máquina, para lançar o ajudante do ecrã; o selado não dá, e ao arrancar retira a que uma instalação anterior tenha deixado (o instalador também). O ecrã funciona na mesma: quem abre o executável é o serviço.
+- **Log:** não leva a porta, as redes, o endereço do relay, a sala nem a instância; se um erro os repetir, saem como `***`.
+- **Atualizar:** `--push-update` com outro executável selado para a mesma máquina. Um servidor selado recusa um executável normal ou um selado para outra máquina, antes de trocar. A primeira passagem de normal para selado faz-se com o instalador, porque a tarefa antiga tem argumentos.
+- **Limite:** a chave vai no mesmo executável. Isto tira os valores da linha de comando, dos ficheiros e do texto legível do executável, mas quem tiver o executável e souber onde procurar consegue abri-lo. O executável passa a ser o segredo: guarde-o como guardaria o ficheiro da password, e não o deixe em pastas partilhadas.
+
 ## Ligar pelo relay (fora da rede local)
 
 Quando as duas máquinas não estão na mesma rede e nenhuma pode abrir portas, ambas ligam para fora a um `controller-relay` numa máquina com endereço público. O relay emparelha as duas ligações e copia bytes. O canal cifrado do controller vai por dentro, por isso o relay não tem a password nem vê os comandos.

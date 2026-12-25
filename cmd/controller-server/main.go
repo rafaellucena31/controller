@@ -20,6 +20,7 @@ import (
 	"app/internal/relay"
 	"app/internal/runner"
 	"app/internal/screen"
+	"app/internal/sealed"
 	"app/internal/secure"
 	"app/internal/server"
 )
@@ -69,32 +70,85 @@ func main() {
 	screenHub := flag.String("screen-hub", "", "com --screen: liga diretamente ao hub em host:porta, em vez do relay")
 	screenLogin := flag.Bool("screen-login", false, "com --screen, a correr como SYSTEM: também o ecrã bloqueado e o de início de sessão, para entrar no Windows à distância (depois de um reinício, por exemplo)")
 	version := flag.Bool("version", false, "mostra a versão e sai")
+	sealedCheck := flag.Bool("sealed-check", false, "modo interno: confirma que este executável é selado e que a configuração dele serve nesta máquina, sem arrancar o servidor (saída 0: serve; 3: não é selado; 4: a shell não existe aqui; 5: não abre; 6: é de outra máquina)")
 	flag.Parse()
 
 	if *version {
-		fmt.Println("controller-server", protocol.Version)
+		v := protocol.Version
+		if sealed.Present() {
+			v += " (selado)"
+		}
+		fmt.Println("controller-server", v)
 		return
 	}
+
+	// Um executável selado traz os parâmetros, a password e o token dentro
+	// dele (ver internal/sealed): não aceita nada de fora.
+	die := fatal
+	if *sealedCheck {
+		// Sem caixa de diálogo: quem chama só lê o código de saída.
+		die = func(msg string) { exit(sealedInvalid, msg) }
+	}
+	var seal *sealed.Config
+	if sealed.Present() {
+		var given []string
+		flag.Visit(func(f *flag.Flag) { given = append(given, f.Name) })
+		if err := sealedArgs(given, flag.NArg()); err != nil {
+			die(err.Error())
+		}
+		c, err := sealed.Open()
+		if err != nil {
+			die(err.Error())
+		}
+		if host, _ := os.Hostname(); !sameHost(host, c.Host) {
+			// Com a password e a sala de outra máquina, ficavam duas no mesmo lugar.
+			if *sealedCheck {
+				exit(sealedOther, "este executável selado é de outra máquina")
+			}
+			fatal("este executável selado é de outra máquina")
+		}
+		if err := applySealed(c, flag.Set); err != nil {
+			die(err.Error())
+		}
+		for _, k := range []string{config.EnvPassword, config.EnvPasswordFD, relay.EnvToken} {
+			os.Unsetenv(k)
+		}
+		seal = &c
+	} else if *sealedCheck {
+		exit(sealedAbsent, sealed.ErrAbsent.Error())
+	}
+
 	if *applyUpdate {
-		runApplyUpdate(*applyTarget, *applyServerTask)
+		// Selado, o executável novo sabe a porta em que o servidor tem de subir.
+		applyPort := 3000
+		if seal != nil {
+			applyPort = *port
+		}
+		runApplyUpdate(*applyTarget, *applyServerTask, applyPort)
 		return
 	}
 	if *port <= 0 || *port > 65535 {
-		fatal("indique a porta com --port (1-65535)")
+		die("indique a porta com --port (1-65535)")
 	}
 
-	password, err := config.LoadPassword(*pwFile, func(w string) { fmt.Fprintln(os.Stderr, "aviso:", w) })
-	if err != nil {
-		fatal(err.Error())
+	var password string
+	var err error
+	if seal != nil {
+		password = seal.Password
+	} else if password, err = config.LoadPassword(*pwFile, func(w string) { fmt.Fprintln(os.Stderr, "aviso:", w) }); err != nil {
+		die(err.Error())
 	}
 	if len([]rune(password)) < config.MinPasswordLen {
-		fatal(fmt.Sprintf("a password tem de ter pelo menos %d caracteres", config.MinPasswordLen))
+		die(fmt.Sprintf("a password tem de ter pelo menos %d caracteres", config.MinPasswordLen))
 	}
 	nets, err := server.ParseAllow(*allow)
 	if err != nil {
-		fatal(err.Error())
+		die(err.Error())
 	}
 	if err := runner.Check(*shell); err != nil {
+		if *sealedCheck {
+			exit(sealedNoShell, err.Error())
+		}
 		fatal(err.Error())
 	}
 
@@ -119,21 +173,34 @@ func main() {
 		}
 	})
 	if *relayURL != "" {
-		token, err := relay.LoadToken(*relayTokenFile)
-		if err != nil {
-			fatal(err.Error())
+		var token string
+		if seal != nil {
+			token = seal.RelayToken
+		} else if token, err = relay.LoadToken(*relayTokenFile); err != nil {
+			die(err.Error())
 		}
 		relayOpts = relay.Options{URL: *relayURL, Room: *relayRoom, Token: token, Pin: *relayPin}
 		if err := relayOpts.Validate(); err != nil {
-			fatal(err.Error())
+			die(err.Error())
 		}
 	} else {
 		os.Unsetenv(relay.EnvToken)
+	}
+	if *sealedCheck {
+		return
 	}
 
 	logger, logFile, err := openLog(*logPath)
 	if err != nil {
 		fatal(err.Error())
+	}
+	var screenPw string
+	var red *redactor
+	if seal != nil {
+		// Os valores selados também não vão em texto para o log.
+		red = &redactor{w: logger.Writer(), secrets: seal.Secrets()}
+		logger.SetOutput(red)
+		screenPw = seal.ScreenPassword
 	}
 
 	cfg := server.Config{
@@ -143,6 +210,7 @@ func main() {
 		MaxConns:       *maxConns,
 		DefaultShell:   *shell,
 		AllowUpdate:    *allowUpdate,
+		Sealed:         seal != nil,
 		UpdateTask:     *updateTask,
 		DefaultTimeout: *timeout,
 		MaxTimeout:     *maxTimeout,
@@ -157,24 +225,52 @@ func main() {
 	if err := srv.Listen(); err != nil {
 		fatal(fmt.Sprintf("não foi possível escutar em %s: %v", cfg.Addr, err))
 	}
-	logger.Printf("controller-server %s a escutar em %s (pid %d)", protocol.Version, srv.Addr(), os.Getpid())
-	logger.Printf("shell padrão: %s; disponíveis por pedido: %s", *shell, strings.Join(runner.Shells(), ", "))
+	if seal != nil {
+		// O executável é o segredo: uma instalação anterior, não selada, pode
+		// ter dado leitura dele aos utilizadores (para o ajudante do ecrã).
+		if err := desk.DenyUsers(); err != nil {
+			logger.Printf("AVISO: não consegui fechar o executável aos utilizadores da máquina: %v", err)
+		}
+		logger.Printf("controller-server %s a escutar (pid %d); executável selado: os parâmetros não vão para o log", protocol.Version, os.Getpid())
+	} else {
+		logger.Printf("controller-server %s a escutar em %s (pid %d)", protocol.Version, srv.Addr(), os.Getpid())
+		logger.Printf("shell padrão: %s; disponíveis por pedido: %s", *shell, strings.Join(runner.Shells(), ", "))
+	}
 	if ip := net.ParseIP(*bind); ip == nil || !ip.IsLoopback() {
 		if len(nets) == 0 {
 			logger.Printf("AVISO: exposto à rede sem --allow; qualquer máquina que alcance a porta pode tentar autenticar-se")
-		} else {
+		} else if seal == nil {
 			logger.Printf("IPs autorizados: %s", *allow)
 		}
 	}
 
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.Serve() }()
-	if relayOpts.Enabled() {
+	var relayNow func() relay.Options
+	if seal != nil && seal.RelayKey != "" {
+		// Selado: vale o relay do executável, até o COMPILOT desta máquina
+		// entregar outro, cifrado para este executável.
+		ov := newRelayOverride(*seal, relayOpts, sealedDir(), red, logger.Printf)
+		if err := ov.publish(); err != nil {
+			logger.Printf("AVISO: não consegui preparar %s (%v): o COMPILOT não vai poder mudar o relay deste servidor", ov.pubPath(), err)
+		}
+		ctx, stop := context.WithCancel(context.Background())
+		defer stop()
+		active := func(relay.Options) {
+			logger.Printf("relay ativo (ligações de saída; a password continua a ser exigida)")
+		}
+		go relay.FollowWith(ctx, ov.boxPath(), relay.FollowEvery, ov.parse, active, logger.Printf, func(ln net.Listener) { srv.ServeRelay(ln) })
+		relayNow = ov.now
+	} else if relayOpts.Enabled() {
 		rl, err := relay.NewListener(relayOpts, logger.Printf)
 		if err != nil {
 			fatal(err.Error())
 		}
-		logger.Printf("relay ativo: %s, sala %q (ligações de saída; a password continua a ser exigida)", relayOpts.URL, relayOpts.Room)
+		if seal != nil {
+			logger.Printf("relay ativo (ligações de saída; a password continua a ser exigida)")
+		} else {
+			logger.Printf("relay ativo: %s, sala %q (ligações de saída; a password continua a ser exigida)", relayOpts.URL, relayOpts.Room)
+		}
 		go srv.ServeRelay(rl)
 	}
 	if *relayConfig != "" {
@@ -188,8 +284,8 @@ func main() {
 	}
 	if *screenOn {
 		stop, err := startScreen(screenOptions{
-			instance: *screenInstance, pwFile: *screenPwFile, room: *screenRoom, hub: *screenHub, login: *screenLogin,
-			relay: relayOpts, relayFile: *relayConfig,
+			instance: *screenInstance, pwFile: *screenPwFile, password: screenPw, room: *screenRoom, hub: *screenHub, login: *screenLogin,
+			relay: relayOpts, relayFile: *relayConfig, relayNow: relayNow, private: seal != nil,
 		}, logger)
 		if err != nil {
 			// O ecrã é um extra: sem ele o servidor continua a servir.

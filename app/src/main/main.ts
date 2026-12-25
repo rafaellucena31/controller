@@ -14,6 +14,7 @@ import { createInterface } from 'node:readline';
 import { initPinned, stopPinned, syncPinned, nameIdentity, taskbarIcon } from './pinned';
 import { deleteEnv, listEnv, revealEnv, setEnv } from './envvars';
 import { confirmFileClose, registerFiles } from './files-ipc';
+import { deliverSealedRelay, readSealedPub, sealedRelayFile, sealedRelayReady } from './sealedrelay';
 import { browserSettingsChanged, browserTitleChanged, initBrowser, openBrowser, stopBrowser } from './browser';
 import { hubAddressError, ICON_PRESETS, LOCK_BACKGROUNDS, MAX_MACHINE_NAME, NOTIFY_SOUNDS, type MachineShare, type AgentState, type AppearanceInfo, type ArtifactPayload, type CopilotInfo, type Executor, type HubMode, type LockImage, type PublicSettings, type SettingsPatch, type UnlockResult } from '../shared';
 
@@ -200,6 +201,10 @@ function decrypt(enc?: string): string {
 // quando o ficheiro muda passa para o relay novo sem reiniciar. É por aqui que
 // as Definições mandam no relay do servidor. O caminho é o mesmo que o
 // instalador usa (deploy/install-server.ps1, deploy/controller.service).
+//
+// Um servidor selado traz o relay dentro do executável e não lê esse ficheiro:
+// o relay daqui vai-lhe cifrado para a chave pública que ele deixa na mesma
+// pasta (ver sealedrelay.ts), e só fica a valer se for diferente do dele.
 
 const roomRe = /^[A-Za-z0-9._-]{1,64}$/;
 
@@ -207,6 +212,11 @@ function serverRelayFile(): string {
   if (process.platform === 'win32') return join(process.env.ProgramData || 'C:\\ProgramData', 'controller', 'relay.json');
   if (process.platform === 'darwin') return join(homedir(), 'Library', 'Application Support', 'controller', 'relay.json');
   return join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'controller', 'relay.json');
+}
+
+/** A chave pública do servidor selado desta máquina; '' se não é selado. */
+function serverSealedPub(): string {
+  return readSealedPub(dirname(serverRelayFile()));
 }
 
 /** A sala por omissão do servidor: o nome da máquina, como no controller-server (hostRoom). */
@@ -221,6 +231,7 @@ function serverRoomDefault(): string {
  * nesta conta e o ficheiro pode nascer aqui.
  */
 function serverRelayReady(): boolean {
+  if (serverSealedPub()) return sealedRelayReady(dirname(serverRelayFile()));
   if (process.platform !== 'win32') return true;
   try {
     accessSync(serverRelayFile(), constants.W_OK);
@@ -255,6 +266,11 @@ function writeServerRelay(): void {
       throw new Error('A sala do servidor tem de ser diferente da sala do relay e da do modo administração.');
     }
   }
+  const pub = serverSealedPub();
+  if (pub) {
+    deliverSealedRelay(dirname(file), pub, settings.serverRelay ? serverRelayJson() : null);
+    return;
+  }
   if (process.platform !== 'win32') {
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
     if (!existsSync(file)) writeFileSync(file, '{}', { mode: 0o600 });
@@ -283,7 +299,8 @@ function publicSettings(): PublicSettings {
   return {
     ...rest,
     serverRoomDefault: serverRoomDefault(),
-    serverRelayFile: serverRelayFile(),
+    serverRelayFile: serverSealedPub() ? sealedRelayFile(dirname(serverRelayFile())) : serverRelayFile(),
+    serverSealed: !!serverSealedPub(),
     serverRelayReady: serverRelayReady(),
     hostName: hostname(),
     hasToken: !!tokenEnc,
@@ -1080,7 +1097,8 @@ if (!app.requestSingleInstanceLock()) {
       let serverErr: Error | null = null;
       if (settings.serverRelay || serverBefore.on) {
         try {
-          if (readServerRelay() !== serverRelayJson()) writeServerRelay();
+          // Selado, não há como ler o que lá está: entrega-se sempre.
+          if (serverSealedPub() || readServerRelay() !== serverRelayJson()) writeServerRelay();
         } catch (err) {
           serverErr = err as Error;
           // O ficheiro ficou como estava: as definições do servidor também.

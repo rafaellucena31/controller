@@ -1254,9 +1254,15 @@ function SettingsPage(props: {
         </div>
 
         <h3>Servidor desta máquina</h3>
-        <p className="hint">
-          Liga o controller desta máquina ao relay de cima, de forma permanente e sem passar pelo COMPILOT: continua ligado com o COMPILOT fechado. O servidor lê o endereço, a sala e o token de <code>{s.serverRelayFile}</code> e muda de relay sozinho, em segundos, quando os mudares aqui.
-        </p>
+        {s.serverSealed ? (
+          <p className="hint">
+            O controller desta máquina é selado: traz o relay dele dentro do executável. Ligado aqui, passa a usar o relay de cima, que lhe é entregue cifrado em <code>{s.serverRelayFile}</code> (só o servidor o abre) e muda em segundos. O ficheiro só fica a existir se o relay for diferente do do executável; desligado, o servidor volta ao do executável.
+          </p>
+        ) : (
+          <p className="hint">
+            Liga o controller desta máquina ao relay de cima, de forma permanente e sem passar pelo COMPILOT: continua ligado com o COMPILOT fechado. O servidor lê o endereço, a sala e o token de <code>{s.serverRelayFile}</code> e muda de relay sozinho, em segundos, quando os mudares aqui.
+          </p>
+        )}
         {!s.serverRelayReady && (
           <p className="warn">Não consigo escrever nesse ficheiro: o controller-server desta máquina tem de ser instalado (ou reinstalado) com o install-server.ps1 atual, para esta conta.</p>
         )}

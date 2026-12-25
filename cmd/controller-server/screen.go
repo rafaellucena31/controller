@@ -20,9 +20,12 @@ var validInstance = regexp.MustCompile(`^[A-Za-z0-9-]{8,64}$`)
 // screenOptions são as opções de --screen.
 type screenOptions struct {
 	instance, pwFile, room, hub string
+	password                    string // a password do link já lida (executável selado); senão vem de pwFile
 	relay                       relay.Options
 	relayFile                   string
-	login                       bool // também o ecrã bloqueado e o de início de sessão
+	relayNow                    func() relay.Options // o relay em uso (executável selado); senão relay ou relayFile
+	login                       bool                 // também o ecrã bloqueado e o de início de sessão
+	private                     bool                 // o executável é selado: os utilizadores não o podem ler
 }
 
 // startScreen oferece o ecrã desta máquina ao hub (ver internal/desk).
@@ -30,17 +33,20 @@ func startScreen(o screenOptions, lg *log.Logger) (stop func(), err error) {
 	if !validInstance.MatchString(o.instance) {
 		return nil, errors.New("falta --screen-instance, com o código da instância")
 	}
-	if o.pwFile == "" {
+	if o.pwFile == "" && o.password == "" {
 		return nil, errors.New("falta --screen-password-file, com a password do link do hub")
 	}
-	if o.hub == "" && !o.relay.Enabled() && o.relayFile == "" {
+	if o.hub == "" && !o.relay.Enabled() && o.relayFile == "" && o.relayNow == nil {
 		return nil, errors.New("falta por onde chegar ao hub: --relay-config, --relay ou --screen-hub")
 	}
-	pw, err := config.LoadPassword(o.pwFile, func(w string) { lg.Printf("AVISO: %s", w) })
-	if err != nil {
-		return nil, err
+	pw := o.password
+	if pw == "" {
+		var err error
+		if pw, err = config.LoadPassword(o.pwFile, func(w string) { lg.Printf("AVISO: %s", w) }); err != nil {
+			return nil, err
+		}
 	}
-	call, end, err := desk.Local(lg.Printf, o.login)
+	call, end, err := desk.Local(lg.Printf, o.login, o.private)
 	if err != nil {
 		return nil, err
 	}
@@ -56,6 +62,14 @@ func startScreen(o screenOptions, lg *log.Logger) (stop func(), err error) {
 	go desk.Serve(ctx, desk.Config{
 		PSK: secure.DeriveKey(pw), Instance: o.instance, Host: host, HubAddr: o.hub,
 		Relay: func() (relay.Options, error) {
+			if o.relayNow != nil {
+				r := o.relayNow()
+				if !r.Enabled() {
+					return r, errors.New("não há relay configurado")
+				}
+				r.Room = o.room
+				return r, nil
+			}
 			r := o.relay
 			if !r.Enabled() {
 				var err error

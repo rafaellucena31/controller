@@ -224,8 +224,19 @@ try {
     if ($NoScreen) { Remove-Item $linkF -Force -EA SilentlyContinue }
 
     Write-Host "5) A restringir permissoes (so SYSTEM e Administradores)..."
-    # SIDs em vez de nomes, para funcionar em Windows noutra lingua.
-    icacls $dir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+    # SIDs em vez de nomes, para funcionar em Windows noutra lingua. A lista e
+    # posta de novo, inteira: um /grant deixava ficar o que ja la estivesse (a
+    # conta que criou a pasta, por exemplo, que assim lia a password sem elevar).
+    $acl = New-Object Security.AccessControl.DirectorySecurity
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($sid in 'S-1-5-18', 'S-1-5-32-544') {
+        $who = New-Object Security.Principal.SecurityIdentifier($sid)
+        $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($who, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')))
+    }
+    Set-Acl -LiteralPath $dir -AclObject $acl
+    $left = @((Get-Acl -LiteralPath $dir).Access | Where-Object {
+        $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -notin 'S-1-5-18', 'S-1-5-32-544' })
+    if ($left.Count) { throw "Nao consegui fechar as permissoes de ${dir}: ainda la esta $($left[0].IdentityReference)." }
 
     if ($sealed) {
     # O executavel e o segredo: fica so com as permissoes da pasta. Uma versao

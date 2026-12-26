@@ -109,6 +109,64 @@ func TestCapture(t *testing.T) {
 	}
 }
 
+// A duplicação do ecrã tem de dar a mesma imagem que a cópia de sempre (com o
+// ponteiro do rato), sem redução píxel a píxel e reduzida com uma diferença
+// pequena (as duas fazem a média de maneira diferente). Precisa de um ecrã e de
+// uma placa gráfica; como o ecrã pode mexer entre as duas capturas, tenta
+// algumas vezes.
+func TestDupMatchesGDI(t *testing.T) {
+	if _, err := captureGDI(Options{Side: MinSide}.Clean()); err != nil {
+		t.Skip("sem ecrã:", err)
+	}
+	if _, ok := theDup.capture(Options{Side: MinSide}.Clean()); !ok {
+		t.Skip("esta máquina não tem duplicação do ecrã: ", theDup.open())
+	}
+	for _, c := range []struct {
+		side int
+		mean float64 // diferença média por canal que se aceita
+	}{{MaxSide, 0.5}, {1600, 4}, {MinSide, 6}} {
+		o := Options{Side: c.side}.Clean()
+		best := 1e9
+		for try := 0; try < 6 && best > c.mean; try++ {
+			g, err := captureGDI(o)
+			if err != nil {
+				t.Fatal(err)
+			}
+			d, ok := theDup.capture(o)
+			if !ok {
+				t.Fatal("a duplicação deixou de dar a meio")
+			}
+			if d.Width != g.Width || d.Height != g.Height || d.ScreenW != g.ScreenW || d.ScreenH != g.ScreenH || len(d.Pix) != len(g.Pix) || !d.Fast {
+				t.Fatalf("lado %d: duplicação %dx%d (ecrã %dx%d), cópia %dx%d (ecrã %dx%d)", c.side, d.Width, d.Height, d.ScreenW, d.ScreenH, g.Width, g.Height, g.ScreenW, g.ScreenH)
+			}
+			sum := 0
+			for i := range g.Pix {
+				if i%4 == 3 && d.Pix[i] != 0xff {
+					t.Fatalf("lado %d: píxel %d com alfa %d", c.side, i/4, d.Pix[i])
+				}
+				sum += max(int(d.Pix[i])-int(g.Pix[i]), int(g.Pix[i])-int(d.Pix[i]))
+			}
+			best = min(best, float64(sum)/float64(len(g.Pix)))
+		}
+		if best > c.mean {
+			t.Errorf("lado %d: a duplicação difere da cópia em %.2f por canal (aceita-se %.1f)", c.side, best, c.mean)
+		}
+	}
+	// Sem nada mudar, a captura é a mesma (não se refaz).
+	o := Options{Side: 1600}.Clean()
+	same := 0
+	for i := 0; i < 20 && same == 0; i++ {
+		a, _ := theDup.capture(o)
+		b, _ := theDup.capture(o)
+		if a != nil && a == b {
+			same++
+		}
+	}
+	if same == 0 {
+		t.Error("com o ecrã parado, cada pedido refez a captura")
+	}
+}
+
 // O SendInput verdadeiro, só a pedido: mexe o rato para onde já está e toca
 // no Shift, o que não muda nada no ecrã.
 //

@@ -15,6 +15,7 @@
 
 import 'dart:async';
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
@@ -26,6 +27,8 @@ import '../../core/agent_client.dart' show AgentException;
 import '../../state/app_state.dart';
 import '../common.dart';
 import '../theme.dart';
+import 'screen_canvas.dart';
+import 'screen_pace.dart';
 import 'screen_view.dart';
 
 /// Abre o ecrã de [machine] por cima do que estiver à vista.
@@ -94,6 +97,14 @@ class _ScreenPageState extends State<ScreenPage> with WidgetsBindingObserver {
 
   Uint8List? _frame;
   int? _sum;
+
+  /// A imagem composta: a última inteira com os bocados que vieram depois
+  /// desenhados por cima. Só existe a partir do primeiro bocado; até lá
+  /// desenha-se [_frame] tal como veio.
+  ui.Image? _canvas;
+
+  /// O tamanho das imagens, ajustado à rede.
+  final _pace = ScreenPace();
   Size _remote = Size.zero;
 
   ScreenView? _view;
@@ -160,6 +171,8 @@ class _ScreenPageState extends State<ScreenPage> with WidgetsBindingObserver {
     WidgetsBinding.instance.removeObserver(this);
     widget.app.fullScreen.leave();
     _stop();
+    _canvas?.dispose();
+    _canvas = null;
     _markTimer?.cancel();
     _text.dispose();
     _textFocus.dispose();
@@ -230,17 +243,93 @@ class _ScreenPageState extends State<ScreenPage> with WidgetsBindingObserver {
   }
 
   Future<void> _frames(HubApi api, int run, String session) async {
+    // O ecrã parou com a imagem reduzida: o pedido seguinte traz uma nítida.
+    var sharpen = false;
     while (mounted && run == _run) {
+      final ask = _sharp ? (side: 2560, quality: 80) : _pace.ask;
+      final timer = Stopwatch()..start();
       final f = await api.screenFrame(_machine, session,
-          have: _sum, side: _sharp ? 2560 : 1600, quality: _sharp ? 80 : 60, waitMs: 1500);
+          have: sharpen ? null : _sum, side: ask.side, quality: ask.quality, waitMs: 1500);
       if (!mounted || run != _run) return;
-      if (!f.changed || f.data.isEmpty) continue;
+      sharpen = false;
+      if (!f.changed || f.data.isEmpty) {
+        sharpen = !_sharp && _pace.still();
+        continue;
+      }
+      final waited = f.waitedMs;
+      _pace.changed(net: waited == null ? null : timer.elapsed - Duration(milliseconds: waited), full: !f.patch);
+      if (f.patch || _canvas != null) {
+        final ok = await _compose(f, run);
+        if (!mounted || run != _run) return;
+        if (!ok) {
+          if (f.patch) {
+            // O bocado não assenta na imagem que se tem: pede-se a inteira.
+            _sum = null;
+            continue;
+          }
+          _setCanvas(null); // a imagem não se deixou abrir aqui: desenha-se como veio
+        }
+      }
       setState(() {
-        _frame = f.data;
+        if (!f.patch) _frame = f.data;
         _sum = f.sum;
         if (f.screenW > 0 && f.screenH > 0) _remote = Size(f.screenW.toDouble(), f.screenH.toDouble());
       });
     }
+  }
+
+  /// Junta a imagem que chegou à composta: uma inteira substitui-a, um bocado
+  /// é desenhado por cima. false = não deu (o bocado não é desta imagem, ou
+  /// não se deixou abrir).
+  Future<bool> _compose(ScreenFrame f, int run) async {
+    ui.Image? piece;
+    ui.Image? own;
+    try {
+      piece = await decodeImage(f.data);
+      if (!mounted || run != _run) return false;
+      if (!f.patch) {
+        _setCanvas(piece);
+        piece = null;
+        return true;
+      }
+      var base = _canvas;
+      if (base == null) {
+        final bytes = _frame;
+        if (bytes == null) return false;
+        own = base = await decodeImage(bytes);
+        if (!mounted || run != _run) return false;
+      }
+      if (base.width != f.width ||
+          base.height != f.height ||
+          piece.width != f.w ||
+          piece.height != f.h ||
+          f.x < 0 ||
+          f.y < 0 ||
+          f.x + f.w > base.width ||
+          f.y + f.h > base.height) {
+        return false;
+      }
+      final next = await pasteImage(base, piece, f.x, f.y);
+      if (!mounted || run != _run) {
+        next.dispose();
+        return false;
+      }
+      _setCanvas(next);
+      return true;
+    } catch (_) {
+      return false;
+    } finally {
+      piece?.dispose();
+      own?.dispose();
+    }
+  }
+
+  /// Troca a imagem composta; a anterior liberta-se depois de sair do ecrã.
+  void _setCanvas(ui.Image? image) {
+    final old = _canvas;
+    if (identical(old, image)) return;
+    setState(() => _canvas = image);
+    if (old != null) WidgetsBinding.instance.addPostFrameCallback((_) => old.dispose());
   }
 
   /// Para a sessão (sem mexer no que está desenhado).
@@ -561,11 +650,17 @@ class _ScreenPageState extends State<ScreenPage> with WidgetsBindingObserver {
             rect: view.rect,
             child: Opacity(
               opacity: _session == null ? 0.35 : 1,
-              child: Image.memory(frame,
-                  key: const ValueKey('screen-frame'),
-                  fit: BoxFit.fill,
-                  gaplessPlayback: true,
-                  filterQuality: FilterQuality.medium),
+              child: _canvas != null
+                  ? RawImage(
+                      key: const ValueKey('screen-frame'),
+                      image: _canvas,
+                      fit: BoxFit.fill,
+                      filterQuality: FilterQuality.medium)
+                  : Image.memory(frame,
+                      key: const ValueKey('screen-frame'),
+                      fit: BoxFit.fill,
+                      gaplessPlayback: true,
+                      filterQuality: FilterQuality.medium),
             ),
           ),
         if (_session != null && view != null)

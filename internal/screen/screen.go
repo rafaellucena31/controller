@@ -58,6 +58,9 @@ type Shot struct {
 	ScreenW, ScreenH int
 	// Pix é a imagem em RGBA, linha a linha, de cima para baixo.
 	Pix []byte
+	// Fast: a captura seguinte custa pouco (duplicação do ecrã), por isso
+	// pode-se olhar para o ecrã mais vezes à espera de uma mudança.
+	Fast bool
 }
 
 var castagnoli = crc32.MakeTable(crc32.Castagnoli)
@@ -70,15 +73,74 @@ func (s *Shot) Sum() uint32 {
 
 // JPEG comprime a imagem.
 func (s *Shot) JPEG(quality int) ([]byte, error) {
+	return s.JPEGRect(image.Rect(0, 0, s.Width, s.Height), quality)
+}
+
+// JPEGRect comprime só um retângulo da imagem.
+func (s *Shot) JPEGRect(r image.Rectangle, quality int) ([]byte, error) {
 	if s.Width <= 0 || s.Height <= 0 || len(s.Pix) != s.Width*s.Height*4 {
 		return nil, errors.New("captura mal formada")
 	}
+	full := image.Rect(0, 0, s.Width, s.Height)
+	if r.Empty() || !r.In(full) {
+		return nil, errors.New("retângulo fora da captura")
+	}
 	var buf bytes.Buffer
-	img := &image.RGBA{Pix: s.Pix, Stride: s.Width * 4, Rect: image.Rect(0, 0, s.Width, s.Height)}
+	img := (&image.RGBA{Pix: s.Pix, Stride: s.Width * 4, Rect: full}).SubImage(r)
 	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: quality}); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil
+}
+
+// patchGrid é a grelha a que se acerta um retângulo mudado: os blocos do
+// JPEG têm 16 píxeis, e assim o bocado novo assenta nos blocos da imagem
+// inteira, sem costuras à volta.
+const patchGrid = 16
+
+// Diff dá o retângulo, acertado à grelha, onde b difere de a (duas capturas
+// do mesmo tamanho). Vazio se forem iguais ou de tamanhos diferentes.
+func Diff(a, b *Shot) image.Rectangle {
+	if a == nil || b == nil || a.Width != b.Width || a.Height != b.Height || len(a.Pix) != len(b.Pix) || len(b.Pix) != b.Width*b.Height*4 {
+		return image.Rectangle{}
+	}
+	w, h, stride := b.Width, b.Height, b.Width*4
+	row := func(y int) ([]byte, []byte) { return a.Pix[y*stride : (y+1)*stride], b.Pix[y*stride : (y+1)*stride] }
+	top := 0
+	for ; top < h; top++ {
+		if x, y := row(top); !bytes.Equal(x, y) {
+			break
+		}
+	}
+	if top == h {
+		return image.Rectangle{}
+	}
+	bottom := h - 1
+	for ; bottom > top; bottom-- {
+		if x, y := row(bottom); !bytes.Equal(x, y) {
+			break
+		}
+	}
+	left, right := w, -1
+	for y := top; y <= bottom; y++ {
+		x, z := row(y)
+		// Só se procura fora do que já se sabe que mudou.
+		for i := 0; i < left*4; i++ {
+			if x[i] != z[i] {
+				left = i / 4
+				break
+			}
+		}
+		for i := stride - 1; i >= (right+1)*4; i-- {
+			if x[i] != z[i] {
+				right = i / 4
+				break
+			}
+		}
+	}
+	r := image.Rect(left/patchGrid*patchGrid, top/patchGrid*patchGrid,
+		(right/patchGrid+1)*patchGrid, (bottom/patchGrid+1)*patchGrid)
+	return r.Intersect(image.Rect(0, 0, w, h))
 }
 
 // Fit dá o tamanho de uma imagem de w por h reduzida para o lado maior não

@@ -16,7 +16,7 @@
 #   executavel recusa arrancar noutra, e um servidor selado recusa-o como
 #   atualizacao: o de uma maquina nao vai parar a outra por engano.
 #   Relay:  -Relay wss://relay.exemplo:8443 -RelayRoom maquina-um -RelayTokenFile C:\caminho\relay-token.txt [-RelayPin <sha256>]
-#   Ecra:   -Screen -ScreenInstance <codigo> -LinkPasswordFile C:\caminho\link-password.txt [-ScreenRoom compilot] [-ScreenLogin] [-ScreenHub host:porta]
+#   Ecra:   -Screen -ScreenInstance <codigo> -LinkPasswordFile C:\caminho\link-password.txt [-ScreenRoom compilot] [-ScreenLogin] [-ScreenHub host:porta, o hub na rede local; o relay fica de reserva]
 #
 # Depois de instalado so o relay pode mudar sem outro build: o COMPILOT da
 # maquina entrega o novo cifrado para este executavel (cada build tem tambem

@@ -3,9 +3,11 @@ package screen
 import (
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"image"
 	"sync"
 	"time"
 )
@@ -61,6 +63,37 @@ type Share struct {
 	since  time.Time
 	last   time.Time // o último pedido de quem vê
 	stop   chan struct{}
+
+	// A última imagem mandada a quem aceita bocados (patch): a seguinte só
+	// leva o que mudou desde esta.
+	pmu     sync.Mutex
+	prev    *Shot
+	prevSum uint32
+}
+
+// patchMax: acima desta parte da imagem (em décimos) manda-se a imagem toda.
+const patchMax = 7
+
+// changedSince dá o retângulo que mudou desde a imagem que quem pede tem (have), se
+// for a última que se lhe mandou e o bocado compensar.
+func (sh *Share) changedSince(have uint32, shot *Shot) (image.Rectangle, bool) {
+	sh.pmu.Lock()
+	prev, sum := sh.prev, sh.prevSum
+	sh.pmu.Unlock()
+	if prev == nil || sum != have {
+		return image.Rectangle{}, false
+	}
+	r := Diff(prev, shot)
+	if r.Empty() || r.Dx()*r.Dy()*10 > shot.Width*shot.Height*patchMax {
+		return image.Rectangle{}, false
+	}
+	return r, true
+}
+
+func (sh *Share) keep(shot *Shot, sum uint32) {
+	sh.pmu.Lock()
+	sh.prev, sh.prevSum = shot, sum
+	sh.pmu.Unlock()
 }
 
 // Status diz se alguém está a ver o ecrã, e quem.
@@ -81,6 +114,69 @@ type Frame struct {
 	ScreenW int    `json:"screen_w,omitempty"`
 	ScreenH int    `json:"screen_h,omitempty"`
 	Data    []byte `json:"data,omitempty"` // JPEG
+	// Patch: a imagem é só o retângulo (X, Y, W, H) que mudou desde a que
+	// quem pede já tem; desenha-se por cima dela. Width e Height continuam a
+	// ser os da imagem inteira. Só para quem o pede ("patch").
+	Patch bool `json:"patch,omitempty"`
+	X     int  `json:"x,omitempty"`
+	Y     int  `json:"y,omitempty"`
+	W     int  `json:"w,omitempty"`
+	H     int  `json:"h,omitempty"`
+	// WaitedMS é quanto o pedido esteve parado à espera de o ecrã mudar. Quem
+	// vê desconta-o do tempo do pedido e fica a saber quanto custou a rede.
+	WaitedMS int `json:"waited_ms"`
+}
+
+// rawMark abre uma resposta em bruto (ver EncodeRaw): um JSON nunca começa
+// por este byte.
+const rawMark = 0x00
+
+// EncodeRaw junta a resposta de screen.frame sem passar a imagem a texto: a
+// marca, o tamanho do cabeçalho (4 bytes), o cabeçalho em JSON (sem a imagem)
+// e a imagem. Dentro de um JSON a imagem ia em base64, e o canal até ao hub
+// volta a pô-la em base64: assim vai uma vez só. Só para quem o pede ("raw").
+func EncodeRaw(f Frame) ([]byte, error) {
+	data := f.Data
+	f.Data = nil
+	head, err := json.Marshal(f)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]byte, 0, 5+len(head)+len(data))
+	out = append(out, rawMark)
+	out = binary.BigEndian.AppendUint32(out, uint32(len(head)))
+	out = append(out, head...)
+	return append(out, data...), nil
+}
+
+// IsRaw diz se uma resposta de screen.frame vem em bruto.
+func IsRaw(b []byte) bool { return len(b) > 0 && b[0] == rawMark }
+
+// DecodeRaw desfaz o EncodeRaw.
+func DecodeRaw(b []byte) (Frame, error) {
+	var f Frame
+	if len(b) < 5 || b[0] != rawMark {
+		return f, errors.New("resposta do ecrã mal formada")
+	}
+	n := int(binary.BigEndian.Uint32(b[1:5]))
+	if n > len(b)-5 {
+		return f, errors.New("resposta do ecrã mal formada")
+	}
+	if err := json.Unmarshal(b[5:5+n], &f); err != nil {
+		return f, errors.New("resposta do ecrã mal formada")
+	}
+	f.Data = b[5+n:]
+	return f, nil
+}
+
+// RawToJSON passa uma resposta em bruto à forma de sempre (a imagem em base64
+// dentro do JSON), para quem a vai ler como JSON.
+func RawToJSON(b []byte) ([]byte, error) {
+	f, err := DecodeRaw(b)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(f)
 }
 
 func (h *Host) env() Env {
@@ -157,6 +253,8 @@ func (h *Host) Call(ctx context.Context, method string, data []byte) ([]byte, er
 		Side    int     `json:"side"`
 		Quality int     `json:"quality"`
 		WaitMS  int     `json:"wait_ms"`
+		Patch   bool    `json:"patch"`
+		Raw     bool    `json:"raw"`
 		Events  []Event `json:"events"`
 	}
 	if err := json.Unmarshal(data, &req); err != nil {
@@ -180,7 +278,7 @@ func (h *Host) Call(ctx context.Context, method string, data []byte) ([]byte, er
 		if err != nil {
 			return nil, err
 		}
-		return h.frame(ctx, env, sh, req.Have, Options{Side: req.Side, Quality: req.Quality}, time.Duration(req.WaitMS)*time.Millisecond)
+		return h.frame(ctx, env, sh, req.Have, Options{Side: req.Side, Quality: req.Quality}, time.Duration(req.WaitMS)*time.Millisecond, req.Patch, req.Raw)
 	}
 	return nil, errors.New("pedido desconhecido: " + method)
 }
@@ -231,26 +329,46 @@ func (h *Host) watch(sh *Share, idle time.Duration) {
 // frame dá a imagem do ecrã. Se for igual à que quem pede já tem, espera por
 // uma mudança até wait (um pedido de cada vez faz de relógio: o seguinte só
 // vem depois de este chegar, por isso uma rede lenta vê menos imagens em vez
-// de as ver atrasadas).
-func (h *Host) frame(ctx context.Context, env Env, sh *Share, have *uint32, opt Options, wait time.Duration) ([]byte, error) {
+// de as ver atrasadas). Com patch, se quem pede tem a última imagem mandada,
+// vai só o retângulo que mudou; com raw, a imagem não passa a texto.
+func (h *Host) frame(ctx context.Context, env Env, sh *Share, have *uint32, opt Options, wait time.Duration, patch, raw bool) ([]byte, error) {
 	wait = min(max(wait, 0), env.MaxWait)
-	deadline := time.Now().Add(wait)
+	begin := time.Now()
+	deadline := begin.Add(wait)
 	for {
+		waited := int(time.Since(begin) / time.Millisecond)
 		shot, err := env.Capture(opt)
 		if err != nil {
 			return nil, err
 		}
 		sum := shot.Sum()
 		if have == nil || *have != sum {
-			data, err := shot.JPEG(opt.Clean().Quality)
-			if err != nil {
+			f := Frame{Changed: true, Sum: sum, Width: shot.Width, Height: shot.Height, ScreenW: shot.ScreenW, ScreenH: shot.ScreenH, WaitedMS: waited}
+			area := image.Rect(0, 0, shot.Width, shot.Height)
+			if patch && have != nil {
+				if r, ok := sh.changedSince(*have, shot); ok {
+					area = r
+					f.Patch, f.X, f.Y, f.W, f.H = true, r.Min.X, r.Min.Y, r.Dx(), r.Dy()
+				}
+			}
+			if f.Data, err = shot.JPEGRect(area, opt.Clean().Quality); err != nil {
 				return nil, err
 			}
-			return json.Marshal(Frame{Changed: true, Sum: sum, Width: shot.Width, Height: shot.Height, ScreenW: shot.ScreenW, ScreenH: shot.ScreenH, Data: data})
+			if patch {
+				sh.keep(shot, sum)
+			}
+			if raw {
+				return EncodeRaw(f)
+			}
+			return json.Marshal(f)
+		}
+		poll := env.Poll
+		if shot.Fast { // olhar outra vez custa pouco: nota-se a mudança mais cedo
+			poll = max(poll/3, 20*time.Millisecond)
 		}
 		left := time.Until(deadline)
 		if left <= 0 {
-			return json.Marshal(Frame{Sum: sum})
+			return json.Marshal(Frame{Sum: sum, WaitedMS: waited})
 		}
 		select {
 		case <-ctx.Done():
@@ -258,7 +376,7 @@ func (h *Host) frame(ctx context.Context, env Env, sh *Share, have *uint32, opt 
 		case <-sh.stop:
 			_, err := h.find(sh.id)
 			return nil, err
-		case <-time.After(min(left, env.Poll)):
+		case <-time.After(min(left, poll)):
 		}
 	}
 }

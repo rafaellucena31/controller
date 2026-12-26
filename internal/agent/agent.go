@@ -1073,7 +1073,11 @@ func (s *Server) handle(u *uiConn, m uiMsg) {
 		base := s.Target.shareBase()
 		local = func(b []byte) []byte { return localShareURLs(base, b) }
 	}
-	out, err := lc.Call(u.ctx, m.Method, m.Params, func(chunk []byte) {
+	params := m.Params
+	if m.Method == "screen.frame" {
+		params = rawFrames(params)
+	}
+	out, err := lc.Call(u.ctx, m.Method, params, func(chunk []byte) {
 		if json.Valid(chunk) {
 			u.send(uiOut{ID: m.ID, Chunk: local(chunk)})
 		}
@@ -1083,10 +1087,32 @@ func (s *Server) handle(u *uiConn, m uiMsg) {
 		fail(err)
 		return
 	}
+	if screen.IsRaw(out) {
+		if out, err = screen.RawToJSON(out); err != nil {
+			fail(err)
+			return
+		}
+	}
 	if !json.Valid(out) {
 		out = []byte("null")
 	}
 	u.send(uiOut{ID: m.ID, Result: local(out), Done: true})
+}
+
+// rawFrames pede as imagens do ecrã em bruto (screen.EncodeRaw): entre a
+// máquina e aqui vão mais pequenas, e a interface recebe-as como sempre. Uma
+// máquina que ainda não saiba responde como dantes.
+func rawFrames(params []byte) []byte {
+	var p map[string]json.RawMessage
+	if json.Unmarshal(params, &p) != nil || p == nil {
+		return params
+	}
+	p["raw"] = json.RawMessage("true")
+	b, err := json.Marshal(p)
+	if err != nil {
+		return params
+	}
+	return b
 }
 
 // keepScope guarda o bilhete das ferramentas de uma conversa em controlo

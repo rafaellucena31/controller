@@ -403,9 +403,23 @@ app ──► hub ─┬─► controller-server --screen ──► ajudante na 
 
   Exemplo: a máquina reiniciou com uma atualização. Na app, «Remote» → a máquina → uma tecla para acordar o ecrã → password (o olho ao lado do campo esconde-a) → Enter. O hub tem de estar a correr: se for ele a máquina que reiniciou, não há por onde chegar.
 
-  Opções: `--screen-instance`, `--screen-password-file` (a password do **link**, não a do servidor), `--screen-room` (omissão `compilot`), `--screen-hub host:porta` (sem relay; por omissão usa o relay do servidor). Só dá o ecrã: as ferramentas das conversas continuam a precisar do agent.
+  Opções: `--screen-instance`, `--screen-password-file` (a password do **link**, não a do servidor), `--screen-room` (omissão `compilot`), `--screen-hub host:porta` (o hub na rede local; por omissão só o relay do servidor). Só dá o ecrã: as ferramentas das conversas continuam a precisar do agent.
+
+  **Rede local primeiro.** Sem `--screen-hub` as imagens vão sempre pelo relay, mesmo com a máquina e o hub na mesma rede (esta ligação é do servidor: não segue as Definições do COMPILOT). Com ele, por exemplo `--screen-hub localhost.local:5600` (o nome que o hub anuncia), o servidor liga-se em direto e o relay fica de reserva:
+
+  ```
+  hub ao alcance:   app ─► hub ───────────► máquina
+  fora da rede:     app ─► hub ─► relay ─► máquina    (e de minuto a minuto vê se o hub já voltou)
+  ```
+
+  Só troca de caminho sem ninguém a ver o ecrã. No instalador é `-ScreenHub host:porta` (pode ir sozinho numa máquina que já tenha o ecrã ligado); num executável selado é o `-ScreenHub` do `build-sealed.ps1`.
 - **Hub com `--screen` e COMPILOT no mesmo PC** não dão conflito: a app mostra uma só linha e abre pelo hub, e há sempre uma só sessão (a que começa por último acaba com a outra; quem via a do hub recebe «outro dispositivo passou a ver…», quem via a do COMPILOT «a sessão do ecrã acabou»). Cada um tem o seu interruptor: desligar a opção no COMPILOT não desliga a do hub.
 - Limites: só Windows, só o ecrã principal; as janelas de administrador (UAC) não se deixam ver nem controlar, e o ecrã de bloqueio só com `--screen-login`; pela rede local dá para trabalhar, pelo relay são poucas imagens por segundo.
+- **O que torna o ecrã mais leve** (tudo combinado entre a app e a máquina; uma das duas numa versão anterior continua a funcionar, à maneira antiga):
+  - **Só o que mudou:** depois da primeira imagem, a máquina manda o retângulo que mudou e a app desenha-o por cima. Escrever ou mexer o rato custa poucos KiB em vez da imagem toda.
+  - **Sem codificação dupla:** a imagem deixa de ir em texto dentro de texto entre a máquina e o núcleo da app (era ~78% maior do que o JPEG; fica ~33%).
+  - **Tamanho ajustado à rede:** se as imagens inteiras demoram (mais de ~0,4 s), a app pede-as mais pequenas (1600 → 1280 → 960 píxeis); quando o ecrã pára, pede uma nítida outra vez. «Mais nitidez» continua a fixar 2560.
+  - **Captura rápida:** a máquina usa a duplicação do ecrã do Windows (uns milissegundos, contra ~40 da cópia antiga) e nota as mudanças mais cedo. No ecrã bloqueado, num ecrã rodado ou em HDR, ou sem placa gráfica, usa a cópia antiga sozinha.
 - Exemplo: o Claude diz que o browser da ALS está à espera do código da autenticação → na app, em «Remote» (ou na linha da máquina no cabeçalho da conversa, «Ver o ecrã») → toca-se no campo, escreve-se o código, e volta-se à conversa.
 
 **Escrita.** Com `--serve`, um `chat.send` da interface com `"write": true` dá ao Claude, só nesse pedido, `write_file`, `edit_file`, `run_command` e `upload_file` dentro das pastas autorizadas (`"root"` limita o pedido a uma delas). Com `--unrestricted` e sem pasta nenhuma (nem `--root`, nem `"root"` no pedido), o ponto de partida é a pasta do utilizador, para o Claude poder sempre escrever e correr scripts nessa máquina. O agent emite um bilhete (`scope`) que viaja com o pedido e volta em cada chamada de ferramenta; o que o bilhete permite fica decidido no agent, não no hub, e deixa de valer quando o pedido acaba. `.git` e `.controller` nunca são escritos por `write_file`, `edit_file` ou `upload_file`.

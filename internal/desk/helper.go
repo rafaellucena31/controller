@@ -28,9 +28,12 @@ type pipeCall struct {
 }
 
 type pipeReply struct {
-	ID    uint64          `json:"id"`
-	Data  json.RawMessage `json:"data,omitempty"`
-	Error string          `json:"error,omitempty"`
+	ID   uint64          `json:"id"`
+	Data json.RawMessage `json:"data,omitempty"`
+	// Raw é uma resposta que não é JSON (uma imagem em bruto, ver
+	// screen.EncodeRaw): vai à parte, em vez de Data.
+	Raw   []byte `json:"raw,omitempty"`
+	Error string `json:"error,omitempty"`
 }
 
 // RunHelper é o ajudante: responde aos pedidos que chegam em in até ele fechar
@@ -51,6 +54,8 @@ func RunHelper(in io.Reader, out io.Writer, call func(context.Context, string, [
 			data, err := call(ctx, c.Method, c.Data)
 			if err != nil {
 				r.Error = err.Error()
+			} else if screen.IsRaw(data) {
+				r.Raw = data
 			} else {
 				r.Data = data
 			}
@@ -148,6 +153,9 @@ func (p *proc) call(ctx context.Context, method string, data []byte) ([]byte, er
 	case r := <-ch:
 		if r.Error != "" {
 			return nil, errors.New(r.Error)
+		}
+		if r.Raw != nil {
+			return r.Raw, nil
 		}
 		return r.Data, nil
 	case <-ctx.Done():

@@ -38,10 +38,12 @@ func onInputDesktop(fn func() error) error {
 
 // LoginEnv é o Env do ecrã bloqueado e do início de sessão: como o de omissão,
 // mas segue o ambiente que estiver à frente. Precisa de correr como SYSTEM.
+// Captura sempre pelo GDI: a duplicação do ecrã fica presa ao ambiente em que
+// foi aberta, e este muda a cada pedido.
 func LoginEnv() Env {
 	e := DefaultEnv()
 	e.Capture = func(o Options) (s *Shot, err error) {
-		err = onInputDesktop(func() error { s, err = Capture(o); return err })
+		err = onInputDesktop(func() error { s, err = captureGDI(o); return err })
 		return s, err
 	}
 	e.Send = func(ev []Event) error { return onInputDesktop(func() error { return Send(ev) }) }

@@ -31,6 +31,10 @@
 #   -ScreenLogin junta o ecra bloqueado e o de inicio de sessao: permite entrar
 #     no Windows a distancia, por exemplo depois de um reinicio. Desligado por
 #     omissao; pode ir sozinho numa maquina que ja tenha o ecra ligado.
+#   -ScreenHub host:porta e o hub na rede local (por exemplo o nome que ele
+#     anuncia, localhost.local:5600): o ecra vai por ai, sem passar pelo relay,
+#     que fica de reserva para quando o hub nao esta ao alcance. Tambem pode ir
+#     sozinho numa maquina que ja tenha o ecra ligado.
 #
 # Executavel selado (compilado com scripts\build-sealed.ps1): os parametros, a
 # password e o token do relay vao dentro dele. Este script da por isso e so
@@ -59,6 +63,7 @@ param(
     [switch]$ScreenLogin,
     [string]$ScreenInstance = '',
     [string]$ScreenRoom = 'compilot',
+    [string]$ScreenHub = '',
     [string]$LinkPasswordFile = ''
 )
 $ErrorActionPreference = 'Stop'
@@ -81,6 +86,7 @@ if (-not $prc.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) 
     if ($Screen) { $fwd += " -Screen -ScreenInstance `"$ScreenInstance`" -ScreenRoom `"$ScreenRoom`" -LinkPasswordFile `"$LinkPasswordFile`"" }
     if ($NoScreen) { $fwd += ' -NoScreen' }
     if ($ScreenLogin) { $fwd += ' -ScreenLogin' }
+    if ($ScreenHub) { $fwd += " -ScreenHub `"$ScreenHub`"" }
     Start-Process powershell -Verb RunAs -ArgumentList $fwd
     exit
 }
@@ -116,10 +122,10 @@ try {
     }
     if ($sealed) {
         Write-Host 'Executavel selado: os parametros, a password e o token sao os do build.' -ForegroundColor Cyan
-        if ($Relay -or $Screen -or $NoScreen -or $ScreenLogin) {
-            Write-Host '   -Relay, -Screen, -NoScreen e -ScreenLogin nao contam aqui.' -ForegroundColor Yellow
+        if ($Relay -or $Screen -or $NoScreen -or $ScreenLogin -or $ScreenHub) {
+            Write-Host '   -Relay, -Screen, -NoScreen, -ScreenLogin e -ScreenHub nao contam aqui.' -ForegroundColor Yellow
         }
-        $Relay = ''; $Screen = $false; $NoScreen = $false; $ScreenLogin = $false
+        $Relay = ''; $Screen = $false; $NoScreen = $false; $ScreenLogin = $false; $ScreenHub = ''
     }
     if ($Relay) {
         if ($Relay -notmatch '^wss?://') { throw "-Relay tem de comecar por wss:// (ou ws://): $Relay" }
@@ -154,6 +160,11 @@ try {
     if ($ScreenLogin -and $arg -notmatch ' --screen-login\b') {
         if ($arg -notmatch ' --screen ') { throw '-ScreenLogin precisa do ecra ligado: use tambem -Screen -ScreenInstance <codigo>.' }
         $arg += ' --screen-login'
+    }
+    if ($ScreenHub) {
+        if ($ScreenHub -notmatch '^[A-Za-z0-9._:\[\]-]{1,253}:\d{1,5}$') { throw "-ScreenHub invalido: $ScreenHub (quer-se host:porta)" }
+        if ($arg -notmatch ' --screen ') { throw '-ScreenHub precisa do ecra ligado: use tambem -Screen -ScreenInstance <codigo>.' }
+        $arg = ($arg -replace ' --screen-hub \S+', '') + " --screen-hub $ScreenHub"
     }
     if ($sealed) { $arg = '' }   # recusava arrancar com argumentos
 

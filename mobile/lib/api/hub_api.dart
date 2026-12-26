@@ -66,8 +66,11 @@ class HubApi {
 
   /// A imagem do ecrã. Com [have] (o resumo da que já se tem), espera até
   /// [waitMs] por uma mudança e, sem ela, responde sem imagem.
+  ///
+  /// [patch]: aceita-se só o retângulo que mudou desde a imagem que se tem
+  /// ([have]); uma máquina que não saiba manda sempre a imagem inteira.
   Future<ScreenFrame> screenFrame(String machine, String session,
-          {int? have, int side = 1600, int quality = 60, int waitMs = 1500}) async =>
+          {int? have, int side = 1600, int quality = 60, int waitMs = 1500, bool patch = true}) async =>
       ScreenFrame.fromJson(await _map('screen.frame', {
         'machine': machine,
         'session': session,
@@ -75,6 +78,7 @@ class HubApi {
         'side': side,
         'quality': quality,
         'wait_ms': waitMs,
+        if (patch) 'patch': true,
       }));
 
   /// Rato e teclado: os eventos de internal/screen (click, wheel, key, text…).

@@ -85,8 +85,19 @@ func physical() func() {
 
 // Capture copia o ecrã principal de quem tem sessão iniciada, reduzido ao lado
 // pedido, com o ponteiro do rato desenhado. Só funciona num processo dessa
-// sessão (o COMPILOT corre nela; um serviço não).
+// sessão (o COMPILOT corre nela; um serviço não). Usa a duplicação do ecrã
+// (dup_windows.go) e, onde ela não dá, a cópia de sempre.
 func Capture(o Options) (*Shot, error) {
+	o = o.Clean()
+	if s, ok := theDup.capture(o); ok {
+		return s, nil
+	}
+	return captureGDI(o)
+}
+
+// captureGDI é a cópia pelo GDI: mais lenta (o BitBlt do ecrã custa dezenas de
+// milissegundos), mas funciona em todo o lado, incluindo o ecrã bloqueado.
+func captureGDI(o Options) (*Shot, error) {
 	o = o.Clean()
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()

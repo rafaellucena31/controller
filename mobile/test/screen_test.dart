@@ -3,6 +3,7 @@
 // teclado, erros) e por onde se entra.
 import 'dart:async';
 import 'dart:convert';
+import 'dart:ui' as ui;
 
 import 'package:compilot_mobile/api/models.dart';
 import 'package:compilot_mobile/core/agent_client.dart';
@@ -99,6 +100,18 @@ Matcher _point(Offset o) => offsetMoreOrLessEquals(o, epsilon: 1e-9);
 void _size(Size got, Size want) {
   expect(got.width, closeTo(want.width, 1e-6));
   expect(got.height, closeTo(want.height, 1e-6));
+}
+
+/// Um PNG liso, do tamanho e da cor dados.
+Future<Uint8List> _solid(int w, int h, Color color) async {
+  final recorder = ui.PictureRecorder();
+  Canvas(recorder).drawRect(Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()), Paint()..color = color);
+  final picture = recorder.endRecording();
+  final image = await picture.toImage(w, h);
+  final data = await image.toByteData(format: ui.ImageByteFormat.png);
+  picture.dispose();
+  image.dispose();
+  return data!.buffer.asUint8List();
 }
 
 void main() {
@@ -471,7 +484,7 @@ void main() {
 
       final frames = rig.hub.sent('screen.frame');
       expect(frames.length, 2);
-      expect(frames[0], {'machine': 'maq-als-0001', 'session': 's1', 'side': 1600, 'quality': 60, 'wait_ms': 1500});
+      expect(frames[0], {'machine': 'maq-als-0001', 'session': 's1', 'side': 1600, 'quality': 60, 'wait_ms': 1500, 'patch': true});
       expect(frames[1]['have'], 7);
       expect(rig.waiting.length, 1, reason: 'um pedido de cada vez');
 
@@ -503,6 +516,84 @@ void main() {
       rig.waiting.removeLast().complete(_frame(9));
       await settle(tester);
       expect(rig.hub.sent('screen.frame').length, 5, reason: 'depois de sair não pede mais imagens');
+    });
+
+    testWidgets('um bocado é desenhado por cima da imagem que já lá está; se não assenta, pede-se a inteira', (tester) async {
+      final rig = _Rig();
+      final red = (await tester.runAsync(() => _solid(64, 48, const Color(0xFFFF0000))))!;
+      final blue = (await tester.runAsync(() => _solid(16, 16, const Color(0xFF0000FF))))!;
+      final green = (await tester.runAsync(() => _solid(64, 48, const Color(0xFF00FF00))))!;
+      Json full(int sum, Uint8List png) =>
+          {'changed': true, 'sum': sum, 'width': 64, 'height': 48, 'screen_w': 1920, 'screen_h': 1080, 'waited_ms': 0, 'data': base64Encode(png)};
+      Json piece(int sum, {int width = 64, int x = 16}) => {
+            ...full(sum, blue),
+            'width': width,
+            'patch': true,
+            'x': x,
+            'y': 16,
+            'w': 16,
+            'h': 16,
+          };
+      rig.hub.on('screen.frame', (p, _) {
+        if (p['have'] == null) return full(p['side'] == 1600 ? 1 : 99, rig.hub.sent('screen.frame').length > 2 ? green : red);
+        final c = Completer<dynamic>();
+        rig.waiting.add(c);
+        return c.future;
+      });
+      await rig.open(tester);
+      expect(tester.widget(_image), isA<Image>(), reason: 'sem bocados desenha-se a imagem como veio');
+
+      // As imagens abrem-se fora do relógio dos testes.
+      Future<void> draw() async {
+        for (var i = 0; i < 6; i++) {
+          await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 30)));
+          await tester.pump(const Duration(milliseconds: 20));
+        }
+      }
+
+      Future<List<int>> pixel(int x, int y) async {
+        final image = tester.widget<RawImage>(_image).image!;
+        final data = (await tester.runAsync(() => image.toByteData()))!;
+        final i = (y * image.width + x) * 4;
+        return [data.getUint8(i), data.getUint8(i + 1), data.getUint8(i + 2)];
+      }
+
+      rig.waiting.removeLast().complete(piece(2));
+      await draw();
+      expect(tester.widget(_image), isA<RawImage>());
+      final composed = tester.widget<RawImage>(_image).image!;
+      expect((composed.width, composed.height), (64, 48));
+      expect(await pixel(0, 0), [255, 0, 0]);
+      expect(await pixel(16, 16), [0, 0, 255]);
+      expect(await pixel(31, 31), [0, 0, 255]);
+      expect(await pixel(32, 32), [255, 0, 0]);
+      expect(await pixel(15, 20), [255, 0, 0]);
+      expect(rig.hub.sent('screen.frame').last['have'], 2, reason: 'passa a ter a imagem nova');
+      // A imagem continua no mesmo sítio do ecrã.
+      expect(tester.getRect(_image), _rect(const Rect.fromLTWH(0, 56 + 40.75, 1000, 562.5)));
+
+      // Um segundo bocado assenta no resultado do primeiro.
+      rig.waiting.removeLast().complete(piece(3, x: 40));
+      await draw();
+      expect(await pixel(16, 16), [0, 0, 255]);
+      expect(await pixel(40, 16), [0, 0, 255]);
+      expect(await pixel(36, 16), [255, 0, 0]);
+      expect(rig.hub.sent('screen.frame').last['have'], 3);
+
+      // Um bocado de uma imagem de outro tamanho, ou que sai dela: não se desenha, e pede-se a inteira.
+      rig.waiting.removeLast().complete(piece(4, width: 80));
+      await draw();
+      // (o pedido sem «have» trouxe logo a inteira, verde, e o seguinte já a tem)
+      expect(rig.hub.sent('screen.frame').where((f) => f['have'] == 4), isEmpty);
+      expect(await pixel(16, 16), [0, 255, 0]);
+      expect(await pixel(0, 0), [0, 255, 0]);
+      expect(rig.hub.sent('screen.frame').last['have'], 1);
+      rig.waiting.removeLast().complete(piece(5, x: 56));
+      await draw();
+      expect(rig.hub.sent('screen.frame').where((f) => f['have'] == 5), isEmpty, reason: 'o bocado saía da imagem');
+
+      await tester.pumpWidget(const SizedBox());
+      await settle(tester);
     });
 
     testWidgets('toque, dois toques e toque longo viram cliques no sítio certo', (tester) async {

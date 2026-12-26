@@ -112,6 +112,8 @@ powershell -ExecutionPolicy Bypass -File install-server.ps1 -Relay wss://feed.vi
 
 As mesmas opções no executável: `controller-server --screen --screen-instance <código> --screen-room compilot --screen-password-file <ficheiro> --screen-login` e `controller-hub --screen`.
 
+**Ecrã pela rede local:** sem `--screen-hub` as imagens do ecrã vão sempre pelo relay, mesmo com a máquina na rede do hub (esta ligação é do servidor, não segue as Definições do COMPILOT). Com `--screen-hub localhost.local:5600` (instalador: `-ScreenHub`; selado: `-ScreenHub` no `build-sealed.ps1`) o servidor liga-se em direto ao hub e usa o relay só quando não o alcança; de minuto a minuto vê se o hub voltou, e só troca sem ninguém a ver. No registo: «ecrã: ligado ao hub em direto» ou «pelo relay».
+
 - `--push-update` troca só o executável, **não as opções**: essas estão na tarefa agendada `controller-server`. Atualiza primeiro o executável e só depois junta a opção: uma versão antiga não arranca com uma opção que não conhece.
 - Não ligues `-Screen` nem `-ScreenLogin` sem o utilizador pedir. Com elas, quem tem a password do link e o código da instância chega ao ecrã dessa máquina; para entrar no Windows continua a precisar da password dele.
 - Reiniciar um hub corta os pedidos em curso: pede sempre antes. O mesmo para fechar o COMPILOT.

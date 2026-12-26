@@ -59,9 +59,14 @@ func startScreen(o screenOptions, lg *log.Logger) (stop func(), err error) {
 	if o.login {
 		lg.Printf("AVISO: --screen-login: também com a máquina bloqueada ou sem ninguém (quem entra continua a precisar da password do Windows)")
 	}
-	go desk.Serve(ctx, desk.Config{
+	cfg := desk.Config{
 		PSK: secure.DeriveKey(pw), Instance: o.instance, Host: host, HubAddr: o.hub,
-		Relay: func() (relay.Options, error) {
+		Call: call, Lost: end, Logf: lg.Printf,
+	}
+	// Com --screen-hub e um relay, o relay fica de reserva: serve quando o hub
+	// não está ao alcance (a máquina saiu da rede dele).
+	if o.relayNow != nil || o.relay.Enabled() || o.relayFile != "" {
+		cfg.Relay = func() (relay.Options, error) {
 			if o.relayNow != nil {
 				r := o.relayNow()
 				if !r.Enabled() {
@@ -82,8 +87,8 @@ func startScreen(o screenOptions, lg *log.Logger) (stop func(), err error) {
 			}
 			r.Room = o.room
 			return r, nil
-		},
-		Call: call, Lost: end, Logf: lg.Printf,
-	})
+		}
+	}
+	go desk.Serve(ctx, cfg)
 	return func() { cancel(); end() }, nil
 }

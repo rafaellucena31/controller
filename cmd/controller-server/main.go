@@ -67,7 +67,7 @@ func main() {
 	screenInstance := flag.String("screen-instance", "", "com --screen: código da instância (o do COMPILOT); só os dispositivos dela veem o ecrã")
 	screenPwFile := flag.String("screen-password-file", "", "com --screen: ficheiro com a password do link do hub (não é a do servidor)")
 	screenRoom := flag.String("screen-room", "compilot", "com --screen: sala do hub no relay (o relay é o de --relay ou --relay-config)")
-	screenHub := flag.String("screen-hub", "", "com --screen: liga diretamente ao hub em host:porta, em vez do relay")
+	screenHub := flag.String("screen-hub", "", "com --screen: o hub em host:porta, para a ligação direta (a rede local); sem alcance, vai pelo relay, se houver")
 	screenLogin := flag.Bool("screen-login", false, "com --screen, a correr como SYSTEM: também o ecrã bloqueado e o de início de sessão, para entrar no Windows à distância (depois de um reinício, por exemplo)")
 	version := flag.Bool("version", false, "mostra a versão e sai")
 	sealedCheck := flag.Bool("sealed-check", false, "modo interno: confirma que este executável é selado e que a configuração dele serve nesta máquina, sem arrancar o servidor (saída 0: serve; 3: não é selado; 4: a shell não existe aqui; 5: não abre; 6: é de outra máquina)")

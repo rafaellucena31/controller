@@ -360,8 +360,33 @@ class ScreenFrame {
   /// JPEG.
   final Uint8List data;
 
+  /// A imagem é só o retângulo ([x], [y], [w], [h]) que mudou desde a que já
+  /// se tem: desenha-se por cima dela. [width] e [height] continuam a ser os
+  /// da imagem inteira.
+  final bool patch;
+  final int x;
+  final int y;
+  final int w;
+  final int h;
+
+  /// Quanto o pedido esperou, na máquina, por uma mudança do ecrã (ms). null =
+  /// a máquina não o diz (uma versão anterior).
+  final int? waitedMs;
+
   ScreenFrame(
-      {this.changed = false, this.sum = 0, this.width = 0, this.height = 0, this.screenW = 0, this.screenH = 0, Uint8List? data})
+      {this.changed = false,
+      this.sum = 0,
+      this.width = 0,
+      this.height = 0,
+      this.screenW = 0,
+      this.screenH = 0,
+      this.patch = false,
+      this.x = 0,
+      this.y = 0,
+      this.w = 0,
+      this.h = 0,
+      this.waitedMs,
+      Uint8List? data})
       : data = data ?? Uint8List(0);
 
   factory ScreenFrame.fromJson(Json j) {
@@ -378,6 +403,12 @@ class ScreenFrame {
       height: intOf(j['height']),
       screenW: intOf(j['screen_w']),
       screenH: intOf(j['screen_h']),
+      patch: j['patch'] == true,
+      x: intOf(j['x']),
+      y: intOf(j['y']),
+      w: intOf(j['w']),
+      h: intOf(j['h']),
+      waitedMs: j['waited_ms'] is num ? intOf(j['waited_ms']) : null,
       data: bytes,
     );
   }
